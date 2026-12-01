@@ -1,0 +1,80 @@
+import { InboundMessage, OutboundMessage } from '../types/lilith';
+
+export interface ValidationResult {
+  valid: boolean;
+  note: string;
+}
+
+const VALID_OUTBOUND_TYPES = new Set([
+  'PING',
+  'INFER_REQUEST',
+  'VAULT_SECRET_RESPONSE',
+  'CANCEL_TASK',
+]);
+
+const VALID_INBOUND_TYPES = new Set([
+  'PONG',
+  'TASK_STARTED',
+  'TASK_HEARTBEAT',
+  'TOKEN_DELTA',
+  'VAULT_SECRET_REQUEST',
+  'DYNAMIC_TAB_SCHEMA',
+  'SCRATCHPAD_UPDATE',
+  'GOTCHA_RECORD',
+  'TASK_COMPLETED',
+  'TASK_FAILED',
+]);
+
+export function validateNdjsonPacket(
+  rawLine: string,
+  direction: 'outbound' | 'inbound'
+): ValidationResult {
+  try {
+    const parsed = JSON.parse(rawLine) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+      return { valid: false, note: 'Missing string "type" field' };
+    }
+    const allowed = direction === 'outbound' ? VALID_OUTBOUND_TYPES : VALID_INBOUND_TYPES;
+    if (!allowed.has(parsed.type)) {
+      return { valid: false, note: `Unknown ${direction} type "${parsed.type}"` };
+    }
+
+    if (parsed.type === 'INFER_REQUEST') {
+      const required = ['requestId', 'prompt', 'mode', 'reasoningMode', 'swarmMode'];
+      for (const key of required) {
+        if (typeof parsed[key] !== 'string' || !(parsed[key] as string).length) {
+          return { valid: false, note: `INFER_REQUEST missing "${key}"` };
+        }
+      }
+      if (!['Standard', 'REA', 'Craft'].includes(parsed.mode as string)) {
+        return { valid: false, note: 'mode must be Standard | REA | Craft' };
+      }
+      if (!['Fast', 'Deep Think', 'Agentic'].includes(parsed.reasoningMode as string)) {
+        return { valid: false, note: 'reasoningMode must be Fast | Deep Think | Agentic' };
+      }
+      if (!['Relay', 'Parallel', 'Hybrid', 'Failover'].includes(parsed.swarmMode as string)) {
+        return { valid: false, note: 'swarmMode must be Relay | Parallel | Hybrid | Failover' };
+      }
+    }
+
+    if (parsed.type === 'VAULT_SECRET_RESPONSE') {
+      if (typeof parsed.alias !== 'string' || typeof parsed.found !== 'boolean') {
+        return { valid: false, note: 'VAULT_SECRET_RESPONSE requires alias and boolean found' };
+      }
+    }
+
+    if (parsed.type === 'GOTCHA_RECORD') {
+      if (typeof parsed.errorSignature !== 'string' || typeof parsed.mitigationRule !== 'string') {
+        return { valid: false, note: 'GOTCHA_RECORD requires errorSignature and mitigationRule' };
+      }
+    }
+
+    return { valid: true, note: 'Contract verified (UTF-8 NDJSON)' };
+  } catch (err) {
+    return { valid: false, note: err instanceof Error ? err.message : 'Invalid JSON' };
+  }
+}
+
+export function serializePacket(msg: OutboundMessage | InboundMessage): string {
+  return JSON.stringify(msg);
+}

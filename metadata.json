@@ -1,0 +1,6 @@
+{
+  "name": "Lilith-OS Brain Workbench",
+  "description": "Architecture console, C++20/LuaJIT scaffold generator, and live UDS NDJSON protocol harness for Lilith-OS Brain.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

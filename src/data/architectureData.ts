@@ -1,0 +1,226 @@
+import { GotchaEntry, LockedLibrary, RagSnippet, SubsystemSpec } from '../types/lilith';
+
+export const SUBSYSTEMS: SubsystemSpec[] = [
+  {
+    id: 'inference',
+    index: '01',
+    title: 'Core Inference & Speed',
+    layer: 'Core Runtime',
+    summary:
+      'C++20 llama.cpp core with zero-copy mmap GGUF model loading, speculative decoding (0.5B draft + 3B verifier), KV prompt caching, and ARM big.LITTLE core affinity with thermal override.',
+    components: ['llama.cpp Engine', 'mmap GGUF Loader', '0.5B/3B Speculative Decoder', 'KV Cache Store', 'ARM big.LITTLE Pinning'],
+    constraints: ['Pin inference threads to Big cores', 'Degrade to LITTLE cores when thermalThrottled=true', 'Reuse KV prefix hashes across turns'],
+    targetSection: 'scaffold',
+  },
+  {
+    id: 'memory',
+    index: '02',
+    title: 'Memory, Knowledge & Self-Improvement',
+    layer: 'Memory & Knowledge',
+    summary:
+      'Three-tier Biological Memory (Short-Term context, Hippocampus compressor, SQLite Long-Term), Universal Gotcha List error interceptor, hybrid all-MiniLM-L6-v2 Q8_0 RAG, and Shared Scratchpad blackboard.',
+    components: ['Short-Term Context', 'Hippocampus Compressor', 'SQLite Long-Term', 'LMDB Gotcha KV', 'all-MiniLM-L6-v2 RAG', 'Shared Scratchpad'],
+    constraints: ['Compress turns before eviction', 'Emit GOTCHA_RECORD on failure recovery', 'Sync blackboard deltas via SCRATCHPAD_UPDATE'],
+    targetSection: 'memory',
+  },
+  {
+    id: 'plugins',
+    index: '03',
+    title: 'Plugin & Tool Ecosystem (REA & Craft)',
+    layer: 'Plugins & Sandbox',
+    summary:
+      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, and Proot Kali CLI wrappers for REA and Craft Anything.',
+    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'ARM64 .so Bridge', 'ctx.tab Schema Emitter', 'REA Proot Wrapper', 'Craft Anything Wrapper'],
+    constraints: ['Never compile Node.js REA or Rust Craft Anything into APK', 'Install exclusively inside Proot Kali Linux', 'Capture stdout/stderr via Lua CLI wrappers'],
+    targetSection: 'plugins',
+  },
+  {
+    id: 'maths',
+    index: '04',
+    title: 'Maths & Physics Engine',
+    layer: 'Memory & Knowledge',
+    summary:
+      'mmap-loaded Symbol & Formula Grimoire, domain-specific RAG (Game Physics, Astrophysics, Calculus), ExprTK fast evaluator, SymPy/SciPy via Proot Python, and SVG/JSON plot generation.',
+    components: ['mmap Formula Grimoire', 'Domain RAG Index', 'ExprTK Evaluator', 'SymPy/SciPy Proot Bridge', 'SVG/JSON Plotter'],
+    constraints: ['Evaluate algebraic expressions in <1ms with ExprTK', 'Route symbolic integrals/ODEs to Proot Python', 'Return deterministic SVG/JSON chart payloads'],
+    targetSection: 'labs',
+  },
+  {
+    id: 'audio-soul',
+    index: '05',
+    title: 'Audio, Personality & Soul Matrix',
+    layer: 'Cognition & Swarm',
+    summary:
+      'mmap Soul Matrix tag dictionary with emotional decay, user mirroring, micro-expression blending, uncensored banter toggle, Humanization Pre-Processor, kokoro-82m TTS + Rubber Band, and Whisper STT.',
+    components: ['mmap Soul Matrix', 'Humanization Pre-Processor', 'kokoro-82m Streaming TTS', 'Rubber Band Pitch/Tempo', 'Whisper STT'],
+    constraints: ['Chunk TTS stream at punctuation boundaries', 'Apply emotional decay per idle minute', 'Respect soulBanterEnabled flag on offline models'],
+    targetSection: 'labs',
+  },
+  {
+    id: 'api-uds',
+    index: '06',
+    title: 'API & Network Management',
+    layer: 'Core Runtime',
+    summary:
+      'High-throughput NDJSON Unix Domain Socket server (@lilith_brain_uds and filesystem fallback), cloud API router with token accounting, automatic failover, and blind Harness Keystore Vault lookups.',
+    components: ['SOCK_STREAM NDJSON Server', '@lilith_brain_uds Abstract Socket', 'API Router & Failover', 'Blind Vault Client'],
+    constraints: ['Never persist Vault secrets to SQLite/LMDB', 'Resolve VAULT_SECRET_REQUEST asynchronously by alias', 'Fallback from abstract namespace to app_files_dir socket'],
+    targetSection: 'uds-harness',
+  },
+  {
+    id: 'swarm',
+    index: '07',
+    title: 'Swarm Mode',
+    layer: 'Cognition & Swarm',
+    summary:
+      'Four coordinated execution topologies: Relay Swarm (single offline model in RAM sequentially), Parallel Online Swarm, Hybrid Swarm (local orchestrator + cloud workers), and Failover Swarm.',
+    components: ['Relay Swarm (Offline)', 'Parallel Online Swarm', 'Hybrid Orchestrator', 'Failover Router'],
+    constraints: ['Unload previous model mmap before loading next Relay bot', 'Share context exclusively via Scratchpad blackboard', 'Snapshot progress on each bot handoff'],
+    targetSection: 'labs',
+  },
+  {
+    id: 'sandbox-qa',
+    index: '08',
+    title: 'Sandbox Execution & Quality Assurance',
+    layer: 'Plugins & Sandbox',
+    summary:
+      'Fire-and-forget asynchronous sandbox execution inside Proot Kali Linux paired with Semgrep, clang-tidy, gdb crash triage, and Red Team auditing via Nmap and SQLmap.',
+    components: ['Async Task Runner', 'Semgrep & clang-tidy', 'gdb Backtrace Extractor', 'Kali Nmap / SQLmap'],
+    constraints: ['Enforce libseccomp syscalls on native extensions', 'Route untrusted binaries strictly to Proot Kali', 'Convert QA diagnostics into Gotcha List candidates'],
+    targetSection: 'plugins',
+  },
+  {
+    id: 'lifecycle',
+    index: '09',
+    title: 'Task Lifecycle & Black Box',
+    layer: 'Core Runtime',
+    summary:
+      'Deterministic event stream (TASK_STARTED, TASK_HEARTBEAT, TASK_COMPLETED, TASK_FAILED) backed by computational checkpointing of Swarm state and Scratchpad data for crash rollback.',
+    components: ['Lifecycle Emitter', 'Swarm Checkpointer', 'Scratchpad Snapshots', 'backward-cpp Crash Handler'],
+    constraints: ['Emit TASK_HEARTBEAT on long Proot/Swarm steps', 'Support CANCEL_TASK interruption via requestId', 'Restore last checkpoint after SIGSEGV/OOM'],
+    targetSection: 'uds-harness',
+  },
+  {
+    id: 'directives',
+    index: '10',
+    title: 'The Directive Engine (Rule List)',
+    layer: 'Cognition & Swarm',
+    summary:
+      'Uses the inja template engine to inject active presets, custom directives, and task rules into the system prompt, guarded by the 3-attempt Loop Breaker.',
+    components: ['inja Template Compiler', 'Active Directive Injector', '3-Attempt Loop Breaker', 'Gotcha Re-evaluation Hook'],
+    constraints: ['Halt repeated failure loops at loopBreakerMaxAttempts (default 3)', 'Cross-check Gotcha List before retry', 'Report loop-breaker abort via TASK_FAILED'],
+    targetSection: 'uds-harness',
+  },
+];
+
+export const LOCKED_LIBRARIES: LockedLibrary[] = [
+  { name: 'nlohmann/json', acquisition: 'Build-Time', role: 'NDJSON UDS framing & schema serialization', subsystem: '06 · API & UDS', license: 'MIT' },
+  { name: 'ExprTK', acquisition: 'Build-Time', role: 'Sub-millisecond algebraic & physics expression parser', subsystem: '04 · Maths Engine', license: 'MIT' },
+  { name: 'dr_wav', acquisition: 'Build-Time', role: 'Zero-dependency WAV PCM audio I/O for TTS/STT', subsystem: '05 · Audio & Soul', license: 'MIT-0' },
+  { name: 'spdlog', acquisition: 'Build-Time', role: 'Structured ring-buffer black-box diagnostics', subsystem: '09 · Black Box', license: 'MIT' },
+  { name: 'fmt', acquisition: 'Build-Time', role: 'Fast type-safe string formatting', subsystem: '01 · Core Runtime', license: 'MIT' },
+  { name: 'mimalloc', acquisition: 'Build-Time', role: 'Low-fragmentation allocator for tensor & KV buffers', subsystem: '01 · Inference', license: 'MIT' },
+  { name: 'GLM', acquisition: 'Build-Time', role: 'Vectors, matrices, quaternions for physics/3D math', subsystem: '04 · Maths Engine', license: 'MIT' },
+  { name: 'miniz', acquisition: 'Build-Time', role: 'In-memory deflate/zip for checkpoint snapshots', subsystem: '09 · Checkpointing', license: 'MIT' },
+  { name: 'tinygltf', acquisition: 'Build-Time', role: '3D scene geometry inspection & spatial payloads', subsystem: '04 · Maths Engine', license: 'MIT' },
+  { name: 'valijson', acquisition: 'Build-Time', role: 'JSON Schema validation for UDS & ctx.tab contracts', subsystem: '03 · Plugins / UDS', license: 'BSD-2' },
+  { name: 'backward-cpp', acquisition: 'Build-Time', role: 'Stack trace capture for Black Box crash recovery', subsystem: '09 · Black Box', license: 'MIT' },
+  { name: 'inja', acquisition: 'Build-Time', role: 'Dynamic system prompt & directive template engine', subsystem: '10 · Directives', license: 'MIT' },
+
+  { name: 'llama.cpp', acquisition: 'Setup Wizard', role: 'GGUF CPU/NEON inference & speculative decoding', subsystem: '01 · Inference', license: 'MIT' },
+  { name: 'libsodium', acquisition: 'Setup Wizard', role: 'Key handling & cryptographic verification', subsystem: '06 · Vault & API', license: 'ISC' },
+  { name: 'Eigen', acquisition: 'Setup Wizard', role: 'Dense/sparse linear algebra & cosine RAG math', subsystem: '02 · RAG / Maths', license: 'MPL-2.0' },
+  { name: 'cpr', acquisition: 'Setup Wizard', role: 'C++ HTTP client for online Swarm failover routing', subsystem: '06 · API Router', license: 'MIT' },
+  { name: 're2', acquisition: 'Setup Wizard', role: 'Linear-time regex for Gotcha signature matching', subsystem: '02 · Gotcha List', license: 'BSD-3' },
+  { name: 'zstd', acquisition: 'Setup Wizard', role: 'High-ratio compression for Hippocampus & checkpoints', subsystem: '02 · Memory', license: 'BSD-3' },
+  { name: 'libzip', acquisition: 'Setup Wizard', role: 'Archive extraction for model packs & plugin bundles', subsystem: '03 · Plugins', license: 'BSD-3' },
+  { name: 'Oboe', acquisition: 'Setup Wizard', role: 'Low-latency Android AAudio/OpenSL playback & capture', subsystem: '05 · Audio & Soul', license: 'Apache-2.0' },
+  { name: 'Rubber Band', acquisition: 'Setup Wizard', role: 'Real-time pitch & tempo shifting for kokoro-82m', subsystem: '05 · Streaming TTS', license: 'GPL/Commercial' },
+  { name: 'libseccomp', acquisition: 'Setup Wizard', role: 'Syscall sandboxing for ARM64 .so Lua extensions', subsystem: '08 · Sandbox QA', license: 'LGPL-2.1' },
+  { name: 'libgit2', acquisition: 'Setup Wizard', role: 'Repository inspection & workspace diff tracking', subsystem: '03 · Tooling', license: 'GPLv2 w/ linking' },
+  { name: 'libuv', acquisition: 'Setup Wizard', role: 'Asynchronous event loop for UDS & Proot pipes', subsystem: '06 · UDS Server', license: 'MIT' },
+  { name: 'LMDB', acquisition: 'Setup Wizard', role: 'Memory-mapped B+tree KV store for Soul & Gotchas', subsystem: '02 · Memory', license: 'OpenLDAP' },
+];
+
+export const INITIAL_GOTCHAS: GotchaEntry[] = [
+  {
+    id: 1,
+    title: 'Android Abstract UDS Permission Denied on Restricted SELinux Context',
+    errorSignature: 'connect(@lilith_brain_uds): EACCES',
+    rootCause: 'Isolated service UID lacks abstract unix_stream_socket policy under strict OEM SELinux.',
+    mitigationRule: 'Automatically bind and probe <app_files_dir>/lilith_brain.sock filesystem fallback with 0600 permissions.',
+    severity: 'HIGH',
+    hits: 4,
+  },
+  {
+    id: 2,
+    title: 'Node/Rust Toolchain Bleed into Core APK',
+    errorSignature: 'CMake Error: Cargo or npm invoked during NDK abiFilters arm64-v8a build',
+    rootCause: 'External repositories morluto/rea and storytold/craft-anything attempted native APK bundling.',
+    mitigationRule: 'Keep REA and Craft Anything strictly inside Proot Kali Linux; invoke via LuaJIT CLI wrapper plugins only.',
+    severity: 'CRITICAL',
+    hits: 2,
+  },
+  {
+    id: 3,
+    title: 'Big Core Thermal Throttling Spike During Speculative Verification',
+    errorSignature: 'thermal_zone0 > 78000 mC; tok/s drop > 45%',
+    rootCause: 'Sustained 3B verifier pinning on Cortex-X big cores caused DVFS thermal clamp.',
+    mitigationRule: 'When thermalThrottled=true, migrate background RAG/Hippocampus to LITTLE cores and lower draft lookahead to 2 tokens.',
+    severity: 'MEDIUM',
+    hits: 7,
+  },
+  {
+    id: 4,
+    title: 'Cordis Fiber Deadlock on Hot-Reload Without Dependency Unbind',
+    errorSignature: 'lua_pcall: ctx.fiber re-entrant yield across stale upvalue',
+    rootCause: 'Plugin fiber retained reference to unloaded ARM64 .so symbol after hot-swap.',
+    mitigationRule: 'Dispose reactive dependency graph in ctx:dispose() before dlclose() and fiber re-entry.',
+    severity: 'HIGH',
+    hits: 3,
+  },
+];
+
+export const INITIAL_RAG_SNIPPETS: RagSnippet[] = [
+  {
+    id: 'rag-01',
+    domain: 'Core Engine',
+    source: 'uds_contract_v1.md',
+    score: 0.94,
+    text: 'Primary transport uses newline-delimited UTF-8 JSON over SOCK_STREAM checking @lilith_brain_uds then <app_files_dir>/lilith_brain.sock.',
+  },
+  {
+    id: 'rag-02',
+    domain: 'Game Physics',
+    source: 'grimoire_kinematics.mmap',
+    score: 0.89,
+    text: 'Semi-implicit Euler integration updates velocity v_{n+1} = v_n + a_n * dt prior to position x_{n+1} = x_n + v_{n+1} * dt for symplectic energy stability.',
+  },
+  {
+    id: 'rag-03',
+    domain: 'Astrophysics',
+    source: 'grimoire_orbital.mmap',
+    score: 0.86,
+    text: 'Vis-viva equation v^2 = GM * (2/r - 1/a) relates instantaneous orbital speed v to radial distance r and semi-major axis a.',
+  },
+  {
+    id: 'rag-04',
+    domain: 'Security QA',
+    source: 'proot_kali_audit.md',
+    score: 0.91,
+    text: 'Run Semgrep and clang-tidy asynchronously before gdb symbol inspection; isolate Nmap/SQLmap invocations inside Proot Kali namespace.',
+  },
+  {
+    id: 'rag-05',
+    domain: 'Calculus',
+    source: 'grimoire_sympy.mmap',
+    score: 0.84,
+    text: 'Route closed-form symbolic integrals and Jacobian derivations to Proot Python SymPy while keeping scalar telemetry checks in ExprTK.',
+  },
+];
+
+export const INITIAL_SCRATCHPAD = `[Blackboard · Swarm Shared State]
+- Active Target: Reverse-engineer ARM64 ELF header & verify UDS NDJSON framing
+- Checkpointed Step: 2/4 (Hippocampus summary committed to SQLite)
+- Pending Tool: rea_wrapper.lua (Proot Kali sandbox)
+- Vault Status: Blind lookup ready for GITHUB_PAT`;

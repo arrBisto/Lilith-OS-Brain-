@@ -1,0 +1,820 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  DynamicTabSchema,
+  GotchaEntry,
+  InboundMessage,
+  InferMode,
+  InferRequestPayload,
+  OutboundMessage,
+  RagSnippet,
+  ReasoningMode,
+  SwarmMode,
+  UdsPacketLog,
+} from '../types/lilith';
+import { serializePacket, validateNdjsonPacket } from '../utils/udsSimulator';
+import { DynamicTabRenderer } from './DynamicTabRenderer';
+import { Play, Square, Send, KeyRound, Trash2, Radio } from 'lucide-react';
+
+interface UdsHarnessPanelProps {
+  gotchas: GotchaEntry[];
+  ragSnippets: RagSnippet[];
+  scratchpad: string;
+  onUpdateScratchpad: (text: string) => void;
+  onRecordGotcha: (entry: Omit<GotchaEntry, 'id' | 'hits'>) => void;
+}
+
+type PresetId = 'standard' | 'rea' | 'craft-vault' | 'loop-breaker';
+
+export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
+  gotchas,
+  ragSnippets,
+  scratchpad,
+  onUpdateScratchpad,
+  onRecordGotcha,
+}) => {
+  const [endpoint, setEndpoint] = useState<'abstract' | 'filesystem'>('abstract');
+  const [prompt, setPrompt] = useState(
+    'Analyze ARM64 ELF symbol table and optimize KV cache pinning under thermal load.'
+  );
+  const [mode, setMode] = useState<InferMode>('Standard');
+  const [reasoningMode, setReasoningMode] = useState<ReasoningMode>('Deep Think');
+  const [swarmMode, setSwarmMode] = useState<SwarmMode>('Hybrid');
+  const [modelId, setModelId] = useState('qwen2.5-3b-instruct-q4_k_m.gguf');
+  const [activeBotName, setActiveBotName] = useState('Lilith-Architect');
+  const [activeBotPrompt, setActiveBotPrompt] = useState(
+    'Operate with big.LITTLE core awareness, strict Gotcha guards, and concise technical accuracy.'
+  );
+  const [directivesText, setDirectivesText] = useState(
+    'Inject inja rule presets\nHalt at 3 identical tool failures\nKeep REA & Craft Anything in Proot Kali'
+  );
+  const [soulBanterEnabled, setSoulBanterEnabled] = useState(false);
+  const [thermalThrottled, setThermalThrottled] = useState(false);
+  const [loopBreakerMaxAttempts, setLoopBreakerMaxAttempts] = useState(3);
+
+  const [isRunning, setIsRunning] = useState(false);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+  const [lifecycleState, setLifecycleState] = useState<string>('Idle');
+  const [streamedOutput, setStreamedOutput] = useState<string>('');
+  const [packetLogs, setPacketLogs] = useState<UdsPacketLog[]>([]);
+  const [logFilter, setLogFilter] = useState<'all' | 'outbound' | 'inbound'>('all');
+  const [pendingVaultAlias, setPendingVaultAlias] = useState<string | null>(null);
+  const [vaultSecretInput, setVaultSecretInput] = useState('ghp_lilith_demo_ephemeral_token');
+  const [dynamicTab, setDynamicTab] = useState<DynamicTabSchema | null>(null);
+  const [customJsonDraft, setCustomJsonDraft] = useState('{"type":"PING"}');
+
+  const timersRef = useRef<number[]>([]);
+  const vaultResolveRef = useRef<((found: boolean, secret: string) => void) | null>(null);
+
+  const clearTimers = () => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  };
+
+  useEffect(() => {
+    return () => clearTimers();
+  }, []);
+
+  const appendPacket = (direction: 'outbound' | 'inbound', msg: OutboundMessage | InboundMessage | string) => {
+    const rawJson = typeof msg === 'string' ? msg : serializePacket(msg);
+    const validation = validateNdjsonPacket(rawJson, direction);
+    let messageType = 'UNKNOWN';
+    try {
+      const parsed = JSON.parse(rawJson) as { type?: string };
+      if (parsed.type) messageType = parsed.type;
+    } catch {
+      messageType = 'INVALID_JSON';
+    }
+    const now = new Date();
+    const timestamp = now.toTimeString().slice(0, 8);
+    setPacketLogs((prev) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp,
+        direction,
+        messageType,
+        rawJson,
+        valid: validation.valid,
+        validationNote: validation.note,
+      },
+      ...prev,
+    ]);
+  };
+
+  const emitInbound = (msg: InboundMessage) => {
+    appendPacket('inbound', msg);
+    if (msg.type === 'TASK_STARTED') {
+      setLifecycleState(`Running · ${msg.detail}`);
+    } else if (msg.type === 'TASK_HEARTBEAT') {
+      setLifecycleState(`Heartbeat · ${msg.detail}`);
+    } else if (msg.type === 'TOKEN_DELTA') {
+      setStreamedOutput((prev) => prev + msg.delta);
+    } else if (msg.type === 'VAULT_SECRET_REQUEST') {
+      setPendingVaultAlias(msg.alias);
+      setLifecycleState(`Waiting for Blind Vault · ${msg.alias}`);
+    } else if (msg.type === 'DYNAMIC_TAB_SCHEMA') {
+      try {
+        const parsed = JSON.parse(msg.schemaJson) as DynamicTabSchema;
+        setDynamicTab(parsed);
+      } catch {
+        // ignore invalid preview schema
+      }
+    } else if (msg.type === 'SCRATCHPAD_UPDATE') {
+      onUpdateScratchpad(msg.text);
+    } else if (msg.type === 'GOTCHA_RECORD') {
+      onRecordGotcha({
+        title: msg.title,
+        errorSignature: msg.errorSignature,
+        rootCause: msg.rootCause,
+        mitigationRule: msg.mitigationRule,
+        severity: msg.severity,
+      });
+    } else if (msg.type === 'TASK_COMPLETED') {
+      setLifecycleState(`Completed · ${msg.detail}`);
+      setIsRunning(false);
+    } else if (msg.type === 'TASK_FAILED') {
+      setLifecycleState(`Failed · ${msg.error}`);
+      setIsRunning(false);
+    }
+  };
+
+  const applyPreset = (preset: PresetId) => {
+    if (preset === 'standard') {
+      setMode('Standard');
+      setReasoningMode('Fast');
+      setSwarmMode('Relay');
+      setThermalThrottled(false);
+      setSoulBanterEnabled(false);
+      setPrompt('Benchmark 0.5B draft + 3B verifier speculative decoding with mmap KV prefix reuse.');
+    } else if (preset === 'rea') {
+      setMode('REA');
+      setReasoningMode('Agentic');
+      setSwarmMode('Hybrid');
+      setPrompt('Run morluto/rea inside Proot Kali Linux on /workspace/samples/libtarget.so and inspect JNI exports.');
+    } else if (preset === 'craft-vault') {
+      setMode('Craft');
+      setReasoningMode('Deep Think');
+      setSwarmMode('Parallel');
+      setPrompt('Fetch private synthesis manifest using GITHUB_PAT and execute Craft Anything linux-aarch64 CLI.');
+    } else if (preset === 'loop-breaker') {
+      setMode('REA');
+      setReasoningMode('Agentic');
+      setSwarmMode('Failover');
+      setLoopBreakerMaxAttempts(3);
+      setPrompt('Trigger Loop Breaker test: retry failing Proot binary invocation until 3-attempt rule captures Gotcha.');
+    }
+  };
+
+  const buildInferPayload = (reqId: string): InferRequestPayload => ({
+    type: 'INFER_REQUEST',
+    requestId: reqId,
+    prompt,
+    mode,
+    reasoningMode,
+    modelId,
+    swarmMode,
+    soulBanterEnabled,
+    thermalThrottled,
+    loopBreakerMaxAttempts,
+    activeBotName,
+    activeBotPrompt,
+    activeDirectives: directivesText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    activeSkills: [
+      { name: 'rea-reverse-engineer', triggerCommand: 'rea.analyze', category: 'Proot CLI' },
+      { name: 'craft-anything-cli', triggerCommand: 'craft.run', category: 'Proot CLI' },
+    ],
+    ragSnippets: ragSnippets.slice(0, 3).map((r) => `[${r.domain}] ${r.text}`),
+    gotchas: gotchas.map((g) => ({
+      id: g.id,
+      title: g.title,
+      errorSignature: g.errorSignature,
+      mitigationRule: g.mitigationRule,
+    })),
+    attachments: [
+      {
+        displayName: 'libtarget.so',
+        isImage: false,
+        sizeBytes: 184320,
+        textSnippet: 'ELF 64-bit LSB shared object, ARM aarch64, version 1 (SYSV)',
+      },
+    ],
+    scratchpad,
+  });
+
+  const handlePing = () => {
+    appendPacket('outbound', { type: 'PING' });
+    const t = window.setTimeout(() => {
+      emitInbound({ type: 'PONG', engine: 'lilith-cpp-brain', version: '1.0' });
+    }, 120);
+    timersRef.current.push(t);
+  };
+
+  const handleRunInference = () => {
+    clearTimers();
+    const reqId = `req-${Date.now().toString(36)}`;
+    setActiveRequestId(reqId);
+    setIsRunning(true);
+    setStreamedOutput('');
+    setPendingVaultAlias(null);
+    const payload = buildInferPayload(reqId);
+    appendPacket('outbound', payload);
+
+    const schedule = (ms: number, fn: () => void) => {
+      const id = window.setTimeout(fn, ms);
+      timersRef.current.push(id);
+    };
+
+    const coreInfo = thermalThrottled
+      ? 'Thermal Override active: migrated to LITTLE cores 0-3'
+      : 'Pinned inference to Big cores 4-7 (mmap zero-copy)';
+
+    schedule(100, () => {
+      emitInbound({
+        type: 'TASK_STARTED',
+        detail: `${reqId} · ${mode}/${reasoningMode}/${swarmMode} · ${coreInfo}`,
+      });
+    });
+
+    if (prompt.toLowerCase().includes('loop breaker') || prompt.toLowerCase().includes('3-attempt')) {
+      schedule(450, () => {
+        emitInbound({ type: 'TASK_HEARTBEAT', detail: 'Attempt 1/3 failed: EACCES on /opt/lilith/rea/tmp' });
+      });
+      schedule(850, () => {
+        emitInbound({ type: 'TASK_HEARTBEAT', detail: 'Attempt 2/3 failed: EACCES on /opt/lilith/rea/tmp' });
+      });
+      schedule(1250, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Attempt 3/${loopBreakerMaxAttempts} halted by Loop Breaker · querying Gotcha List`,
+        });
+      });
+      schedule(1550, () => {
+        emitInbound({
+          type: 'GOTCHA_RECORD',
+          title: 'Proot Kali Tmpfs Read-Only Mount Failure',
+          errorSignature: 'EACCES: open("/opt/lilith/rea/tmp") inside proot-distro',
+          rootCause: 'Loop Breaker halted repeated CLI write attempts into read-only asset overlay.',
+          mitigationRule: 'Bind writable scratch dir at /tmp/lilith_proot_work before invoking REA CLI.',
+          severity: 'HIGH',
+        });
+      });
+      schedule(1850, () => {
+        emitInbound({
+          type: 'TASK_FAILED',
+          error: `Loop Breaker triggered after ${loopBreakerMaxAttempts} consecutive identical failures; Gotcha persisted.`,
+        });
+      });
+      return;
+    }
+
+    if (mode === 'Craft' || prompt.includes('GITHUB_PAT')) {
+      schedule(420, () => {
+        emitInbound({ type: 'TASK_HEARTBEAT', detail: 'Requesting GITHUB_PAT blindly from Harness Keystore' });
+        emitInbound({ type: 'VAULT_SECRET_REQUEST', alias: 'GITHUB_PAT' });
+      });
+
+      vaultResolveRef.current = (found, secret) => {
+        const resp: OutboundMessage = {
+          type: 'VAULT_SECRET_RESPONSE',
+          requestId: reqId,
+          alias: 'GITHUB_PAT',
+          secret,
+          found,
+        };
+        appendPacket('outbound', resp);
+        setPendingVaultAlias(null);
+
+        if (!found) {
+          schedule(200, () => {
+            emitInbound({
+              type: 'TASK_FAILED',
+              error: 'Blind Vault lookup returned found=false for GITHUB_PAT; Swarm Failover aborted.',
+            });
+          });
+          return;
+        }
+
+        schedule(220, () => {
+          emitInbound({
+            type: 'DYNAMIC_TAB_SCHEMA',
+            title: 'Craft Anything Synthesizer',
+            schemaJson: JSON.stringify({
+              pluginId: 'craft-anything-cli',
+              title: 'Craft Anything Synthesizer',
+              layout: 'form',
+              fields: [
+                { id: 'spec', type: 'text', label: 'Active Spec', value: 'seccomp-arm64-bpf.json' },
+                { id: 'binary', type: 'metric', label: 'Proot Binary', value: 'linux-aarch64 (verified)' },
+                { id: 'verify', type: 'toggle', label: 'Semgrep QA Gate', value: true },
+                { id: 'runCraft', type: 'action', label: 'Re-run Craft CLI' },
+              ],
+            }),
+          });
+        });
+
+        const chunks = [
+          '[Blind Vault] GITHUB_PAT resolved ephemerally in RAM (never written to SQLite/LMDB).\n',
+          '[Proot Kali] Executing /opt/lilith/bin/craft-anything --format json...\n',
+          'Synthesized minimal ARM64 seccomp allowlist and validated 0 Semgrep findings.\n',
+        ];
+        chunks.forEach((delta, idx) => {
+          schedule(520 + idx * 320, () => emitInbound({ type: 'TOKEN_DELTA', delta }));
+        });
+        schedule(1650, () => {
+          emitInbound({
+            type: 'SCRATCHPAD_UPDATE',
+            text: `${scratchpad}\n- [${reqId}] Craft Anything artifact verified via Proot CLI`,
+          });
+          emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Checkpointed & finalized` });
+        });
+      };
+      return;
+    }
+
+    if (mode === 'REA') {
+      schedule(380, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: 'Spawning LuaJIT wrapper rea_wrapper.lua inside Proot Kali Linux',
+        });
+      });
+      schedule(680, () => {
+        emitInbound({
+          type: 'DYNAMIC_TAB_SCHEMA',
+          title: 'REA Binary Inspector',
+          schemaJson: JSON.stringify({
+            pluginId: 'rea-reverse-engineer',
+            title: 'REA Binary Inspector',
+            layout: 'split',
+            fields: [
+              { id: 'target', type: 'text', label: 'Analyzed Artifact', value: '/workspace/samples/libtarget.so' },
+              { id: 'arch', type: 'metric', label: 'Architecture', value: 'AArch64 ELF64' },
+              { id: 'exports', type: 'metric', label: 'JNI Symbols', value: '14 exported' },
+              { id: 'snippet', type: 'code', label: 'Top Disassembly Slice', value: 'JNI_OnLoad:\n  stp x29, x30, [sp, #-32]!\n  bl  lilith_uds_handshake' },
+              { id: 'rerun', type: 'action', label: 'Run CFG Pass in Proot' },
+            ],
+          }),
+        });
+      });
+    } else {
+      schedule(350, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Speculative draft 0.5B (K=4) + 3B verifier · ${coreInfo}`,
+        });
+      });
+    }
+
+    const banterLine = soulBanterEnabled
+      ? '\n[Soul Matrix · Banter ON] All right, no fluff—let us tear straight into the instruction stream.'
+      : '';
+
+    const deltas = [
+      `[${activeBotName} · ${mode} / ${reasoningMode} / ${swarmMode}]\n`,
+      `inja Directives applied: ${directivesText.split('\n').filter(Boolean).length} active rules · Gotcha guards loaded: ${gotchas.length}.\n`,
+      mode === 'REA'
+        ? 'Proot CLI stdout captured from morluto/rea: detected 14 JNI exports and clean UDS framing path.'
+        : 'KV prefix cache hit (84% prompt overlap). Speculative acceptance rate: 3.1 tokens/step on mmap weights.',
+      banterLine,
+    ];
+
+    deltas.forEach((delta, idx) => {
+      schedule(750 + idx * 320, () => emitInbound({ type: 'TOKEN_DELTA', delta }));
+    });
+
+    schedule(2150, () => {
+      emitInbound({
+        type: 'SCRATCHPAD_UPDATE',
+        text: `${scratchpad}\n- [${reqId}] ${mode} pass completed (${swarmMode})`,
+      });
+      emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · 100% checkpoint saved` });
+    });
+  };
+
+  const handleCancel = () => {
+    if (!activeRequestId) return;
+    clearTimers();
+    setPendingVaultAlias(null);
+    vaultResolveRef.current = null;
+    appendPacket('outbound', { type: 'CANCEL_TASK', requestId: activeRequestId });
+    emitInbound({ type: 'TASK_FAILED', error: `Task ${activeRequestId} cancelled by Harness` });
+  };
+
+  const handleSendRawPacket = () => {
+    const trimmed = customJsonDraft.trim();
+    if (!trimmed) return;
+    appendPacket('outbound', trimmed);
+    try {
+      const parsed = JSON.parse(trimmed) as { type?: string; requestId?: string };
+      if (parsed.type === 'PING') {
+        window.setTimeout(() => {
+          emitInbound({ type: 'PONG', engine: 'lilith-cpp-brain', version: '1.0' });
+        }, 100);
+      } else if (parsed.type === 'CANCEL_TASK' && isRunning) {
+        clearTimers();
+        setPendingVaultAlias(null);
+        vaultResolveRef.current = null;
+        emitInbound({
+          type: 'TASK_FAILED',
+          error: `Task ${parsed.requestId || activeRequestId || 'unknown'} cancelled by Harness`,
+        });
+      }
+    } catch {
+      emitInbound({ type: 'TASK_FAILED', error: 'Malformed NDJSON frame' });
+    }
+  };
+
+  const filteredLogs = packetLogs.filter((l) => (logFilter === 'all' ? true : l.direction === logFilter));
+
+  return (
+    <div className="space-y-6">
+      {/* Transport Header Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-3">
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+              Unix Domain Socket NDJSON Harness
+            </h2>
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">SOCK_STREAM · UTF-8</span>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Endpoint order: <span className="font-mono">@lilith_brain_uds</span> then{' '}
+            <span className="font-mono">&lt;app_files_dir&gt;/lilith_brain.sock</span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setEndpoint('abstract')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                endpoint === 'abstract'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              @lilith_brain_uds
+            </button>
+            <button
+              type="button"
+              onClick={() => setEndpoint('filesystem')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                endpoint === 'filesystem'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              lilith_brain.sock
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={handlePing}
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Radio className="w-3.5 h-3.5 text-sky-500" />
+            <span>Send PING</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split: Request Builder (Left) + Stream & Dynamic Tab (Right) */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        {/* Outbound Request Composer */}
+        <div className="xl:col-span-5 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">INFER_REQUEST Builder</h3>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['standard', 'Speculative'],
+                  ['rea', 'REA Proot'],
+                  ['craft-vault', 'Craft + Vault'],
+                  ['loop-breaker', 'Loop Breaker'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => applyPreset(id)}
+                  className="px-2.5 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Prompt</span>
+            <textarea
+              rows={3}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              className="w-full px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </label>
+
+          <div className="grid grid-cols-3 gap-3">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Mode</span>
+              <select
+                value={mode}
+                onChange={(e) => setMode(e.target.value as InferMode)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                <option value="Standard">Standard</option>
+                <option value="REA">REA</option>
+                <option value="Craft">Craft</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Reasoning</span>
+              <select
+                value={reasoningMode}
+                onChange={(e) => setReasoningMode(e.target.value as ReasoningMode)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                <option value="Fast">Fast</option>
+                <option value="Deep Think">Deep Think</option>
+                <option value="Agentic">Agentic</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Swarm</span>
+              <select
+                value={swarmMode}
+                onChange={(e) => setSwarmMode(e.target.value as SwarmMode)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                <option value="Relay">Relay</option>
+                <option value="Parallel">Parallel</option>
+                <option value="Hybrid">Hybrid</option>
+                <option value="Failover">Failover</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">GGUF Model ID</span>
+              <input
+                type="text"
+                value={modelId}
+                onChange={(e) => setModelId(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Active Bot Name</span>
+              <input
+                type="text"
+                value={activeBotName}
+                onChange={(e) => setActiveBotName(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Active Bot System Prompt</span>
+            <input
+              type="text"
+              value={activeBotPrompt}
+              onChange={(e) => setActiveBotPrompt(e.target.value)}
+              className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Active Directives (inja template lines)
+            </span>
+            <textarea
+              rows={2}
+              value={directivesText}
+              onChange={(e) => setDirectivesText(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+          </label>
+
+          <div className="grid grid-cols-3 gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => setSoulBanterEnabled((v) => !v)}
+              className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                soulBanterEnabled
+                  ? 'bg-sky-600 text-white border-sky-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Banter: {soulBanterEnabled ? 'On' : 'Off'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setThermalThrottled((v) => !v)}
+              className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                thermalThrottled
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Thermal: {thermalThrottled ? 'LITTLE' : 'Big'}
+            </button>
+
+            <label className="flex items-center justify-between px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs">
+              <span className="text-slate-600 dark:text-slate-400">Loop Max</span>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={loopBreakerMaxAttempts}
+                onChange={(e) => setLoopBreakerMaxAttempts(Math.max(1, Number(e.target.value)))}
+                className="w-10 text-right font-mono tabular-nums bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex items-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={handleRunInference}
+              disabled={isRunning}
+              className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-md bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Dispatch INFER_REQUEST</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCancel}
+              disabled={!isRunning}
+              className="flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium rounded-md border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>CANCEL_TASK</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Live Stream + Blind Vault + Dynamic Tab */}
+        <div className="xl:col-span-7 space-y-6">
+          {/* Blind Vault Prompt if triggered */}
+          {pendingVaultAlias && (
+            <div className="border border-amber-300 dark:border-amber-700 rounded-lg bg-amber-50 dark:bg-amber-950/30 p-4 space-y-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                <KeyRound className="w-4 h-4" />
+                <span>Inbound VAULT_SECRET_REQUEST · Alias: {pendingVaultAlias}</span>
+              </div>
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                C++ Brain requested a blind Keystore lookup. Respond with VAULT_SECRET_RESPONSE without persisting the key to SQLite or LMDB.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={vaultSecretInput}
+                  onChange={(e) => setVaultSecretInput(e.target.value)}
+                  className="flex-1 min-w-[200px] px-3 py-1.5 text-xs font-mono rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => vaultResolveRef.current?.(true, vaultSecretInput)}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap shrink-0"
+                >
+                  Grant Secret (found=true)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => vaultResolveRef.current?.(false, '')}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-rose-600 hover:bg-rose-700 text-white whitespace-nowrap shrink-0"
+                >
+                  Deny (found=false)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Brain Stream Output */}
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Brain Execution Stream</h3>
+              <span className="text-xs font-mono text-slate-500 dark:text-slate-400">{lifecycleState}</span>
+            </div>
+            <pre className="min-h-[160px] max-h-[260px] overflow-y-auto p-3.5 rounded-md bg-slate-950 text-slate-100 text-xs font-mono whitespace-pre-wrap leading-relaxed border border-slate-800">
+              {streamedOutput || 'Waiting for INFER_REQUEST or PING over NDJSON socket...'}
+            </pre>
+          </div>
+
+          {/* Dynamic Tab Schema Preview (when emitted by Brain) */}
+          {dynamicTab && (
+            <DynamicTabRenderer
+              schema={dynamicTab}
+              onTriggerAction={(pluginId, actionLabel) => {
+                appendPacket('inbound', {
+                  type: 'TASK_HEARTBEAT',
+                  detail: `ctx.tab action "${actionLabel}" invoked on ${pluginId}`,
+                });
+              }}
+            />
+          )}
+
+          {/* Raw NDJSON Packet Injector + Wire Inspector */}
+          <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">NDJSON Wire Inspector</h3>
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  {(['all', 'outbound', 'inbound'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setLogFilter(f)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap shrink-0 ${
+                        logFilter === f
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPacketLogs([])}
+                  className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                  title="Clear wire log"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={customJsonDraft}
+                onChange={(e) => setCustomJsonDraft(e.target.value)}
+                placeholder='{"type":"PING"}'
+                className="flex-1 px-3 py-1.5 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={handleSendRawPacket}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-slate-900 dark:bg-slate-700 text-white hover:bg-slate-800 dark:hover:bg-slate-600 whitespace-nowrap shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Send Raw</span>
+              </button>
+            </div>
+
+            <div className="max-h-[260px] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
+              {filteredLogs.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No NDJSON frames recorded yet. Send PING or dispatch an INFER_REQUEST.
+                </div>
+              ) : (
+                filteredLogs.map((log) => (
+                  <div key={log.id} className="p-2.5 text-xs space-y-1 hover:bg-slate-50 dark:hover:bg-slate-900/50">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-mono">
+                        <span
+                          className={
+                            log.direction === 'outbound'
+                              ? 'text-sky-600 dark:text-sky-400 font-semibold'
+                              : 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                          }
+                        >
+                          {log.direction === 'outbound' ? 'HARNESS → BRAIN' : 'BRAIN → HARNESS'}
+                        </span>
+                        <span className="text-slate-400">·</span>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">{log.messageType}</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                        <span className={log.valid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                          {log.valid ? 'Valid' : log.validationNote}
+                        </span>
+                        <span>·</span>
+                        <span>{log.timestamp}</span>
+                      </div>
+                    </div>
+                    <pre className="text-[11px] font-mono text-slate-600 dark:text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">
+                      {log.rawJson}
+                    </pre>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
