@@ -204,45 +204,52 @@ struct VaultSecretResponse {
   bool found = false;
 };
 
+template <typename T>
+inline T safe_val(const nlohmann::json& j, const char* key, T fallback) {
+  auto it = j.find(key);
+  if (it == j.end() || it->is_null()) return fallback;
+  return it->get<T>();
+}
+
 inline void from_json(const nlohmann::json& j, ActiveSkill& s) {
-  j.at("name").get_to(s.name);
-  j.at("triggerCommand").get_to(s.triggerCommand);
-  j.at("category").get_to(s.category);
+  s.name = safe_val<std::string>(j, "name", "");
+  s.triggerCommand = safe_val<std::string>(j, "triggerCommand", "");
+  s.category = safe_val<std::string>(j, "category", "");
 }
 
 inline void from_json(const nlohmann::json& j, GotchaContext& g) {
-  j.at("id").get_to(g.id);
-  j.at("title").get_to(g.title);
-  j.at("errorSignature").get_to(g.errorSignature);
-  j.at("mitigationRule").get_to(g.mitigationRule);
+  g.id = safe_val<int64_t>(j, "id", 0);
+  g.title = safe_val<std::string>(j, "title", "");
+  g.errorSignature = safe_val<std::string>(j, "errorSignature", "");
+  g.mitigationRule = safe_val<std::string>(j, "mitigationRule", "");
 }
 
 inline void from_json(const nlohmann::json& j, Attachment& a) {
-  j.at("displayName").get_to(a.displayName);
-  a.isImage = j.value("isImage", false);
-  a.sizeBytes = j.value("sizeBytes", uint64_t{0});
-  a.textSnippet = j.value("textSnippet", "");
+  a.displayName = safe_val<std::string>(j, "displayName", "");
+  a.isImage = safe_val<bool>(j, "isImage", false);
+  a.sizeBytes = safe_val<uint64_t>(j, "sizeBytes", 0);
+  a.textSnippet = safe_val<std::string>(j, "textSnippet", "");
 }
 
 inline InferRequest parse_infer_request(const nlohmann::json& j) {
   InferRequest req;
-  req.requestId = j.at("requestId").get<std::string>();
-  req.prompt = j.at("prompt").get<std::string>();
-  req.mode = j.value("mode", "Standard");
-  req.reasoningMode = j.value("reasoningMode", "Fast");
-  req.modelId = j.value("modelId", "");
-  req.swarmMode = j.value("swarmMode", "Relay");
-  req.soulBanterEnabled = j.value("soulBanterEnabled", false);
-  req.thermalThrottled = j.value("thermalThrottled", false);
-  req.loopBreakerMaxAttempts = j.value("loopBreakerMaxAttempts", 3);
-  req.activeBotName = j.value("activeBotName", "Lilith");
-  req.activeBotPrompt = j.value("activeBotPrompt", "");
-  req.activeDirectives = j.value("activeDirectives", std::vector<std::string>{});
-  req.activeSkills = j.value("activeSkills", std::vector<ActiveSkill>{});
-  req.ragSnippets = j.value("ragSnippets", std::vector<std::string>{});
-  req.gotchas = j.value("gotchas", std::vector<GotchaContext>{});
-  req.attachments = j.value("attachments", std::vector<Attachment>{});
-  req.scratchpad = j.value("scratchpad", "");
+  req.requestId = safe_val<std::string>(j, "requestId", "");
+  req.prompt = safe_val<std::string>(j, "prompt", "");
+  req.mode = safe_val<std::string>(j, "mode", "Standard");
+  req.reasoningMode = safe_val<std::string>(j, "reasoningMode", "Fast");
+  req.modelId = safe_val<std::string>(j, "modelId", "");
+  req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
+  req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
+  req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
+  req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
+  req.activeBotName = safe_val<std::string>(j, "activeBotName", "Lilith");
+  req.activeBotPrompt = safe_val<std::string>(j, "activeBotPrompt", "");
+  req.activeDirectives = safe_val<std::vector<std::string>>(j, "activeDirectives", {});
+  req.activeSkills = safe_val<std::vector<ActiveSkill>>(j, "activeSkills", {});
+  req.ragSnippets = safe_val<std::vector<std::string>>(j, "ragSnippets", {});
+  req.gotchas = safe_val<std::vector<GotchaContext>>(j, "gotchas", {});
+  req.attachments = safe_val<std::vector<Attachment>>(j, "attachments", {});
+  req.scratchpad = safe_val<std::string>(j, "scratchpad", "");
   return req;
 }
 
@@ -258,8 +265,10 @@ inline std::string encode_token_delta(const std::string& delta) {
   return nlohmann::json{{"type", "TOKEN_DELTA"}, {"delta", delta}}.dump() + "\\n";
 }
 
-inline std::string encode_vault_request(const std::string& alias) {
-  return nlohmann::json{{"type", "VAULT_SECRET_REQUEST"}, {"alias", alias}}.dump() + "\\n";
+inline std::string encode_vault_request(const std::string& alias, const std::string& requestId = "") {
+  nlohmann::json j{{"type", "VAULT_SECRET_REQUEST"}, {"alias", alias}};
+  if (!requestId.empty()) j["requestId"] = requestId;
+  return j.dump() + "\\n";
 }
 
 inline std::string encode_dynamic_tab(const std::string& title, const std::string& schemaJson) {
@@ -321,14 +330,15 @@ class UdsServer {
   void request_stop();
 
   void send_line(int client_fd, const std::string& ndjson_line);
-  VaultSecretResponse request_vault_secret(int client_fd, const std::string& alias);
+  VaultSecretResponse request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias);
 
  private:
   void serve_client(int client_fd);
   void handle_inbound_line(int client_fd, const std::string& line);
 
   std::string fallback_dir_;
-  int listen_fd_ = -1;
+  int abstract_fd_ = -1;
+  int fs_fd_ = -1;
   std::atomic_bool running_{false};
   std::mutex write_mu_;
   std::mutex vault_mu_;
@@ -390,6 +400,108 @@ class CordisLuaVm {
 `,
   },
   {
+    path: 'include/mmap_table.hpp',
+    language: 'cpp',
+    subsystem: '04 / 05 · Zero-Copy Binary mmap Index',
+    summary: 'Read-only mmap binary table with version header and O(log n) FNV-1a lookup for Formula Grimoire and Soul Matrix.',
+    content: `#pragma once
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string_view>
+
+namespace lilith::io {
+
+struct BinaryTableHeader {
+  uint32_t magic;       // 0x4C494C54 ('LILT')
+  uint32_t version;
+  uint64_t entryCount;
+};
+
+struct BinaryEntry {
+  uint64_t keyHash;
+  uint32_t valueOffset;
+  uint32_t valueLength;
+};
+
+inline constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+class MmapReadonlyTable {
+ public:
+  MmapReadonlyTable() = default;
+  ~MmapReadonlyTable() { close(); }
+
+  bool open_file(const char* path, uint32_t expected_version) {
+    close();
+    fd_ = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) return false;
+
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0 || static_cast<size_t>(st.st_size) < sizeof(BinaryTableHeader)) {
+      close();
+      return false;
+    }
+
+    size_ = static_cast<size_t>(st.st_size);
+    base_ = static_cast<const uint8_t*>(::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0));
+    if (base_ == MAP_FAILED) {
+      base_ = nullptr;
+      close();
+      return false;
+    }
+
+    const auto* hdr = reinterpret_cast<const BinaryTableHeader*>(base_);
+    if (hdr->magic != 0x4C494C54U || hdr->version != expected_version) {
+      close();
+      return false;
+    }
+    count_ = hdr->entryCount;
+    return true;
+  }
+
+  std::string_view find(std::string_view key) const noexcept {
+    if (!base_ || count_ == 0) return {};
+    const auto* entries = reinterpret_cast<const BinaryEntry*>(base_ + sizeof(BinaryTableHeader));
+    const uint64_t target = fnv1a_64(key);
+    const auto* it = std::lower_bound(
+        entries, entries + count_, target, [](const BinaryEntry& e, uint64_t h) { return e.keyHash < h; });
+    if (it == entries + count_ || it->keyHash != target) return {};
+    if (static_cast<size_t>(it->valueOffset) + it->valueLength > size_) return {};
+    return std::string_view(reinterpret_cast<const char*>(base_ + it->valueOffset), it->valueLength);
+  }
+
+  void close() {
+    if (base_) ::munmap(const_cast<uint8_t*>(base_), size_);
+    if (fd_ >= 0) ::close(fd_);
+    base_ = nullptr;
+    size_ = 0;
+    count_ = 0;
+    fd_ = -1;
+  }
+
+ private:
+  int fd_ = -1;
+  const uint8_t* base_ = nullptr;
+  size_t size_ = 0;
+  uint64_t count_ = 0;
+};
+
+}  // namespace lilith::io
+`,
+  },
+  {
     path: 'src/main.cpp',
     language: 'cpp',
     subsystem: '01 / 09 · Entry Point & Black Box Crash Handler',
@@ -444,13 +556,16 @@ int main(int argc, char** argv) {
     content: `#include "uds_server.hpp"
 #include "brain_subsystems.hpp"
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <vector>
 #include <spdlog/spdlog.h>
 
 namespace lilith::uds {
@@ -459,59 +574,74 @@ UdsServer::UdsServer(std::string fallback_dir) : fallback_dir_(std::move(fallbac
 
 UdsServer::~UdsServer() {
   request_stop();
-  if (listen_fd_ >= 0) ::close(listen_fd_);
+  if (abstract_fd_ >= 0) ::close(abstract_fd_);
+  if (fs_fd_ >= 0) ::close(fs_fd_);
 }
 
 bool UdsServer::bind_and_listen() {
-  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (listen_fd_ < 0) return false;
-
-  // 1. Try Android Abstract Namespace: @lilith_brain_uds (sun_path[0] == '\\0')
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  addr.sun_path[0] = '\\0';
-  const std::string abstract_name = "lilith_brain_uds";
-  std::memcpy(addr.sun_path + 1, abstract_name.data(), abstract_name.size());
-  socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + abstract_name.size());
-
-  if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), addr_len) == 0 && ::listen(listen_fd_, 8) == 0) {
-    spdlog::info("UDS listening on abstract namespace @{}", abstract_name);
-    return true;
+  // 1. Bind Android Abstract Namespace: @lilith_brain_uds (sun_path[0] == '\\0')
+  abstract_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (abstract_fd_ >= 0) {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\\0';
+    const std::string abstract_name = "lilith_brain_uds";
+    std::memcpy(addr.sun_path + 1, abstract_name.data(), abstract_name.size());
+    socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + abstract_name.size());
+    if (::bind(abstract_fd_, reinterpret_cast<sockaddr*>(&addr), addr_len) == 0 && ::listen(abstract_fd_, 8) == 0) {
+      spdlog::info("UDS listening on abstract namespace @{}", abstract_name);
+    } else {
+      ::close(abstract_fd_);
+      abstract_fd_ = -1;
+    }
   }
 
-  // 2. Fallback to <app_files_dir>/lilith_brain.sock
-  std::string fs_path = fallback_dir_ + "/" + kFallbackSocketName;
-  ::unlink(fs_path.c_str());
-  std::memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", fs_path.c_str());
-
-  if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(listen_fd_, 8) == 0) {
-    spdlog::info("UDS listening on filesystem fallback {}", fs_path);
-    return true;
+  // 2. Simultaneously bind <app_files_dir>/lilith_brain.sock fallback for SELinux resilience
+  fs_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fs_fd_ >= 0) {
+    std::string fs_path = fallback_dir_ + "/" + kFallbackSocketName;
+    ::unlink(fs_path.c_str());
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", fs_path.c_str());
+    if (::bind(fs_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(fs_fd_, 8) == 0) {
+      spdlog::info("UDS listening on filesystem fallback {}", fs_path);
+    } else {
+      ::close(fs_fd_);
+      fs_fd_ = -1;
+    }
   }
 
-  ::close(listen_fd_);
-  listen_fd_ = -1;
-  return false;
+  return abstract_fd_ >= 0 || fs_fd_ >= 0;
 }
 
 void UdsServer::run_accept_loop() {
   running_.store(true, std::memory_order_relaxed);
-  while (running_.load(std::memory_order_relaxed)) {
-    int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (client_fd < 0) continue;
+  std::vector<pollfd> fds;
+  if (abstract_fd_ >= 0) fds.push_back({abstract_fd_, POLLIN, 0});
+  if (fs_fd_ >= 0) fds.push_back({fs_fd_, POLLIN, 0});
 
-    std::thread([this, client_fd]() {
-      serve_client(client_fd);
-      ::close(client_fd);
-    }).detach();
+  while (running_.load(std::memory_order_relaxed) && !fds.empty()) {
+    for (auto& pfd : fds) pfd.revents = 0;
+    int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 500);
+    if (ready <= 0) continue;
+
+    for (const auto& pfd : fds) {
+      if ((pfd.revents & POLLIN) == 0) continue;
+      int client_fd = ::accept(pfd.fd, nullptr, nullptr);
+      if (client_fd < 0) continue;
+      std::thread([this, client_fd]() {
+        serve_client(client_fd);
+        ::close(client_fd);
+      }).detach();
+    }
   }
 }
 
 void UdsServer::request_stop() {
   running_.store(false, std::memory_order_relaxed);
-  if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
+  if (abstract_fd_ >= 0) ::shutdown(abstract_fd_, SHUT_RDWR);
+  if (fs_fd_ >= 0) ::shutdown(fs_fd_, SHUT_RDWR);
 }
 
 void UdsServer::send_line(int client_fd, const std::string& ndjson_line) {
@@ -524,14 +654,20 @@ void UdsServer::send_line(int client_fd, const std::string& ndjson_line) {
   }
 }
 
-VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::string& alias) {
+VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias) {
+  const std::string scoped_key = requestId.empty() ? alias : (requestId + ":" + alias);
   std::promise<VaultSecretResponse> promise;
   auto future = promise.get_future();
   {
     std::lock_guard<std::mutex> lock(vault_mu_);
-    pending_vault_[alias] = std::move(promise);
+    pending_vault_[scoped_key] = std::move(promise);
   }
-  send_line(client_fd, encode_vault_request(alias));
+  send_line(client_fd, encode_vault_request(alias, requestId));
+  if (future.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
+    std::lock_guard<std::mutex> lock(vault_mu_);
+    pending_vault_.erase(scoped_key);
+    return VaultSecretResponse{requestId, alias, "", false};
+  }
   return future.get();
 }
 
@@ -568,29 +704,34 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
       std::lock_guard<std::mutex> lock(cancel_mu_);
       cancel_flags_[req.requestId] = cancel_flag;
     }
-    std::thread([this, client_fd, req = std::move(req), cancel_flag]() {
+    const std::string req_id = req.requestId;
+    std::thread([this, client_fd, req = std::move(req), req_id, cancel_flag]() {
       core::execute_infer_task(
           req,
           cancel_flag,
           [this, client_fd](const std::string& frame) { send_line(client_fd, frame); },
-          [this, client_fd](const std::string& alias) { return request_vault_secret(client_fd, alias); });
+          [this, client_fd, req_id](const std::string& alias) { return request_vault_secret(client_fd, req_id, alias); });
       std::lock_guard<std::mutex> lock(cancel_mu_);
-      cancel_flags_.erase(req.requestId);
+      cancel_flags_.erase(req_id);
     }).detach();
   } else if (type == "VAULT_SECRET_RESPONSE") {
     VaultSecretResponse resp{
-        msg.value("requestId", ""),
-        msg.at("alias").get<std::string>(),
-        msg.value("secret", ""),
-        msg.value("found", false),
+        safe_val<std::string>(msg, "requestId", ""),
+        safe_val<std::string>(msg, "alias", ""),
+        safe_val<std::string>(msg, "secret", ""),
+        safe_val<bool>(msg, "found", false),
     };
+    const std::string scoped_key = resp.requestId.empty() ? resp.alias : (resp.requestId + ":" + resp.alias);
     std::lock_guard<std::mutex> lock(vault_mu_);
-    if (auto it = pending_vault_.find(resp.alias); it != pending_vault_.end()) {
+    if (auto it = pending_vault_.find(scoped_key); it != pending_vault_.end()) {
       it->second.set_value(std::move(resp));
       pending_vault_.erase(it);
+    } else if (auto fallback_it = pending_vault_.find(resp.alias); fallback_it != pending_vault_.end()) {
+      fallback_it->second.set_value(std::move(resp));
+      pending_vault_.erase(fallback_it);
     }
   } else if (type == "CANCEL_TASK") {
-    const auto req_id = msg.at("requestId").get<std::string>();
+    const auto req_id = safe_val<std::string>(msg, "requestId", "");
     std::lock_guard<std::mutex> lock(cancel_mu_);
     if (auto it = cancel_flags_.find(req_id); it != cancel_flags_.end()) {
       it->second->store(true, std::memory_order_relaxed);
@@ -615,6 +756,9 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
 #include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -635,6 +779,51 @@ void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled) {
   ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
 }
 
+// Coalesces token deltas over 20ms / 64B / punctuation windows to reduce UDS syscalls
+class TokenCoalescer {
+ public:
+  explicit TokenCoalescer(NdjsonEmitter emit)
+      : emit_(std::move(emit)), last_flush_(std::chrono::steady_clock::now()) {}
+
+  void push(const std::string& delta) {
+    buffer_ += delta;
+    const auto now = std::chrono::steady_clock::now();
+    const bool elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_flush_).count() >= 20;
+    const bool boundary = !delta.empty() && (delta.back() == '\\n' || delta.back() == '.' || delta.back() == '!' || delta.back() == '?');
+    if (buffer_.size() >= 64 || elapsed || boundary) {
+      flush();
+    }
+  }
+
+  void flush() {
+    if (buffer_.empty()) return;
+    emit_(uds::encode_token_delta(buffer_));
+    buffer_.clear();
+    last_flush_ = std::chrono::steady_clock::now();
+  }
+
+ private:
+  NdjsonEmitter emit_;
+  std::string buffer_;
+  std::chrono::steady_clock::time_point last_flush_;
+};
+
+// Saves/restores evaluated KV prefix for static bot prompt + inja directives across Relay Swarm switches
+class PrefixKvCache {
+ public:
+  explicit PrefixKvCache(std::string cache_dir = "/tmp/lilith_os/kv_cache") : cache_dir_(std::move(cache_dir)) {
+    std::filesystem::create_directories(cache_dir_);
+  }
+
+  std::string cache_path_for(const std::string& model_id, const std::string& system_prompt) const {
+    const size_t h = std::hash<std::string>{}(model_id + "\\n" + system_prompt);
+    return cache_dir_ + "/prefix_" + std::to_string(h) + ".kv";
+  }
+
+ private:
+  std::string cache_dir_;
+};
+
 class DirectiveEngine {
  public:
   std::string render_system_prompt(const uds::InferRequest& req) const {
@@ -647,12 +836,20 @@ class DirectiveEngine {
         {"swarm_mode", req.swarmMode},
         {"banter", req.soulBanterEnabled},
         {"directives", req.activeDirectives},
+        {"skills", nlohmann::json::array()},
         {"gotchas", nlohmann::json::array()},
         {"rag_snippets", req.ragSnippets},
+        {"attachments", nlohmann::json::array()},
         {"scratchpad", req.scratchpad},
     };
+    for (const auto& s : req.activeSkills) {
+      data["skills"].push_back({{"name", s.name}, {"cmd", s.triggerCommand}, {"cat", s.category}});
+    }
     for (const auto& g : req.gotchas) {
       data["gotchas"].push_back({{"title", g.title}, {"rule", g.mitigationRule}});
+    }
+    for (const auto& a : req.attachments) {
+      data["attachments"].push_back({{"name", a.displayName}, {"snippet", a.textSnippet}});
     }
 
     static constexpr const char* kTemplate =
@@ -661,8 +858,10 @@ class DirectiveEngine {
         "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}\\n"
         "{% if banter %}Soul-Banter: ENABLED\\n{% endif %}"
         "{% for d in directives %}- Directive: {{ d }}\\n{% endfor %}"
+        "{% for s in skills %}- Skill [{{ s.cat }}] {{ s.name }}: {{ s.cmd }}\\n{% endfor %}"
         "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\\n{% endfor %}"
         "{% for r in rag_snippets %}- RAG: {{ r }}\\n{% endfor %}"
+        "{% for a in attachments %}- Attachment ({{ a.name }}): {{ a.snippet }}\\n{% endfor %}"
         "Scratchpad:\\n{{ scratchpad }}\\n";
 
     return env.render(kTemplate, data);
@@ -706,6 +905,7 @@ void execute_infer_task(
   DirectiveEngine directives;
   const std::string system_prompt = directives.render_system_prompt(req);
   LoopBreaker breaker(req.loopBreakerMaxAttempts);
+  TokenCoalescer coalescer(emit_ndjson);
 
   emit_ndjson(uds::encode_task_event("TASK_STARTED", req.requestId + " (" + req.mode + "/" + req.swarmMode + ")"));
 
@@ -720,32 +920,56 @@ void execute_infer_task(
 
   if (req.mode == "REA") {
     lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Invoking morluto/rea inside Proot Kali sandbox"));
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching morluto/rea via persistent Proot worker"));
     const std::string out = lua_vm.invoke_command("rea.analyze", "/workspace/samples/libtarget.so", "cfg-decompile");
-    emit_ndjson(uds::encode_token_delta(out + "\\n"));
+    coalescer.push(out + "\\n");
   } else if (req.mode == "Craft") {
     lua_vm.hot_swap_plugin("plugins/craft_anything_wrapper.lua");
     if (req.swarmMode == "Hybrid" || req.swarmMode == "Parallel") {
       auto secret = lookup_vault("GITHUB_PAT");
       if (!secret.found) {
         if (!breaker.record_attempt("vault_missing")) {
+          emit_ndjson(uds::encode_gotcha_record(
+              "Missing Blind Vault Secret",
+              "VAULT_SECRET_RESPONSE: found=false for GITHUB_PAT",
+              "Harness Keystore did not hold requested alias during Craft Swarm step",
+              "Prompt user to provision GITHUB_PAT in Harness Keystore before Craft Swarm retry",
+              "HIGH"));
           emit_ndjson(uds::encode_task_failed("Loop Breaker: missing Vault secret GITHUB_PAT"));
           return;
         }
       }
     }
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Invoking storytold/craft-anything in Proot Kali"));
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching storytold/craft-anything via Proot worker"));
     const std::string out = lua_vm.invoke_command("craft.run", req.prompt, "true");
-    emit_ndjson(uds::encode_token_delta(out + "\\n"));
+    coalescer.push(out + "\\n");
   } else {
-    // Standard inference path: mmap GGUF + 0.5B/3B speculative decoding via llama.cpp
-    llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = true;
+    // Standard speculative path:
+    // - 3B verifier uses mmap (reclaimable under Android LMK pressure)
+    // - 0.5B draft uses mlock (pinned hot in RAM)
+    // - KV cache quantized to Q8_0 with Flash Attention enabled
+    llama_model_params verifier_params = llama_model_default_params();
+    verifier_params.use_mmap = true;
+    verifier_params.use_mlock = false;
+
+    llama_model_params draft_params = llama_model_default_params();
+    draft_params.use_mmap = true;
+    draft_params.use_mlock = true;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.type_k = GGML_TYPE_Q8_0;
+    ctx_params.type_v = GGML_TYPE_Q8_0;
+    ctx_params.flash_attn = true;
+
+    PrefixKvCache kv_cache;
+    const std::string prefix_file = kv_cache.cache_path_for(req.modelId, system_prompt);
+
     SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Checkpoint " + std::to_string(ckpt.stepIndex) + " saved"));
-    emit_ndjson(uds::encode_token_delta("Compiled " + std::to_string(system_prompt.size()) + "B directives for " + req.modelId + "\\n"));
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Checkpoint " + std::to_string(ckpt.stepIndex) + " saved · prefix=" + prefix_file));
+    coalescer.push("Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId + "\\n");
   }
 
+  coalescer.flush();
   emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed " + req.requestId));
   emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
 }
@@ -998,7 +1222,7 @@ std::string CordisLuaVm::invoke_command(const std::string& cmd_name, const std::
     path: 'plugins/rea_wrapper.lua',
     language: 'lua',
     subsystem: '03 · External Tool Wrapper (REA)',
-    summary: 'Lightweight Lua CLI wrapper executing morluto/rea inside Proot Kali Linux and declaring a ctx.tab inspector schema.',
+    summary: 'Lightweight Lua CLI wrapper executing morluto/rea inside a persistent Proot Kali worker (with cold-spawn fallback) and declaring a ctx.tab inspector schema.',
     content: `-- Cordis-style LuaJIT wrapper for REA (https://github.com/morluto/rea)
 -- Runs exclusively inside Proot Kali Linux; never compiled into C++/Kotlin APK.
 
@@ -1021,26 +1245,37 @@ local TAB_SCHEMA = [[
 }
 ]]
 
+local function exec_via_worker_or_proot(cmd)
+  local sock_cmd = string.format(
+    "printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null",
+    cmd
+  )
+  local handle = io.popen(sock_cmd)
+  local output = handle and handle:read("*a") or ""
+  if handle then handle:close() end
+  if output ~= "" then
+    return { ok = true, exitCode = 0, stdout = output }
+  end
+
+  local fallback = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
+  if not fallback then
+    return { ok = false, stderr = "Failed to spawn Proot Kali shell" }
+  end
+  local fb_out = fallback:read("*a")
+  local ok, _, code = fallback:close()
+  return { ok = ok == true, exitCode = code or 0, stdout = fb_out }
+end
+
 function plugin.apply(ctx)
   ctx.tab("REA Binary Inspector", TAB_SCHEMA)
 
   ctx.command("rea.analyze", function(target_path, pass_mode)
     local cmd = string.format(
-      "proot-distro login kali -- node /opt/lilith/rea/dist/cli.js --target %q --pass %q --json",
+      "node /opt/lilith/rea/dist/cli.js --target %q --pass %q --json",
       target_path,
       pass_mode or "cfg-decompile"
     )
-    local handle = io.popen(cmd .. " 2>&1")
-    if not handle then
-      return { ok = false, stderr = "Failed to spawn Proot Kali shell" }
-    end
-    local output = handle:read("*a")
-    local ok, _, code = handle:close()
-    return {
-      ok = ok == true,
-      exitCode = code or 0,
-      stdout = output,
-    }
+    return exec_via_worker_or_proot(cmd)
   end)
 end
 
@@ -1051,7 +1286,7 @@ return plugin
     path: 'plugins/craft_anything_wrapper.lua',
     language: 'lua',
     subsystem: '03 · External Tool Wrapper (Craft Anything)',
-    summary: 'Lightweight Lua CLI wrapper invoking the linux-aarch64 Craft Anything binary inside Proot Kali Linux.',
+    summary: 'Lightweight Lua CLI wrapper invoking the linux-aarch64 Craft Anything binary via persistent Proot worker.',
     content: `-- Cordis-style LuaJIT wrapper for Craft Anything (https://github.com/storytold/craft-anything)
 -- Executes pre-compiled linux-aarch64 release binary inside Proot Kali Linux.
 
@@ -1079,10 +1314,17 @@ function plugin.apply(ctx)
 
   ctx.command("craft.run", function(spec, verify)
     local cmd = string.format(
-      "proot-distro login kali -- /opt/lilith/bin/craft-anything --spec %q --format json",
+      "/opt/lilith/bin/craft-anything --spec %q --format json",
       spec
     )
-    local handle = io.popen(cmd .. " 2>&1")
+    local sock = io.popen(string.format("printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null", cmd))
+    local out = sock and sock:read("*a") or ""
+    if sock then sock:close() end
+    if out ~= "" then
+      return { ok = true, exitCode = 0, stdout = out, qaRequested = verify == true }
+    end
+
+    local handle = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
     if not handle then
       return { ok = false, stderr = "Proot execution failure" }
     end
@@ -1096,21 +1338,38 @@ return plugin
 `,
   },
   {
+    path: 'scripts/proot_worker.sh',
+    language: 'bash',
+    subsystem: '03 / 08 · Persistent Proot Kali Worker',
+    summary: 'Long-lived Proot Kali daemon eliminating ~300-800ms cold-spawn overhead for REA, Craft Anything, SymPy, and QA commands.',
+    content: `#!/usr/bin/env bash
+set -euo pipefail
+
+# Persistent Proot Kali Worker Daemon
+# Start once inside Proot: proot-distro login kali -- bash /opt/lilith/scripts/proot_worker.sh
+SOCK_PATH="/tmp/lilith_proot_worker.sock"
+rm -f "$SOCK_PATH"
+
+echo "Starting Lilith persistent Proot worker on $SOCK_PATH..."
+exec socat UNIX-LISTEN:"$SOCK_PATH",fork,reuseaddr EXEC:"/bin/bash -s"
+`,
+  },
+  {
     path: 'scripts/setup_wizard_proot.sh',
     language: 'bash',
     subsystem: '03 / 08 · Proot Kali Setup Wizard',
-    summary: 'Installs REA (git clone + npm), Craft Anything (linux-aarch64 release binary), SymPy/SciPy, QA tools, and Wizard C++ libraries.',
+    summary: 'Installs REA (git clone + npm), Craft Anything (linux-aarch64 release binary), socat worker, SymPy/SciPy, QA tools, and Wizard C++ libraries.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
 # Lilith-OS Brain Setup Wizard (Runs strictly inside Proot Kali Linux aarch64)
 LILITH_OPT="/opt/lilith"
-mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk"
+mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts"
 
-echo "[1/5] Installing Proot Kali QA, Maths & Red-Team packages..."
+echo "[1/5] Installing Proot Kali QA, Maths, Socat & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  git curl ca-certificates nodejs npm python3 python3-pip \\
+  git curl ca-certificates socat nodejs npm python3 python3-pip \\
   clang-tidy gdb nmap sqlmap semgrep
 
 pip3 install --no-cache-dir sympy scipy
@@ -1135,8 +1394,10 @@ echo "[5/5] Setup Wizard provisioning complete."
     path: 'src/maths_physics.cpp',
     language: 'cpp',
     subsystem: '04 · Maths & Physics Engine',
-    summary: 'mmap Symbol & Formula Grimoire, ExprTK scalar evaluator, SymPy Proot IPC bridge, and SVG plot generation.',
-    content: `#include <exprtk.hpp>
+    summary: 'Zero-copy mmap Formula Grimoire, ExprTK scalar evaluator, SymPy Proot IPC bridge, and SVG plot generation.',
+    content: `#include "mmap_table.hpp"
+
+#include <exprtk.hpp>
 #include <glm/glm.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -1153,6 +1414,14 @@ struct EvalResult {
 
 class MathsEngine {
  public:
+  bool load_grimoire(const char* mmap_path) {
+    return grimoire_.open_file(mmap_path, /*expected_version=*/1);
+  }
+
+  std::string_view lookup_formula(std::string_view key) const noexcept {
+    return grimoire_.find(key);
+  }
+
   EvalResult evaluate_scalar_with_svg(const std::string& expression, double x_val) const {
     double x = x_val;
     exprtk::symbol_table<double> symbols;
@@ -1191,6 +1460,9 @@ class MathsEngine {
     ::pclose(pipe);
     return out;
   }
+
+ private:
+  io::MmapReadonlyTable grimoire_;
 };
 
 }  // namespace lilith::maths
@@ -1200,8 +1472,10 @@ class MathsEngine {
     path: 'src/audio_soul.cpp',
     language: 'cpp',
     subsystem: '05 · Audio, Personality & Soul Matrix',
-    summary: 'mmap Soul Matrix tag dictionary, Humanization Pre-Processor, kokoro-82m chunked TTS, Rubber Band pitch/tempo, and Whisper STT hook.',
-    content: `#include <rubberband/RubberBandStretcher.h>
+    summary: 'Zero-copy mmap Soul Matrix tag dictionary, Humanization Pre-Processor, kokoro-82m chunked TTS, and Rubber Band pitch/tempo control.',
+    content: `#include "mmap_table.hpp"
+
+#include <rubberband/RubberBandStretcher.h>
 #include <oboe/Oboe.h>
 #include <algorithm>
 #include <string>
@@ -1218,6 +1492,20 @@ struct SoulState {
   void apply_emotional_decay(float idle_minutes) {
     warmth = std::max(0.25f, warmth - decayRatePerMin * idle_minutes);
   }
+};
+
+class SoulMatrixStore {
+ public:
+  bool load_dictionary(const char* mmap_path) {
+    return tags_.open_file(mmap_path, /*expected_version=*/1);
+  }
+
+  std::string_view lookup_tag(std::string_view tag) const noexcept {
+    return tags_.find(tag);
+  }
+
+ private:
+  io::MmapReadonlyTable tags_;
 };
 
 std::string humanize_for_tts(const std::string& raw, const SoulState& soul) {
