@@ -502,6 +502,139 @@ class MmapReadonlyTable {
 `,
   },
   {
+    path: 'include/soul_matrix.hpp',
+    language: 'cpp',
+    subsystem: '05 · Full-Spectrum Soul Matrix & Prosody',
+    summary: '6D continuous Affect Space, 32-emotion spectrum centroids, exponential half-life decay, Whisper cadence mirroring, Top-K blending, and syntax-aware TTS prosody.',
+    content: `#pragma once
+
+#include <array>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lilith::audio {
+
+struct AffectVector {
+  float valence = 0.45f;      // -1.0 (sad/distressed) .. +1.0 (happy/euphoric)
+  float arousal = 0.42f;      //  0.0 (calm/sleepy)    ..  1.0 (intense/startled)
+  float dominance = 0.52f;    //  0.0 (bashful/shy)    ..  1.0 (bold/defiant)
+  float playfulness = 0.45f;  //  0.0 (deadpan)        ..  1.0 (playful/naughty)
+  float affection = 0.55f;    //  0.0 (guarded)        ..  1.0 (tender/flirty)
+  float focus = 0.72f;        //  0.0 (wandering)      ..  1.0 (laser-analytical)
+};
+
+struct EmotionCentroid {
+  const char* id;
+  const char* label;
+  bool requiresBanter;
+  AffectVector vec;
+  float pitchScale;
+  float timeRatio;
+  const char* cue;
+};
+
+struct PersonalityPreset {
+  const char* id;
+  const char* name;
+  AffectVector baseline;
+  float halfLifeMin;
+  float mirrorGain;
+};
+
+struct WhisperProsodyFrame {
+  float wordsPerSec = 2.4f;
+  float rmsEnergy = 0.35f;
+  float pauseRatio = 0.18f;
+  float textSentiment = 0.0f;  // -1.0 .. +1.0
+};
+
+struct BlendedEmotion {
+  const EmotionCentroid* emotion = nullptr;
+  float weight = 0.0f;
+};
+
+struct TtsProsodyChunk {
+  std::string text;
+  bool isTechnical = false;
+  float pitchScale = 1.0f;
+  float timeRatio = 1.0f;
+  std::string emotionTag;
+};
+
+class SoulMatrixEngine {
+ public:
+  explicit SoulMatrixEngine(std::string lmdb_env_dir = "/tmp/lilith_os/soul_lmdb");
+
+  void apply_preset(std::string_view preset_id);
+  void apply_exponential_decay(float dt_minutes);
+  void mirror_whisper_cadence(const WhisperProsodyFrame& stt);
+
+  std::vector<BlendedEmotion> top_k_blend(bool banter_enabled, bool failure_suppressed, size_t k = 3) const;
+  std::string format_inja_blend(bool banter_enabled, bool failure_suppressed) const;
+  std::vector<TtsProsodyChunk> humanize_and_chunk(
+      const std::string& raw_reply,
+      bool banter_enabled,
+      bool failure_suppressed) const;
+
+  void save_rapport_lmdb(const std::string& bot_id) const;
+  void load_rapport_lmdb(const std::string& bot_id);
+
+  const AffectVector& state() const noexcept { return state_; }
+  void set_state(const AffectVector& v) noexcept { state_ = v; }
+
+ private:
+  std::string lmdb_dir_;
+  AffectVector baseline_;
+  AffectVector state_;
+  float half_life_min_ = 25.0f;
+  float mirror_gain_ = 0.65f;
+};
+
+inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
+    // Warm (6)
+    {"happy", "Happy", false, {0.82f, 0.58f, 0.55f, 0.52f, 0.65f, 0.55f}, 1.04f, 1.02f, "bright, upbeat cadence"},
+    {"euphoric", "Euphoric", false, {0.96f, 0.88f, 0.68f, 0.65f, 0.78f, 0.40f}, 1.08f, 1.07f, "energetic, celebratory"},
+    {"affectionate", "Affectionate", false, {0.78f, 0.40f, 0.45f, 0.38f, 0.92f, 0.48f}, 0.98f, 0.95f, "soft, lingering warmth"},
+    {"tender", "Tender", false, {0.68f, 0.26f, 0.35f, 0.22f, 0.88f, 0.52f}, 0.96f, 0.92f, "gentle, unhurried breath"},
+    {"proud", "Proud", false, {0.74f, 0.55f, 0.80f, 0.30f, 0.58f, 0.76f}, 1.01f, 0.98f, "assured, grounded tone"},
+    {"serene", "Serene", false, {0.55f, 0.14f, 0.50f, 0.15f, 0.54f, 0.70f}, 0.97f, 0.91f, "calm, steady pacing"},
+    // Playful & Spicy (8)
+    {"playful", "Playful", false, {0.75f, 0.68f, 0.56f, 0.92f, 0.62f, 0.45f}, 1.05f, 1.05f, "light, bouncy inflection"},
+    {"flirty", "Flirty", true, {0.76f, 0.66f, 0.62f, 0.80f, 0.94f, 0.35f}, 1.02f, 0.96f, "warm, teasing lilt"},
+    {"naughty", "Naughty", true, {0.58f, 0.80f, 0.82f, 0.96f, 0.82f, 0.30f}, 0.99f, 1.03f, "bold, mischievous smirk"},
+    {"mischievous", "Mischievous", true, {0.60f, 0.70f, 0.70f, 0.94f, 0.52f, 0.52f}, 1.04f, 1.06f, "quick, conspiratorial"},
+    {"bashful", "Bashful", false, {0.44f, 0.52f, 0.12f, 0.42f, 0.82f, 0.40f}, 1.06f, 0.94f, "soft hesitation, shy pause"},
+    {"coy", "Coy", true, {0.56f, 0.48f, 0.32f, 0.74f, 0.85f, 0.38f}, 1.04f, 0.95f, "playful understatement"},
+    {"sassy", "Sassy", true, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
+    {"teasing", "Teasing", true, {0.64f, 0.62f, 0.68f, 0.88f, 0.72f, 0.48f}, 1.03f, 1.02f, "knowing amusement"},
+    // Analytical (6)
+    {"focused", "Focused", false, {0.15f, 0.45f, 0.68f, 0.10f, 0.22f, 0.96f}, 0.99f, 1.02f, "crisp, zero-filler clarity"},
+    {"curious", "Curious", false, {0.46f, 0.58f, 0.44f, 0.45f, 0.42f, 0.82f}, 1.04f, 1.01f, "inquisitive upward lift"},
+    {"intrigued", "Intrigued", false, {0.38f, 0.62f, 0.54f, 0.40f, 0.46f, 0.86f}, 1.02f, 0.99f, "attentive, leaning in"},
+    {"determined", "Determined", false, {0.25f, 0.70f, 0.86f, 0.12f, 0.28f, 0.94f}, 0.97f, 1.04f, "firm, decisive cadence"},
+    {"wry", "Wry", false, {0.20f, 0.38f, 0.72f, 0.64f, 0.30f, 0.80f}, 0.96f, 0.97f, "dry, deadpan irony"},
+    {"stoic", "Stoic", false, {0.04f, 0.22f, 0.76f, 0.06f, 0.15f, 0.92f}, 0.95f, 0.96f, "even, unshakeable calm"},
+    // Vulnerable (6)
+    {"sad", "Sad", false, {-0.78f, 0.24f, 0.20f, 0.05f, 0.42f, 0.38f}, 0.93f, 0.89f, "quiet, trailing cadence"},
+    {"melancholic", "Melancholic", false, {-0.64f, 0.18f, 0.26f, 0.08f, 0.48f, 0.45f}, 0.94f, 0.88f, "reflective, wistful tone"},
+    {"lonely", "Lonely", false, {-0.58f, 0.22f, 0.18f, 0.10f, 0.68f, 0.32f}, 0.95f, 0.90f, "soft longing"},
+    {"nostalgic", "Nostalgic", false, {0.12f, 0.26f, 0.34f, 0.22f, 0.66f, 0.44f}, 0.97f, 0.92f, "warm, bittersweet recall"},
+    {"pensive", "Pensive", false, {-0.14f, 0.24f, 0.40f, 0.12f, 0.38f, 0.74f}, 0.96f, 0.93f, "measured contemplation"},
+    {"apologetic", "Apologetic", false, {-0.34f, 0.42f, 0.16f, 0.08f, 0.62f, 0.60f}, 0.98f, 0.95f, "sincere, gentle accountability"},
+    // High-Arousal (6)
+    {"frustrated", "Frustrated", false, {-0.58f, 0.82f, 0.70f, 0.08f, 0.18f, 0.72f}, 0.98f, 1.08f, "clipped, urgent tempo"},
+    {"anxious", "Anxious", false, {-0.52f, 0.84f, 0.18f, 0.06f, 0.36f, 0.56f}, 1.06f, 1.09f, "quickened, tense breathing"},
+    {"skeptical", "Skeptical", false, {-0.18f, 0.48f, 0.74f, 0.24f, 0.16f, 0.86f}, 0.96f, 0.97f, "guarded, probing inflection"},
+    {"protective", "Protective", false, {0.28f, 0.76f, 0.90f, 0.08f, 0.78f, 0.88f}, 0.95f, 1.02f, "steady, fierce resolve"},
+    {"defiant", "Defiant", true, {-0.22f, 0.86f, 0.94f, 0.36f, 0.24f, 0.74f}, 0.97f, 1.06f, "unapologetic intensity"},
+    {"startled", "Startled", false, {-0.16f, 0.92f, 0.24f, 0.18f, 0.30f, 0.48f}, 1.09f, 1.10f, "sudden sharp intake"},
+}};
+
+}  // namespace lilith::audio
+`,
+  },
+  {
     path: 'src/main.cpp',
     language: 'cpp',
     subsystem: '01 / 09 · Entry Point & Black Box Crash Handler',
@@ -748,6 +881,7 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
     subsystem: '01 / 07 / 09 / 10 · Core Inference, Swarm, Checkpoints & Directives',
     summary: 'Speculative 0.5B/3B llama.cpp mmap driver, ARM big.LITTLE affinity with thermal override, Swarm router, Computational Checkpointing, inja Directives, and 3-attempt Loop Breaker.',
     content: `#include "brain_subsystems.hpp"
+#include "soul_matrix.hpp"
 
 #include <sched.h>
 #include <sys/mman.h>
@@ -826,7 +960,10 @@ class PrefixKvCache {
 
 class DirectiveEngine {
  public:
-  std::string render_system_prompt(const uds::InferRequest& req) const {
+  std::string render_system_prompt(
+      const uds::InferRequest& req,
+      const std::string& soul_blend,
+      bool banter_suppressed) const {
     inja::Environment env;
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
@@ -834,7 +971,8 @@ class DirectiveEngine {
         {"mode", req.mode},
         {"reasoning_mode", req.reasoningMode},
         {"swarm_mode", req.swarmMode},
-        {"banter", req.soulBanterEnabled},
+        {"banter", req.soulBanterEnabled && !banter_suppressed},
+        {"soul_blend", soul_blend},
         {"directives", req.activeDirectives},
         {"skills", nlohmann::json::array()},
         {"gotchas", nlohmann::json::array()},
@@ -856,6 +994,7 @@ class DirectiveEngine {
         "Identity: {{ bot_name }}\\n"
         "{{ bot_prompt }}\\n"
         "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}\\n"
+        "Soul={{ soul_blend }}\\n"
         "{% if banter %}Soul-Banter: ENABLED\\n{% endif %}"
         "{% for d in directives %}- Directive: {{ d }}\\n{% endfor %}"
         "{% for s in skills %}- Skill [{{ s.cat }}] {{ s.name }}: {{ s.cmd }}\\n{% endfor %}"
@@ -902,8 +1041,13 @@ void execute_infer_task(
     const VaultLookupFn& lookup_vault) {
   pin_thread_cluster(CoreCluster::BigCores, req.thermalThrottled);
 
+  audio::SoulMatrixEngine soul;
+  soul.load_rapport_lmdb(req.activeBotName);
+  const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
+  const std::string soul_blend = soul.format_inja_blend(req.soulBanterEnabled, banter_suppressed);
+
   DirectiveEngine directives;
-  const std::string system_prompt = directives.render_system_prompt(req);
+  const std::string system_prompt = directives.render_system_prompt(req, soul_blend, banter_suppressed);
   LoopBreaker breaker(req.loopBreakerMaxAttempts);
   TokenCoalescer coalescer(emit_ndjson);
 
@@ -1471,28 +1615,218 @@ class MathsEngine {
   {
     path: 'src/audio_soul.cpp',
     language: 'cpp',
-    subsystem: '05 · Audio, Personality & Soul Matrix',
-    summary: 'Zero-copy mmap Soul Matrix tag dictionary, Humanization Pre-Processor, kokoro-82m chunked TTS, and Rubber Band pitch/tempo control.',
+    subsystem: '05 · Audio, Personality & Full-Spectrum Soul Matrix',
+    summary: 'Implements 6D Affect Space, 32-emotion blending, exponential half-life decay, Whisper STT cadence mirroring, LMDB rapport memory, syntax-aware humanization, and per-clause Rubber Band TTS chunking.',
     content: `#include "mmap_table.hpp"
+#include "soul_matrix.hpp"
 
+#include <lmdb.h>
 #include <rubberband/RubberBandStretcher.h>
 #include <oboe/Oboe.h>
 #include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace lilith::audio {
 
-struct SoulState {
-  float warmth = 0.72f;
-  float decayRatePerMin = 0.04f;
-  float mirroringWeight = 0.65f;
-  bool banterEnabled = false;
+namespace {
+float clamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
+float clamp11(float v) { return std::clamp(v, -1.0f, 1.0f); }
+}  // namespace
 
-  void apply_emotional_decay(float idle_minutes) {
-    warmth = std::max(0.25f, warmth - decayRatePerMin * idle_minutes);
+SoulMatrixEngine::SoulMatrixEngine(std::string lmdb_env_dir) : lmdb_dir_(std::move(lmdb_env_dir)) {
+  std::filesystem::create_directories(lmdb_dir_);
+  apply_preset("balanced-companion");
+}
+
+void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
+  static constexpr std::array<PersonalityPreset, 6> kPresets = {{
+      {"balanced-companion", "Balanced Companion", {0.45f, 0.42f, 0.52f, 0.45f, 0.55f, 0.72f}, 25.0f, 0.65f},
+      {"playful-muse", "Playful Muse", {0.72f, 0.64f, 0.58f, 0.85f, 0.82f, 0.45f}, 35.0f, 0.82f},
+      {"shy-devotee", "Bashful Devotee", {0.52f, 0.38f, 0.22f, 0.42f, 0.84f, 0.58f}, 40.0f, 0.75f},
+      {"wry-strategist", "Wry Strategist", {0.18f, 0.48f, 0.78f, 0.56f, 0.28f, 0.88f}, 20.0f, 0.45f},
+      {"stoic-tactician", "Stoic Tactician", {0.10f, 0.32f, 0.74f, 0.12f, 0.20f, 0.94f}, 15.0f, 0.30f},
+      {"unfiltered-rebel", "Unfiltered Rebel", {0.35f, 0.78f, 0.86f, 0.90f, 0.68f, 0.50f}, 30.0f, 0.70f},
+  }};
+  for (const auto& p : kPresets) {
+    if (p.id == preset_id) {
+      baseline_ = p.baseline;
+      state_ = p.baseline;
+      half_life_min_ = p.halfLifeMin;
+      mirror_gain_ = p.mirrorGain;
+      return;
+    }
   }
-};
+}
+
+void SoulMatrixEngine::apply_exponential_decay(float dt_minutes) {
+  if (dt_minutes <= 0.0f) return;
+  const float factor = std::exp(-0.69314718f * dt_minutes / std::max(1.0f, half_life_min_));
+  auto lerp = [factor](float cur, float base) { return base + (cur - base) * factor; };
+  state_.valence = lerp(state_.valence, baseline_.valence);
+  state_.arousal = lerp(state_.arousal, baseline_.arousal);
+  state_.dominance = lerp(state_.dominance, baseline_.dominance);
+  state_.playfulness = lerp(state_.playfulness, baseline_.playfulness);
+  state_.affection = lerp(state_.affection, baseline_.affection);
+  state_.focus = lerp(state_.focus, baseline_.focus);
+}
+
+void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
+  // Fast, clipped speech signals urgency/debugging -> raise focus & arousal, trim playfulness
+  const float rate_norm = clamp01((stt.wordsPerSec - 1.5f) / 2.5f);
+  state_.arousal = clamp01(state_.arousal + mirror_gain_ * 0.25f * (stt.rmsEnergy + rate_norm - 0.8f));
+  state_.focus = clamp01(state_.focus + mirror_gain_ * 0.20f * (rate_norm - stt.pauseRatio));
+  state_.valence = clamp11(state_.valence + mirror_gain_ * 0.30f * stt.textSentiment);
+  if (stt.wordsPerSec > 3.2f) {
+    state_.playfulness = clamp01(state_.playfulness * 0.75f);
+  }
+}
+
+std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
+    bool banter_enabled,
+    bool failure_suppressed,
+    size_t k) const {
+  AffectVector eff = state_;
+  if (failure_suppressed) {
+    eff.playfulness = std::min(eff.playfulness, 0.15f);
+    eff.affection = std::min(eff.affection, 0.35f);
+    eff.focus = std::max(eff.focus, 0.88f);
+  }
+  const bool allow_spicy = banter_enabled && !failure_suppressed;
+
+  struct Scored {
+    const EmotionCentroid* ptr;
+    float score;
+  };
+  std::vector<Scored> all;
+  all.reserve(kEmotionSpectrum.size());
+
+  for (const auto& e : kEmotionSpectrum) {
+    if (e.requiresBanter && !allow_spicy) continue;
+    const float d2 =
+        (eff.valence - e.vec.valence) * (eff.valence - e.vec.valence) +
+        (eff.arousal - e.vec.arousal) * (eff.arousal - e.vec.arousal) +
+        (eff.dominance - e.vec.dominance) * (eff.dominance - e.vec.dominance) +
+        (eff.playfulness - e.vec.playfulness) * (eff.playfulness - e.vec.playfulness) +
+        (eff.affection - e.vec.affection) * (eff.affection - e.vec.affection) +
+        (eff.focus - e.vec.focus) * (eff.focus - e.vec.focus);
+    all.push_back({&e, std::exp(-d2 * 3.2f)});
+  }
+
+  const size_t n = std::min(k, all.size());
+  std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n), all.end(),
+                    [](const Scored& a, const Scored& b) { return a.score > b.score; });
+
+  float sum = 0.0f;
+  for (size_t i = 0; i < n; ++i) sum += all[i].score;
+  if (sum <= 0.0f) sum = 1.0f;
+
+  std::vector<BlendedEmotion> out;
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back({all[i].ptr, all[i].score / sum});
+  }
+  return out;
+}
+
+std::string SoulMatrixEngine::format_inja_blend(bool banter_enabled, bool failure_suppressed) const {
+  auto top = top_k_blend(banter_enabled, failure_suppressed, 3);
+  std::ostringstream ss;
+  for (size_t i = 0; i < top.size(); ++i) {
+    if (i > 0) ss << " + ";
+    ss << static_cast<int>(std::round(top[i].weight * 100.0f)) << "% " << top[i].emotion->label;
+  }
+  if (!top.empty()) ss << " (" << top[0].emotion->cue << ")";
+  return ss.str();
+}
+
+std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
+    const std::string& raw_reply,
+    bool banter_enabled,
+    bool failure_suppressed) const {
+  auto top = top_k_blend(banter_enabled, failure_suppressed, 3);
+  float pitch = 1.0f;
+  float tempo = 1.0f;
+  std::string tag = "Neutral";
+  if (!top.empty()) {
+    pitch = 0.0f;
+    tempo = 0.0f;
+    for (const auto& b : top) {
+      pitch += b.emotion->pitchScale * b.weight;
+      tempo += b.emotion->timeRatio * b.weight;
+    }
+    tag = top[0].emotion->label;
+  }
+
+  // Syntax-aware split: protect fenced code blocks from filler injection & prosody shifts
+  std::vector<TtsProsodyChunk> chunks;
+  size_t pos = 0;
+  while (pos < raw_reply.size()) {
+    size_t code_start = raw_reply.find("\`\`\`", pos);
+    std::string prose = raw_reply.substr(pos, code_start == std::string::npos ? std::string::npos : code_start - pos);
+    if (!prose.empty()) {
+      std::string current;
+      for (char ch : prose) {
+        current.push_back(ch);
+        if ((ch == '.' || ch == '!' || ch == '?' || ch == ';') && current.size() >= 10) {
+          chunks.push_back({current, false, pitch, tempo, tag});
+          current.clear();
+        }
+      }
+      if (!current.empty()) chunks.push_back({current, false, pitch, tempo, tag});
+    }
+    if (code_start == std::string::npos) break;
+    size_t code_end = raw_reply.find("\`\`\`", code_start + 3);
+    if (code_end == std::string::npos) {
+      chunks.push_back({raw_reply.substr(code_start), true, 1.0f, 1.0f, "Technical"});
+      break;
+    }
+    chunks.push_back({raw_reply.substr(code_start, code_end + 3 - code_start), true, 1.0f, 1.0f, "Technical"});
+    pos = code_end + 3;
+  }
+  return chunks;
+}
+
+void SoulMatrixEngine::save_rapport_lmdb(const std::string& bot_id) const {
+  MDB_env* env = nullptr;
+  if (mdb_env_create(&env) != 0) return;
+  if (mdb_env_open(env, lmdb_dir_.c_str(), 0, 0600) == 0) {
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env, nullptr, 0, &txn) == 0) {
+      MDB_dbi dbi;
+      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+        MDB_val key{bot_id.size(), const_cast<char*>(bot_id.data())};
+        AffectVector copy = state_;
+        MDB_val val{sizeof(AffectVector), &copy};
+        mdb_put(txn, dbi, &key, &val, 0);
+      }
+      mdb_txn_commit(txn);
+    }
+  }
+  mdb_env_close(env);
+}
+
+void SoulMatrixEngine::load_rapport_lmdb(const std::string& bot_id) {
+  MDB_env* env = nullptr;
+  if (mdb_env_create(&env) != 0) return;
+  if (mdb_env_open(env, lmdb_dir_.c_str(), MDB_RDONLY, 0600) == 0) {
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) == 0) {
+      MDB_dbi dbi;
+      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+        MDB_val key{bot_id.size(), const_cast<char*>(bot_id.data())};
+        MDB_val val{};
+        if (mdb_get(txn, dbi, &key, &val) == 0 && val.mv_size == sizeof(AffectVector)) {
+          state_ = *static_cast<const AffectVector*>(val.mv_data);
+        }
+      }
+      mdb_txn_abort(txn);
+    }
+  }
+  mdb_env_close(env);
+}
 
 class SoulMatrixStore {
  public:
@@ -1507,27 +1841,6 @@ class SoulMatrixStore {
  private:
   io::MmapReadonlyTable tags_;
 };
-
-std::string humanize_for_tts(const std::string& raw, const SoulState& soul) {
-  if (!soul.banterEnabled) return raw;
-  return "Okay... " + raw;
-}
-
-std::vector<std::string> chunk_for_streaming_tts(const std::string& text) {
-  std::vector<std::string> chunks;
-  std::string current;
-  for (char ch : text) {
-    current.push_back(ch);
-    if (ch == '.' || ch == '!' || ch == '?' || ch == ';' || ch == ',') {
-      if (current.size() >= 12) {
-        chunks.push_back(current);
-        current.clear();
-      }
-    }
-  }
-  if (!current.empty()) chunks.push_back(current);
-  return chunks;
-}
 
 }  // namespace lilith::audio
 `,

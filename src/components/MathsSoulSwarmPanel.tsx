@@ -1,5 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { SwarmMode } from '../types/lilith';
+import {
+  AffectVector,
+  applyExponentialDecay,
+  blendTopEmotions,
+  EMOTION_SPECTRUM,
+  humanizeAndChunkText,
+  PERSONALITY_PRESETS,
+} from '../data/soulSpectrumData';
 
 const GRIMOIRE_FORMULAS = [
   {
@@ -22,11 +30,8 @@ const GRIMOIRE_FORMULAS = [
   },
 ];
 
-// Safe deterministic expression evaluator (no eval / new Function)
 function evaluateSafeExpr(expression: string, x: number): number | null {
-  const tokens = expression
-    .replace(/\s+/g, '')
-    .replace(/\^/g, '**');
+  const tokens = expression.replace(/\s+/g, '').replace(/\^/g, '**');
   try {
     let idx = 0;
     const peek = () => tokens[idx];
@@ -121,20 +126,76 @@ export const MathsSoulSwarmPanel: React.FC = () => {
   const [expr, setExpr] = useState(GRIMOIRE_FORMULAS[0].expr);
   const [probeX, setProbeX] = useState(1.25);
 
-  // Soul Matrix & Humanization state
-  const [warmth, setWarmth] = useState(0.75);
-  const [decayRate, setDecayRate] = useState(0.05);
-  const [mirroring, setMirroring] = useState(0.68);
-  const [banter, setBanter] = useState(false);
-  const [pitchShift, setPitchShift] = useState(1.04);
-  const [tempoScale, setTempoScale] = useState(0.98);
-  const [rawReply, setRawReply] = useState(
-    'Verified the ELF relocation table. The UDS socket binds cleanly, and the thermal scheduler shifted inference to LITTLE cores.'
+  // Full-Spectrum Soul Matrix state
+  const [presetId, setPresetId] = useState<string>(PERSONALITY_PRESETS[1].id);
+  const [affect, setAffect] = useState<AffectVector>(PERSONALITY_PRESETS[1].baseline);
+  const [banter, setBanter] = useState<boolean>(PERSONALITY_PRESETS[1].defaultBanter);
+  const [failureSuppressed, setFailureSuppressed] = useState<boolean>(false);
+  const [familyFilter, setFamilyFilter] = useState<string>('All');
+  const [rawReply, setRawReply] = useState<string>(
+    'Look at that ELF relocation table—clean on the first pass! Keep going and I might actually be impressed.\n```cpp\nctx_params.type_k = GGML_TYPE_Q8_0;\n```'
   );
 
   // Swarm & big.LITTLE state
   const [swarmMode, setSwarmMode] = useState<SwarmMode>('Hybrid');
   const [thermalThrottled, setThermalThrottled] = useState(false);
+
+  const activePreset = PERSONALITY_PRESETS.find((p) => p.id === presetId) ?? PERSONALITY_PRESETS[0];
+
+  const handleSelectPreset = (id: string) => {
+    const found = PERSONALITY_PRESETS.find((p) => p.id === id);
+    if (!found) return;
+    setPresetId(found.id);
+    setAffect(found.baseline);
+    setBanter(found.defaultBanter);
+  };
+
+  const handleWhisperMirror = (kind: 'calm' | 'fast-debug' | 'warm') => {
+    const g = activePreset.mirrorGain;
+    if (kind === 'fast-debug') {
+      setAffect((prev) => ({
+        ...prev,
+        arousal: Math.min(1, prev.arousal + g * 0.25),
+        focus: Math.min(1, prev.focus + g * 0.35),
+        playfulness: prev.playfulness * 0.65,
+      }));
+    } else if (kind === 'warm') {
+      setAffect((prev) => ({
+        ...prev,
+        valence: Math.min(1, prev.valence + g * 0.28),
+        affection: Math.min(1, prev.affection + g * 0.28),
+        playfulness: Math.min(1, prev.playfulness + g * 0.20),
+      }));
+    } else {
+      setAffect((prev) => ({
+        ...prev,
+        arousal: Math.max(0, prev.arousal - g * 0.25),
+        focus: Math.min(1, prev.focus + 0.10),
+      }));
+    }
+  };
+
+  const { matches: topMatches } = useMemo(
+    () => blendTopEmotions(affect, banter, failureSuppressed, 3),
+    [affect, banter, failureSuppressed]
+  );
+
+  const injaSoulLine = useMemo(() => {
+    return (
+      topMatches.map((m) => `${Math.round(m.weight * 100)}% ${m.emotion.label}`).join(' + ') +
+      (topMatches[0] ? ` (${topMatches[0].emotion.cue})` : '')
+    );
+  }, [topMatches]);
+
+  const ttsChunks = useMemo(
+    () => humanizeAndChunkText(rawReply, topMatches, banter, failureSuppressed),
+    [rawReply, topMatches, banter, failureSuppressed]
+  );
+
+  const visibleEmotions = useMemo(() => {
+    if (familyFilter === 'All') return EMOTION_SPECTRUM;
+    return EMOTION_SPECTRUM.filter((e) => e.family === familyFilter);
+  }, [familyFilter]);
 
   const plotData = useMemo(() => {
     const samples: Array<{ x: number; y: number }> = [];
@@ -161,106 +222,22 @@ export const MathsSoulSwarmPanel: React.FC = () => {
     };
   }, [expr, probeX]);
 
-  const ttsChunks = useMemo(() => {
-    const withFillers = banter
-      ? `Okay—look, ${rawReply.charAt(0).toLowerCase()}${rawReply.slice(1)}`
-      : rawReply;
-    return withFillers
-      .split(/(?<=[.,;!?])\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }, [rawReply, banter]);
-
   return (
     <div className="space-y-6">
-      {/* Maths & Physics Engine */}
+      {/* Full-Spectrum Soul Matrix & Personality Engine */}
       <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+          <div className="space-y-1">
             <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              Maths & Physics Engine (ExprTK + Grimoire SVG)
+              Full-Spectrum Soul Matrix (6D Affect · 32 Emotions)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Fast scalar evaluation with deterministic SVG plot output for Harness rendering.
+              Continuous Valence, Arousal, Dominance, Playfulness, Affection & Focus with exponential half-life decay,
+              Whisper cadence mirroring, syntax-aware humanization, and per-clause Rubber Band TTS.
             </p>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {GRIMOIRE_FORMULAS.map((f) => (
-              <button
-                key={f.name}
-                type="button"
-                onClick={() => setExpr(f.expr)}
-                className="px-2.5 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
-              >
-                {f.domain}: {f.name}
-              </button>
-            ))}
-          </div>
-        </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-5 space-y-4">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Expression f(x) (supports sin, cos, exp, sqrt, abs, ^, pi)
-              </span>
-              <input
-                type="text"
-                value={expr}
-                onChange={(e) => setExpr(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="font-medium text-slate-600 dark:text-slate-400">Scalar Probe x</span>
-                <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{probeX.toFixed(2)}</span>
-              </div>
-              <input
-                type="range"
-                min={-6}
-                max={6}
-                step={0.05}
-                value={probeX}
-                onChange={(e) => setProbeX(Number(e.target.value))}
-                className="w-full accent-sky-600"
-              />
-            </label>
-
-            <div className="border-t border-slate-100 dark:border-slate-800 pt-3 flex items-center justify-between text-xs">
-              <span className="text-slate-500 dark:text-slate-400">ExprTK Result f({probeX.toFixed(2)})</span>
-              <span className="font-mono tabular-nums font-semibold text-sky-600 dark:text-sky-400">
-                {plotData.probeY !== null ? plotData.probeY.toFixed(6) : 'Syntax Error'}
-              </span>
-            </div>
-          </div>
-
-          <div className="lg:col-span-7 border border-slate-200 dark:border-slate-800 rounded-md bg-slate-950 p-3">
-            <svg viewBox="0 0 600 200" className="w-full h-48" role="img" aria-label="Function SVG plot">
-              <line x1="20" y1="105" x2="580" y2="105" stroke="#1e293b" strokeWidth="1" />
-              <line x1="300" y1="15" x2="300" y2="185" stroke="#1e293b" strokeWidth="1" />
-              {plotData.path && (
-                <path d={plotData.path} fill="none" stroke="#38bdf8" strokeWidth="2.2" strokeLinecap="round" />
-              )}
-            </svg>
-          </div>
-        </div>
-      </div>
-
-      {/* Soul Matrix + Swarm & ARM big.LITTLE */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Soul Matrix & Kokoro TTS */}
-        <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Soul Matrix & Streaming TTS (kokoro-82m)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                mmap tag blending, punctuation chunking, and Rubber Band pitch/tempo control.
-              </p>
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setBanter((v) => !v)}
@@ -270,78 +247,275 @@ export const MathsSoulSwarmPanel: React.FC = () => {
                   : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
-              Banter: {banter ? 'On' : 'Off'}
+              Banter / Spicy: {banter ? 'On' : 'Off'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setFailureSuppressed((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                failureSuppressed
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Failure Gate: {failureSuppressed ? 'Suppressed' : 'Nominal'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setAffect((cur) => applyExponentialDecay(cur, activePreset.baseline, 15, activePreset.halfLifeMin))
+              }
+              className="px-3 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+            >
+              Decay +15m
             </button>
           </div>
+        </div>
 
-          <div className="grid grid-cols-2 gap-4 text-xs">
-            <label className="space-y-1">
-              <div className="flex justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Warmth</span>
-                <span className="font-mono tabular-nums">{warmth.toFixed(2)}</span>
-              </div>
-              <input type="range" min={0} max={1} step={0.01} value={warmth} onChange={(e) => setWarmth(Number(e.target.value))} className="w-full accent-sky-600" />
-            </label>
+        {/* Personality Presets */}
+        <div className="space-y-2">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Personality Archetype Baseline ({activePreset.summary})
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {PERSONALITY_PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => handleSelectPreset(p.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                  presetId === p.id
+                    ? 'bg-sky-600 text-white border-sky-600'
+                    : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {p.name}
+              </button>
+            ))}
+          </div>
+        </div>
 
-            <label className="space-y-1">
-              <div className="flex justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Decay / min</span>
-                <span className="font-mono tabular-nums">{decayRate.toFixed(2)}</span>
-              </div>
-              <input type="range" min={0} max={0.25} step={0.01} value={decayRate} onChange={(e) => setDecayRate(Number(e.target.value))} className="w-full accent-sky-600" />
-            </label>
+        {/* 6D Sliders + Live Blend & Whisper Mirror */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-6 grid grid-cols-2 gap-4 text-xs">
+            {(
+              [
+                ['valence', 'Valence (Sad ↔ Happy)', -1, 1],
+                ['arousal', 'Arousal (Calm ↔ Intense)', 0, 1],
+                ['dominance', 'Dominance (Bashful ↔ Bold)', 0, 1],
+                ['playfulness', 'Playfulness (Deadpan ↔ Naughty)', 0, 1],
+                ['affection', 'Affection (Guarded ↔ Flirty)', 0, 1],
+                ['focus', 'Focus (Wandering ↔ Analytical)', 0, 1],
+              ] as const
+            ).map(([key, label, min, max]) => (
+              <label key={key} className="space-y-1">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-400 truncate">{label}</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                    {affect[key].toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={min}
+                  max={max}
+                  step={0.02}
+                  value={affect[key]}
+                  onChange={(e) => setAffect((prev) => ({ ...prev, [key]: Number(e.target.value) }))}
+                  className="w-full accent-sky-600"
+                />
+              </label>
+            ))}
 
-            <label className="space-y-1">
-              <div className="flex justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Mirroring</span>
-                <span className="font-mono tabular-nums">{mirroring.toFixed(2)}</span>
-              </div>
-              <input type="range" min={0} max={1} step={0.01} value={mirroring} onChange={(e) => setMirroring(Number(e.target.value))} className="w-full accent-sky-600" />
-            </label>
-
-            <label className="space-y-1">
-              <div className="flex justify-between">
-                <span className="text-slate-600 dark:text-slate-400">Rubber Band Pitch / Tempo</span>
-                <span className="font-mono tabular-nums">{pitchShift.toFixed(2)}x / {tempoScale.toFixed(2)}x</span>
-              </div>
-              <div className="flex gap-2">
-                <input type="range" min={0.8} max={1.25} step={0.01} value={pitchShift} onChange={(e) => setPitchShift(Number(e.target.value))} className="w-1/2 accent-sky-600" />
-                <input type="range" min={0.8} max={1.25} step={0.01} value={tempoScale} onChange={(e) => setTempoScale(Number(e.target.value))} className="w-1/2 accent-sky-600" />
-              </div>
-            </label>
+            <div className="col-span-2 flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-slate-500 dark:text-slate-400">Whisper STT Mirror:</span>
+              <button
+                type="button"
+                onClick={() => handleWhisperMirror('calm')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+              >
+                Calm Speech
+              </button>
+              <button
+                type="button"
+                onClick={() => handleWhisperMirror('fast-debug')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+              >
+                Fast Debug Cadence
+              </button>
+              <button
+                type="button"
+                onClick={() => handleWhisperMirror('warm')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+              >
+                Warm Conversational
+              </button>
+            </div>
           </div>
 
-          <textarea
-            rows={2}
-            value={rawReply}
-            onChange={(e) => setRawReply(e.target.value)}
-            className="w-full px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-          />
-
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Punctuation-Chunked kokoro-82m Queue ({ttsChunks.length} frames)
+          {/* Top-3 Blend + Inja Directive + Syntax-Aware TTS Chunks */}
+          <div className="lg:col-span-6 space-y-3">
+            <div className="p-3 rounded-md bg-slate-950 border border-slate-800 space-y-1">
+              <div className="text-[11px] text-slate-400">Active inja Directive (&#123;&#123; soul_blend &#125;&#125;)</div>
+              <div className="text-xs font-mono text-sky-400">{`Soul=${injaSoulLine}`}</div>
             </div>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
+
+            <textarea
+              rows={3}
+              value={rawReply}
+              onChange={(e) => setRawReply(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md max-h-44 overflow-y-auto">
               {ttsChunks.map((chunk, i) => (
-                <div key={i} className="px-3 py-2 text-xs font-mono text-slate-700 dark:text-slate-300 flex justify-between gap-2">
-                  <span>{chunk}</span>
-                  <span className="text-slate-400 tabular-nums shrink-0">#{i + 1}</span>
+                <div key={i} className="px-3 py-2 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className={chunk.isTechnical ? 'text-amber-500' : 'text-sky-500'}>
+                      {chunk.tagLabel}
+                    </span>
+                    <span className="text-slate-400 tabular-nums">
+                      pitch {chunk.pitchScale.toFixed(2)}x · tempo {chunk.timeRatio.toFixed(2)}x
+                    </span>
+                  </div>
+                  <div className="font-mono text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">
+                    {chunk.text}
+                  </div>
                 </div>
               ))}
             </div>
           </div>
         </div>
 
+        {/* 32-Emotion Spectrum Matrix */}
+        <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              32-Emotion Spectrum (Click any emotion to snap 6D affect vector)
+            </div>
+            <div className="flex flex-wrap gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              {['All', 'Warm', 'Playful & Spicy', 'Analytical', 'Vulnerable', 'High-Arousal'].map((fam) => (
+                <button
+                  key={fam}
+                  type="button"
+                  onClick={() => setFamilyFilter(fam)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    familyFilter === fam
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {fam}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+            {visibleEmotions.map((emo) => {
+              const activeMatch = topMatches.find((m) => m.emotion.id === emo.id);
+              const blocked = emo.requiresBanter && (!banter || failureSuppressed);
+              return (
+                <button
+                  key={emo.id}
+                  type="button"
+                  onClick={() => setAffect(emo.vector)}
+                  className={`p-2 rounded border text-left transition-colors ${
+                    activeMatch
+                      ? 'border-sky-500 bg-sky-500/10 text-slate-900 dark:text-slate-100'
+                      : blocked
+                      ? 'border-slate-200 dark:border-slate-800/70 opacity-45 hover:opacity-75 text-slate-500 dark:text-slate-500'
+                      : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 text-xs font-medium">
+                    <span className="truncate">{emo.label}</span>
+                    {activeMatch && (
+                      <span className="font-mono tabular-nums text-[11px] text-sky-500">
+                        {Math.round(activeMatch.weight * 100)}%
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                    {blocked ? 'Banter gated' : emo.family}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Maths & Physics Engine + Swarm & ARM big.LITTLE */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="lg:col-span-7 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Maths & Physics Engine (ExprTK + Grimoire SVG)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Fast scalar evaluation with deterministic SVG plot output.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {GRIMOIRE_FORMULAS.map((f) => (
+                <button
+                  key={f.name}
+                  type="button"
+                  onClick={() => setExpr(f.expr)}
+                  className="px-2.5 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+                >
+                  {f.domain}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <input
+              type="text"
+              value={expr}
+              onChange={(e) => setExpr(e.target.value)}
+              className="px-3 py-2 font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+            <div className="flex items-center gap-3 px-3 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900">
+              <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">x = {probeX.toFixed(2)}</span>
+              <input
+                type="range"
+                min={-6}
+                max={6}
+                step={0.05}
+                value={probeX}
+                onChange={(e) => setProbeX(Number(e.target.value))}
+                className="flex-1 accent-sky-600"
+              />
+              <span className="font-mono tabular-nums font-semibold text-sky-500">
+                {plotData.probeY !== null ? plotData.probeY.toFixed(3) : 'Err'}
+              </span>
+            </div>
+          </div>
+
+          <div className="border border-slate-200 dark:border-slate-800 rounded-md bg-slate-950 p-3">
+            <svg viewBox="0 0 600 200" className="w-full h-40" role="img" aria-label="Function SVG plot">
+              <line x1="20" y1="105" x2="580" y2="105" stroke="#1e293b" strokeWidth="1" />
+              <line x1="300" y1="15" x2="300" y2="185" stroke="#1e293b" strokeWidth="1" />
+              {plotData.path && (
+                <path d={plotData.path} fill="none" stroke="#38bdf8" strokeWidth="2.2" strokeLinecap="round" />
+              )}
+            </svg>
+          </div>
+        </div>
+
         {/* Swarm Topology & ARM big.LITTLE */}
-        <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-4">
+        <div className="lg:col-span-5 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#121824] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Swarm Topology & ARM big.LITTLE Affinity
+                Swarm & ARM big.LITTLE
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Core pinning and multi-bot execution scheduling.
+                Core affinity and Swarm execution mode.
               </p>
             </div>
             <button
@@ -353,7 +527,7 @@ export const MathsSoulSwarmPanel: React.FC = () => {
                   : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
-              Thermal Override: {thermalThrottled ? 'Active' : 'Nominal'}
+              Thermal: {thermalThrottled ? 'LITTLE' : 'Big'}
             </button>
           </div>
 
@@ -374,50 +548,45 @@ export const MathsSoulSwarmPanel: React.FC = () => {
             ))}
           </div>
 
-          <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 border-b border-slate-100 dark:border-slate-800 pb-4">
+          <p className="text-xs text-slate-600 dark:text-slate-300">
             {swarmMode === 'Relay' &&
-              'Sequential Offline Execution: unloads current mmap GGUF model before mapping next bot in RAM, transferring state solely via Shared Scratchpad.'}
+              'Sequential Offline Execution: unloads current mmap GGUF model before mapping next bot in RAM, sharing state via Scratchpad.'}
             {swarmMode === 'Parallel' &&
-              'Simultaneous Online Swarm: dispatches concurrent cpr HTTP calls using ephemeral Harness Vault keys.'}
+              'Simultaneous Online Swarm: dispatches concurrent cpr HTTP calls using requestId-scoped Vault keys.'}
             {swarmMode === 'Hybrid' &&
               'Hybrid Swarm: local 3B orchestrator pinned to Big cores delegates specialized subtasks to cloud APIs and Proot tools.'}
             {swarmMode === 'Failover' &&
-              'Failover Swarm: automatically re-routes on HTTP timeout, rate-limit, or Loop Breaker trigger to backup local GGUF or secondary API.'}
-          </div>
+              'Failover Swarm: automatically re-routes on HTTP timeout, rate-limit, or Loop Breaker trigger.'}
+          </p>
 
-          <div className="space-y-2">
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              sched_setaffinity Core Map (8-Core ARM64)
-            </div>
-            <div className="grid grid-cols-4 gap-2">
-              {[0, 1, 2, 3, 4, 5, 6, 7].map((cpu) => {
-                const isBig = cpu >= 4;
-                const role = thermalThrottled
-                  ? isBig
-                    ? 'Idle (Thermal)'
-                    : 'Infer + BG'
-                  : isBig
-                  ? 'llama.cpp Infer'
-                  : 'RAG / Hippocampus';
-                return (
-                  <div
-                    key={cpu}
-                    className={`p-2.5 rounded border text-xs ${
-                      isBig && !thermalThrottled
-                        ? 'border-sky-500/50 bg-sky-500/10 text-slate-900 dark:text-slate-100'
-                        : !isBig && thermalThrottled
-                        ? 'border-amber-500/50 bg-amber-500/10 text-slate-900 dark:text-slate-100'
-                        : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    <div className="font-mono font-semibold tabular-nums">
-                      CPU {cpu} · {isBig ? 'Big' : 'LITTLE'}
-                    </div>
-                    <div className="text-[11px] truncate mt-0.5">{role}</div>
+          <div className="grid grid-cols-4 gap-2">
+            {[0, 1, 2, 3, 4, 5, 6, 7].map((cpu) => {
+              const isBig = cpu >= 4;
+              const role = thermalThrottled
+                ? isBig
+                  ? 'Idle'
+                  : 'Infer+BG'
+                : isBig
+                ? 'llama.cpp'
+                : 'RAG/Hippo';
+              return (
+                <div
+                  key={cpu}
+                  className={`p-2 rounded border text-xs ${
+                    isBig && !thermalThrottled
+                      ? 'border-sky-500/50 bg-sky-500/10 text-slate-900 dark:text-slate-100'
+                      : !isBig && thermalThrottled
+                      ? 'border-amber-500/50 bg-amber-500/10 text-slate-900 dark:text-slate-100'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <div className="font-mono font-semibold tabular-nums">
+                    C{cpu} · {isBig ? 'Big' : 'Lit'}
                   </div>
-                );
-              })}
-            </div>
+                  <div className="text-[11px] truncate">{role}</div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
