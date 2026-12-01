@@ -7,6 +7,8 @@ import {
   EMOTION_SPECTRUM,
   humanizeAndChunkText,
   PERSONALITY_PRESETS,
+  WIT_MODES,
+  WitMode,
 } from '../data/soulSpectrumData';
 
 const GRIMOIRE_FORMULAS = [
@@ -126,14 +128,17 @@ export const MathsSoulSwarmPanel: React.FC = () => {
   const [expr, setExpr] = useState(GRIMOIRE_FORMULAS[0].expr);
   const [probeX, setProbeX] = useState(1.25);
 
-  // Full-Spectrum Soul Matrix state
+  // Full-Spectrum Soul Matrix & Avatar Voice Engine state
   const [presetId, setPresetId] = useState<string>(PERSONALITY_PRESETS[1].id);
   const [affect, setAffect] = useState<AffectVector>(PERSONALITY_PRESETS[1].baseline);
   const [banter, setBanter] = useState<boolean>(PERSONALITY_PRESETS[1].defaultBanter);
+  const [witMode, setWitMode] = useState<WitMode>(PERSONALITY_PRESETS[1].defaultWit);
+  const [voiceAvatarMode, setVoiceAvatarMode] = useState<boolean>(true);
+  const [bargeInActive, setBargeInActive] = useState<boolean>(false);
   const [failureSuppressed, setFailureSuppressed] = useState<boolean>(false);
   const [familyFilter, setFamilyFilter] = useState<string>('All');
   const [rawReply, setRawReply] = useState<string>(
-    'Look at that ELF relocation table—clean on the first pass! Keep going and I might actually be impressed.\n```cpp\nctx_params.type_k = GGML_TYPE_Q8_0;\n```'
+    '[chuckle] Look at that ELF relocation table—clean on the first pass! Keep going and I might actually start trusting your pointer math... [MEM:LONG]Prefers dry wit during low-level debugging[/MEM]\n```cpp\nctx_params.type_k = GGML_TYPE_Q8_0;\n```'
   );
 
   // Swarm & big.LITTLE state
@@ -141,6 +146,7 @@ export const MathsSoulSwarmPanel: React.FC = () => {
   const [thermalThrottled, setThermalThrottled] = useState(false);
 
   const activePreset = PERSONALITY_PRESETS.find((p) => p.id === presetId) ?? PERSONALITY_PRESETS[0];
+  const activeWitMeta = WIT_MODES.find((w) => w.id === witMode) ?? WIT_MODES[0];
 
   const handleSelectPreset = (id: string) => {
     const found = PERSONALITY_PRESETS.find((p) => p.id === id);
@@ -148,6 +154,7 @@ export const MathsSoulSwarmPanel: React.FC = () => {
     setPresetId(found.id);
     setAffect(found.baseline);
     setBanter(found.defaultBanter);
+    setWitMode(found.defaultWit);
   };
 
   const handleWhisperMirror = (kind: 'calm' | 'fast-debug' | 'warm') => {
@@ -175,6 +182,43 @@ export const MathsSoulSwarmPanel: React.FC = () => {
     }
   };
 
+  const handleTopicOrTimeDrift = (kind: 'venting' | 'banter' | 'late-night') => {
+    if (kind === 'venting') {
+      setAffect((prev) => ({
+        ...prev,
+        playfulness: Math.max(0, prev.playfulness - 0.28),
+        affection: Math.min(1, prev.affection + 0.20),
+        focus: Math.min(1, prev.focus + 0.10),
+      }));
+    } else if (kind === 'banter') {
+      setAffect((prev) => ({
+        ...prev,
+        playfulness: Math.min(1, prev.playfulness + 0.22),
+        valence: Math.min(1, prev.valence + 0.15),
+      }));
+    } else {
+      setAffect((prev) => ({
+        ...prev,
+        arousal: Math.max(0, prev.arousal - 0.14),
+        affection: Math.min(1, prev.affection + 0.12),
+      }));
+    }
+  };
+
+  const handleToggleBargeIn = () => {
+    setBargeInActive((prev) => {
+      const next = !prev;
+      if (next) {
+        setAffect((cur) => ({
+          ...cur,
+          arousal: Math.min(1, cur.arousal + 0.18),
+          dominance: Math.max(0, cur.dominance - 0.08),
+        }));
+      }
+      return next;
+    });
+  };
+
   const { matches: topMatches } = useMemo(
     () => blendTopEmotions(affect, banter, failureSuppressed, 3),
     [affect, banter, failureSuppressed]
@@ -188,8 +232,8 @@ export const MathsSoulSwarmPanel: React.FC = () => {
   }, [topMatches]);
 
   const ttsChunks = useMemo(
-    () => humanizeAndChunkText(rawReply, topMatches, banter, failureSuppressed),
-    [rawReply, topMatches, banter, failureSuppressed]
+    () => humanizeAndChunkText(rawReply, topMatches, banter, failureSuppressed, witMode),
+    [rawReply, topMatches, banter, failureSuppressed, witMode]
   );
 
   const visibleEmotions = useMemo(() => {
@@ -240,6 +284,17 @@ export const MathsSoulSwarmPanel: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setVoiceAvatarMode((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                voiceAvatarMode
+                  ? 'bg-sky-600 text-white border-sky-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Avatar Cadence: {voiceAvatarMode ? '1–3 Sentences' : 'Full'}
+            </button>
+            <button
+              type="button"
               onClick={() => setBanter((v) => !v)}
               className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
                 banter
@@ -251,10 +306,21 @@ export const MathsSoulSwarmPanel: React.FC = () => {
             </button>
             <button
               type="button"
+              onClick={handleToggleBargeIn}
+              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                bargeInActive
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Barge-In: {bargeInActive ? 'Interrupted' : 'Idle'}
+            </button>
+            <button
+              type="button"
               onClick={() => setFailureSuppressed((v) => !v)}
               className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
                 failureSuppressed
-                  ? 'bg-amber-600 text-white border-amber-600'
+                  ? 'bg-rose-600 text-white border-rose-600'
                   : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
@@ -272,26 +338,50 @@ export const MathsSoulSwarmPanel: React.FC = () => {
           </div>
         </div>
 
-        {/* Personality Presets */}
-        <div className="space-y-2">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Personality Archetype Baseline ({activePreset.summary})
+        {/* Personality Presets & Wit Style */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Personality Archetype Baseline ({activePreset.summary})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {PERSONALITY_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handleSelectPreset(p.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                    presetId === p.id
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {PERSONALITY_PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => handleSelectPreset(p.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
-                  presetId === p.id
-                    ? 'bg-sky-600 text-white border-sky-600'
-                    : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
-              >
-                {p.name}
-              </button>
-            ))}
+
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Wit & Humor Style ({activeWitMeta.promptCue})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {WIT_MODES.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  onClick={() => setWitMode(w.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                    witMode === w.id
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {w.id}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -328,7 +418,7 @@ export const MathsSoulSwarmPanel: React.FC = () => {
             ))}
 
             <div className="col-span-2 flex flex-wrap items-center gap-2 pt-1">
-              <span className="text-slate-500 dark:text-slate-400">Whisper STT Mirror:</span>
+              <span className="text-slate-500 dark:text-slate-400">Whisper & Topic Drift:</span>
               <button
                 type="button"
                 onClick={() => handleWhisperMirror('calm')}
@@ -341,14 +431,28 @@ export const MathsSoulSwarmPanel: React.FC = () => {
                 onClick={() => handleWhisperMirror('fast-debug')}
                 className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
               >
-                Fast Debug Cadence
+                Fast Debug
               </button>
               <button
                 type="button"
-                onClick={() => handleWhisperMirror('warm')}
+                onClick={() => handleTopicOrTimeDrift('venting')}
                 className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
               >
-                Warm Conversational
+                User Venting
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTopicOrTimeDrift('banter')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+              >
+                Playful Banter
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTopicOrTimeDrift('late-night')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+              >
+                Late Night 01:00
               </button>
             </div>
           </div>
@@ -356,8 +460,13 @@ export const MathsSoulSwarmPanel: React.FC = () => {
           {/* Top-3 Blend + Inja Directive + Syntax-Aware TTS Chunks */}
           <div className="lg:col-span-6 space-y-3">
             <div className="p-3 rounded-md bg-slate-950 border border-slate-800 space-y-1">
-              <div className="text-[11px] text-slate-400">Active inja Directive (&#123;&#123; soul_blend &#125;&#125;)</div>
-              <div className="text-xs font-mono text-sky-400">{`Soul=${injaSoulLine}`}</div>
+              <div className="text-[11px] text-slate-400">
+                Active inja Directive (Soul + Wit + Avatar Voice Cadence)
+              </div>
+              <div className="text-xs font-mono text-sky-400 break-words">{`Soul=${injaSoulLine}`}</div>
+              <div className="text-[11px] font-mono text-slate-300">
+                {`Wit=${witMode} (${activeWitMeta.promptCue}) · Voice=${voiceAvatarMode ? '1-3 spoken sentences' : 'Unbounded'}${bargeInActive ? ' · Barge-In Cutover Active' : ''}`}
+              </div>
             </div>
 
             <textarea
@@ -367,15 +476,16 @@ export const MathsSoulSwarmPanel: React.FC = () => {
               className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
             />
 
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md max-h-44 overflow-y-auto">
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md max-h-48 overflow-y-auto">
               {ttsChunks.map((chunk, i) => (
                 <div key={i} className="px-3 py-2 text-xs space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
                     <span className={chunk.isTechnical ? 'text-amber-500' : 'text-sky-500'}>
                       {chunk.tagLabel}
+                      {chunk.audioStinger ? ` · stinger: ${chunk.audioStinger}` : ''}
                     </span>
                     <span className="text-slate-400 tabular-nums">
-                      pitch {chunk.pitchScale.toFixed(2)}x · tempo {chunk.timeRatio.toFixed(2)}x
+                      pause {chunk.prePauseMs}ms · pitch {chunk.pitchScale.toFixed(2)}x · tempo {chunk.timeRatio.toFixed(2)}x
                     </span>
                   </div>
                   <div className="font-mono text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words">

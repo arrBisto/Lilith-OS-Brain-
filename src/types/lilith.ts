@@ -69,6 +69,7 @@ export type OutboundMessage =
       secret: string;
       found: boolean;
     }
+  | { type: 'HARNESS_ACTIVITY'; building: boolean; taskLabel?: string; charging?: boolean }
   | { type: 'CANCEL_TASK'; requestId: string };
 
 export type InboundMessage =

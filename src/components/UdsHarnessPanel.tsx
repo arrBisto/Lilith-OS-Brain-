@@ -60,6 +60,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   const [pendingVaultAlias, setPendingVaultAlias] = useState<string | null>(null);
   const [vaultSecretInput, setVaultSecretInput] = useState('ghp_lilith_demo_ephemeral_token');
   const [dynamicTab, setDynamicTab] = useState<DynamicTabSchema | null>(null);
+  const [harnessBuildingSignal, setHarnessBuildingSignal] = useState(false);
   const [customJsonDraft, setCustomJsonDraft] = useState('{"type":"PING"}');
 
   const timersRef = useRef<number[]>([]);
@@ -209,6 +210,22 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       emitInbound({ type: 'PONG', engine: 'lilith-cpp-brain', version: '1.0' });
     }, 120);
     timersRef.current.push(t);
+  };
+
+  const handleToggleHarnessActivity = () => {
+    const next = !harnessBuildingSignal;
+    setHarnessBuildingSignal(next);
+    appendPacket('outbound', {
+      type: 'HARNESS_ACTIVITY',
+      building: next,
+      taskLabel: next ? 'Gradle / CMake build' : 'Idle',
+      charging: false,
+    });
+    setLifecycleState(
+      next
+        ? 'Harness Building · Sleep Consolidation paused (LMK Guard)'
+        : 'Harness Idle · Sleep Consolidation permitted on LITTLE cores'
+    );
   };
 
   const handleRunInference = () => {
@@ -470,6 +487,18 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               lilith_brain.sock
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={handleToggleHarnessActivity}
+            className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              harnessBuildingSignal
+                ? 'bg-amber-600 text-white border-amber-600'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            Build Lock: {harnessBuildingSignal ? 'Building' : 'Idle'}
+          </button>
 
           <button
             type="button"

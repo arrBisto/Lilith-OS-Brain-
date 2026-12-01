@@ -9,6 +9,7 @@ const VALID_OUTBOUND_TYPES = new Set([
   'PING',
   'INFER_REQUEST',
   'VAULT_SECRET_RESPONSE',
+  'HARNESS_ACTIVITY',
   'CANCEL_TASK',
 ]);
 
@@ -60,6 +61,12 @@ export function validateNdjsonPacket(
     if (parsed.type === 'VAULT_SECRET_RESPONSE') {
       if (typeof parsed.alias !== 'string' || typeof parsed.found !== 'boolean') {
         return { valid: false, note: 'VAULT_SECRET_RESPONSE requires alias and boolean found' };
+      }
+    }
+
+    if (parsed.type === 'HARNESS_ACTIVITY') {
+      if (typeof parsed.building !== 'boolean') {
+        return { valid: false, note: 'HARNESS_ACTIVITY requires boolean building flag' };
       }
     }
 

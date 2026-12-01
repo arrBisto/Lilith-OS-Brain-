@@ -312,10 +312,14 @@ inline std::string encode_task_failed(const std::string& error) {
 #include "uds_protocol.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 namespace lilith::uds {
@@ -332,19 +336,30 @@ class UdsServer {
   void send_line(int client_fd, const std::string& ndjson_line);
   VaultSecretResponse request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias);
 
+  static uint64_t read_mem_available_mb();
+
  private:
   void serve_client(int client_fd);
   void handle_inbound_line(int client_fd, const std::string& line);
+  void sleep_consolidation_loop();
 
   std::string fallback_dir_;
   int abstract_fd_ = -1;
   int fs_fd_ = -1;
   std::atomic_bool running_{false};
+  std::atomic_bool stop_requested_{false};
+  std::atomic<int> active_infer_tasks_{0};
+  std::atomic_bool harness_building_{false};
+  std::atomic_bool device_charging_{false};
   std::mutex write_mu_;
   std::mutex vault_mu_;
   std::mutex cancel_mu_;
+  std::mutex activity_mu_;
+  std::condition_variable sleep_cv_;
+  std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
   std::unordered_map<std::string, std::promise<VaultSecretResponse>> pending_vault_;
   std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>> cancel_flags_;
+  std::thread sleep_thread_;
 };
 
 }  // namespace lilith::uds
@@ -367,6 +382,10 @@ class UdsServer {
 
 namespace lilith::core {
 
+enum class CoreCluster { BigCores, LittleCores };
+
+void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
+
 using NdjsonEmitter = std::function<void(const std::string&)>;
 using VaultLookupFn = std::function<uds::VaultSecretResponse(const std::string& alias)>;
 
@@ -377,6 +396,49 @@ void execute_infer_task(
     const VaultLookupFn& lookup_vault);
 
 }  // namespace lilith::core
+
+namespace lilith::memory {
+
+enum class MemoryTier { ShortTermRam, HippocampusZstd, LongTermSqlite };
+enum class SpokenAckPolicy { SilentCapture, ExplicitCasualAck };
+
+struct MemoryRouteResult {
+  MemoryTier tier = MemoryTier::ShortTermRam;
+  std::string tierLabel = "Short-Term RAM";
+  std::string category = "Transient";
+  SpokenAckPolicy ackPolicy = SpokenAckPolicy::SilentCapture;
+  std::string slotKey = "general";
+  bool isCorrection = false;
+  float salience = 0.34f;
+  std::string extractedFact;
+  std::string cleanDisplayText;
+};
+
+struct SleepConsolidationStats {
+  size_t promotedCount = 0;
+  size_t prunedCount = 0;
+  bool abortedEarly = false;
+};
+
+class MemoryRouter {
+ public:
+  std::string infer_slot_key(const std::string& utterance) const;
+  MemoryRouteResult route_user_utterance(const std::string& utterance) const;
+  std::vector<MemoryRouteResult> extract_and_strip_model_tags(std::string& raw_reply) const;
+  void persist_route(
+      const MemoryRouteResult& route,
+      const std::string& sqlite_path = "/tmp/lilith_os/memory.db") const;
+};
+
+class SleepConsolidator {
+ public:
+  SleepConsolidationStats run_idle_pass(
+      const std::string& sqlite_path,
+      const std::function<bool()>& should_abort,
+      size_t max_batch = 10) const;
+};
+
+}  // namespace lilith::memory
 
 namespace lilith::plugins {
 
@@ -549,6 +611,24 @@ struct WhisperProsodyFrame {
   float textSentiment = 0.0f;  // -1.0 .. +1.0
 };
 
+enum class WitMode {
+  None,
+  Sarcastic,
+  Puns,
+  DadJokes,
+  PlayfulRoast,
+  DryDeadpan,
+  FlirtyTease,
+};
+
+struct WitBias {
+  WitMode mode;
+  const char* label;
+  float pitchBias;
+  float tempoBias;
+  const char* promptCue;
+};
+
 struct BlendedEmotion {
   const EmotionCentroid* emotion = nullptr;
   float weight = 0.0f;
@@ -559,6 +639,8 @@ struct TtsProsodyChunk {
   bool isTechnical = false;
   float pitchScale = 1.0f;
   float timeRatio = 1.0f;
+  int prePauseMs = 40;
+  std::string audioStinger;
   std::string emotionTag;
 };
 
@@ -569,9 +651,20 @@ class SoulMatrixEngine {
   void apply_preset(std::string_view preset_id);
   void apply_exponential_decay(float dt_minutes);
   void mirror_whisper_cadence(const WhisperProsodyFrame& stt);
+  void apply_topic_and_time_drift(const std::string& utterance, int local_hour);
+
+  void register_barge_in();
+  bool was_barge_in_interrupted() const noexcept { return barge_in_interrupted_; }
+  void clear_barge_in() noexcept { barge_in_interrupted_ = false; }
+
+  WitMode wit_mode() const noexcept { return wit_mode_; }
+  void set_wit_mode(WitMode mode) noexcept { wit_mode_ = mode; }
+  std::string wit_label() const;
+  std::string wit_prompt_cue() const;
 
   std::vector<BlendedEmotion> top_k_blend(bool banter_enabled, bool failure_suppressed, size_t k = 3) const;
   std::string format_inja_blend(bool banter_enabled, bool failure_suppressed) const;
+  std::string format_avatar_state_json(bool banter_enabled, bool failure_suppressed) const;
   std::vector<TtsProsodyChunk> humanize_and_chunk(
       const std::string& raw_reply,
       bool banter_enabled,
@@ -579,6 +672,8 @@ class SoulMatrixEngine {
 
   void save_rapport_lmdb(const std::string& bot_id) const;
   void load_rapport_lmdb(const std::string& bot_id);
+  void save_callback_hook_lmdb(const std::string& bot_id, const std::string& hook_text) const;
+  std::string load_callback_hook_lmdb(const std::string& bot_id) const;
 
   const AffectVector& state() const noexcept { return state_; }
   void set_state(const AffectVector& v) noexcept { state_ = v; }
@@ -587,6 +682,8 @@ class SoulMatrixEngine {
   std::string lmdb_dir_;
   AffectVector baseline_;
   AffectVector state_;
+  WitMode wit_mode_ = WitMode::DryDeadpan;
+  bool barge_in_interrupted_ = false;
   float half_life_min_ = 25.0f;
   float mirror_gain_ = 0.65f;
 };
@@ -697,16 +794,20 @@ int main(int argc, char** argv) {
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <thread>
 #include <vector>
 #include <spdlog/spdlog.h>
 
 namespace lilith::uds {
 
-UdsServer::UdsServer(std::string fallback_dir) : fallback_dir_(std::move(fallback_dir)) {}
+UdsServer::UdsServer(std::string fallback_dir) : fallback_dir_(std::move(fallback_dir)) {
+  sleep_thread_ = std::thread([this]() { sleep_consolidation_loop(); });
+}
 
 UdsServer::~UdsServer() {
   request_stop();
+  if (sleep_thread_.joinable()) sleep_thread_.join();
   if (abstract_fd_ >= 0) ::close(abstract_fd_);
   if (fs_fd_ >= 0) ::close(fs_fd_);
 }
@@ -772,9 +873,63 @@ void UdsServer::run_accept_loop() {
 }
 
 void UdsServer::request_stop() {
+  stop_requested_.store(true, std::memory_order_relaxed);
   running_.store(false, std::memory_order_relaxed);
+  sleep_cv_.notify_all();
   if (abstract_fd_ >= 0) ::shutdown(abstract_fd_, SHUT_RDWR);
   if (fs_fd_ >= 0) ::shutdown(fs_fd_, SHUT_RDWR);
+}
+
+uint64_t UdsServer::read_mem_available_mb() {
+  std::ifstream meminfo("/proc/meminfo");
+  if (!meminfo.is_open()) return 2048;
+  std::string key;
+  uint64_t kb = 0;
+  std::string unit;
+  while (meminfo >> key >> kb >> unit) {
+    if (key == "MemAvailable:") return kb / 1024;
+  }
+  return 2048;
+}
+
+void UdsServer::sleep_consolidation_loop() {
+  constexpr uint64_t kMinMemAvailableMb = 600;
+  while (!stop_requested_.load(std::memory_order_relaxed)) {
+    std::unique_lock<std::mutex> lock(activity_mu_);
+    sleep_cv_.wait_for(lock, std::chrono::seconds(15), [this]() {
+      return stop_requested_.load(std::memory_order_relaxed);
+    });
+    if (stop_requested_.load(std::memory_order_relaxed)) break;
+
+    const auto idle_sec =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - last_activity_tp_).count();
+    lock.unlock();
+
+    // Strict Android LMK-safe gate: only run when Harness is NOT building, Brain is idle >=30s, and MemAvailable >= 600 MB
+    if (harness_building_.load(std::memory_order_relaxed) ||
+        active_infer_tasks_.load(std::memory_order_relaxed) > 0 ||
+        idle_sec < 30 ||
+        read_mem_available_mb() < kMinMemAvailableMb) {
+      continue;
+    }
+
+    core::pin_thread_cluster(core::CoreCluster::LittleCores, false);
+    memory::SleepConsolidator consolidator;
+    auto stats = consolidator.run_idle_pass(
+        fallback_dir_ + "/memory.db",
+        [this]() {
+          return stop_requested_.load(std::memory_order_relaxed) ||
+                 harness_building_.load(std::memory_order_relaxed) ||
+                 active_infer_tasks_.load(std::memory_order_relaxed) > 0 ||
+                 read_mem_available_mb() < kMinMemAvailableMb;
+        },
+        10);
+
+    if (stats.promotedCount > 0 || stats.prunedCount > 0) {
+      spdlog::info("SleepConsolidator (LITTLE cores): promoted={} pruned={} aborted={}",
+                   stats.promotedCount, stats.prunedCount, stats.abortedEarly);
+    }
+  }
 }
 
 void UdsServer::send_line(int client_fd, const std::string& ndjson_line) {
@@ -830,8 +985,23 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
   const std::string type = msg.at("type").get<std::string>();
   if (type == "PING") {
     send_line(client_fd, encode_pong());
+  } else if (type == "HARNESS_ACTIVITY") {
+    const bool building = safe_val<bool>(msg, "building", false);
+    const bool charging = safe_val<bool>(msg, "charging", false);
+    harness_building_.store(building, std::memory_order_relaxed);
+    device_charging_.store(charging, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(activity_mu_);
+      last_activity_tp_ = std::chrono::steady_clock::now();
+    }
+    spdlog::info("HARNESS_ACTIVITY updated: building={} charging={}", building, charging);
   } else if (type == "INFER_REQUEST") {
     InferRequest req = parse_infer_request(msg);
+    active_infer_tasks_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(activity_mu_);
+      last_activity_tp_ = std::chrono::steady_clock::now();
+    }
     auto cancel_flag = std::make_shared<std::atomic_bool>(false);
     {
       std::lock_guard<std::mutex> lock(cancel_mu_);
@@ -844,8 +1014,15 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
           cancel_flag,
           [this, client_fd](const std::string& frame) { send_line(client_fd, frame); },
           [this, client_fd, req_id](const std::string& alias) { return request_vault_secret(client_fd, req_id, alias); });
-      std::lock_guard<std::mutex> lock(cancel_mu_);
-      cancel_flags_.erase(req_id);
+      {
+        std::lock_guard<std::mutex> lock(cancel_mu_);
+        cancel_flags_.erase(req_id);
+      }
+      {
+        std::lock_guard<std::mutex> lock(activity_mu_);
+        last_activity_tp_ = std::chrono::steady_clock::now();
+      }
+      active_infer_tasks_.fetch_sub(1, std::memory_order_relaxed);
     }).detach();
   } else if (type == "VAULT_SECRET_RESPONSE") {
     VaultSecretResponse resp{
@@ -891,14 +1068,13 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
 #include <spdlog/spdlog.h>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace lilith::core {
-
-enum class CoreCluster { BigCores, LittleCores };
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled) {
   cpu_set_t cpuset;
@@ -963,6 +1139,11 @@ class DirectiveEngine {
   std::string render_system_prompt(
       const uds::InferRequest& req,
       const std::string& soul_blend,
+      const std::string& wit_style,
+      const std::string& inside_joke,
+      const std::string& spoken_ack_mode,
+      bool barge_in_interrupted,
+      bool voice_avatar_mode,
       bool banter_suppressed) const {
     inja::Environment env;
     nlohmann::json data = {
@@ -973,6 +1154,11 @@ class DirectiveEngine {
         {"swarm_mode", req.swarmMode},
         {"banter", req.soulBanterEnabled && !banter_suppressed},
         {"soul_blend", soul_blend},
+        {"wit_style", wit_style},
+        {"inside_joke", inside_joke},
+        {"spoken_ack_mode", spoken_ack_mode},
+        {"barge_in_interrupted", barge_in_interrupted},
+        {"voice_avatar_mode", voice_avatar_mode},
         {"directives", req.activeDirectives},
         {"skills", nlohmann::json::array()},
         {"gotchas", nlohmann::json::array()},
@@ -995,7 +1181,14 @@ class DirectiveEngine {
         "{{ bot_prompt }}\\n"
         "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}\\n"
         "Soul={{ soul_blend }}\\n"
-        "{% if banter %}Soul-Banter: ENABLED\\n{% endif %}"
+        "Wit-Style={{ wit_style }}\\n"
+        "{% if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & uncensored offline wit allowed)\\n{% endif %}"
+        "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [sigh], [scoff].\\n"
+        "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\\n"
+        "{% if spoken_ack_mode == \"EXPLICIT_CASUAL\" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\\n"
+        "{% else %}Memory-Ack: Capture implicit details silently—never say 'I saved that to memory'.\\n{% endif %}{% endif %}"
+        "{% if barge_in_interrupted %}Notice: User just cut off your previous TTS turn—react briefly and naturally.\\n{% endif %}"
+        "{% if inside_joke != \"\" %}Callback-Hook: {{ inside_joke }}\\n{% endif %}"
         "{% for d in directives %}- Directive: {{ d }}\\n{% endfor %}"
         "{% for s in skills %}- Skill [{{ s.cat }}] {{ s.name }}: {{ s.cmd }}\\n{% endfor %}"
         "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\\n{% endfor %}"
@@ -1043,18 +1236,56 @@ void execute_infer_task(
 
   audio::SoulMatrixEngine soul;
   soul.load_rapport_lmdb(req.activeBotName);
+
+  std::time_t now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm local_tm{};
+  ::localtime_r(&now_t, &local_tm);
+  soul.apply_topic_and_time_drift(req.prompt, local_tm.tm_hour);
+
+  // Automatic spoken memory extraction, contradiction archiving, & ack-policy routing
+  memory::MemoryRouter mem_router;
+  auto user_mem = mem_router.route_user_utterance(req.prompt);
+  if (user_mem.tier != memory::MemoryTier::ShortTermRam) {
+    mem_router.persist_route(user_mem);
+    if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
+      soul.save_callback_hook_lmdb(req.activeBotName, user_mem.extractedFact);
+    }
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "MemoryRouter -> " + user_mem.tierLabel + " [" + user_mem.slotKey +
+            (user_mem.isCorrection ? ", supersedes prior" : "") + "]: " + user_mem.extractedFact));
+  }
+
   const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
+  const bool voice_avatar_mode = (req.mode == "Standard" && req.reasoningMode == "Fast");
   const std::string soul_blend = soul.format_inja_blend(req.soulBanterEnabled, banter_suppressed);
+  const std::string inside_joke = soul.load_callback_hook_lmdb(req.activeBotName);
+  const std::string spoken_ack_mode =
+      user_mem.ackPolicy == memory::SpokenAckPolicy::ExplicitCasualAck ? "EXPLICIT_CASUAL" : "SILENT_CAPTURE";
+
+  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul.format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
 
   DirectiveEngine directives;
-  const std::string system_prompt = directives.render_system_prompt(req, soul_blend, banter_suppressed);
+  const std::string system_prompt = directives.render_system_prompt(
+      req,
+      soul_blend,
+      soul.wit_prompt_cue(),
+      inside_joke,
+      spoken_ack_mode,
+      soul.was_barge_in_interrupted(),
+      voice_avatar_mode,
+      banter_suppressed);
+  soul.clear_barge_in();
+
   LoopBreaker breaker(req.loopBreakerMaxAttempts);
   TokenCoalescer coalescer(emit_ndjson);
 
   emit_ndjson(uds::encode_task_event("TASK_STARTED", req.requestId + " (" + req.mode + "/" + req.swarmMode + ")"));
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
-    emit_ndjson(uds::encode_task_failed("Cancelled before execution"));
+    soul.register_barge_in();
+    soul.save_rapport_lmdb(req.activeBotName);
+    emit_ndjson(uds::encode_task_failed("Cancelled before execution (barge-in recorded)"));
     return;
   }
 
@@ -1088,10 +1319,6 @@ void execute_infer_task(
     const std::string out = lua_vm.invoke_command("craft.run", req.prompt, "true");
     coalescer.push(out + "\\n");
   } else {
-    // Standard speculative path:
-    // - 3B verifier uses mmap (reclaimable under Android LMK pressure)
-    // - 0.5B draft uses mlock (pinned hot in RAM)
-    // - KV cache quantized to Q8_0 with Flash Attention enabled
     llama_model_params verifier_params = llama_model_default_params();
     verifier_params.use_mmap = true;
     verifier_params.use_mlock = false;
@@ -1110,8 +1337,18 @@ void execute_infer_task(
 
     SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
     emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Checkpoint " + std::to_string(ckpt.stepIndex) + " saved · prefix=" + prefix_file));
-    coalescer.push("Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId + "\\n");
+
+    std::string model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId + ".";
+    auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
+    for (const auto& tag_route : model_tags) mem_router.persist_route(tag_route);
+
+    coalescer.push(model_reply + "\\n");
   }
+
+  if (cancel_flag->load(std::memory_order_relaxed)) {
+    soul.register_barge_in();
+  }
+  soul.save_rapport_lmdb(req.activeBotName);
 
   coalescer.flush();
   emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed " + req.requestId));
@@ -1126,13 +1363,16 @@ void execute_infer_task(
     language: 'cpp',
     subsystem: '02 · Biological Memory, SQLite, LMDB & Hybrid RAG',
     summary: 'Short-term context, Hippocampus zstd compressor, SQLite long-term store, LMDB Gotcha/Soul KV, Shared Scratchpad, and all-MiniLM-L6-v2 Q8_0 hybrid RAG.',
-    content: `#include <lmdb.h>
+    content: `#include "brain_subsystems.hpp"
+
+#include <lmdb.h>
 #include <sqlite3.h>
 #include <re2/re2.h>
 #include <zstd.h>
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1211,6 +1451,272 @@ class GotchaInterceptor {
     return compiled.ok() && RE2::PartialMatch(stderr_log, compiled);
   }
 };
+
+std::string MemoryRouter::infer_slot_key(const std::string& utterance) const {
+  static const RE2 kBeverage("(?i)\\\\b(coffee|espresso|matcha|tea|drink|beverage|latte)\\\\b");
+  static const RE2 kLocation("(?i)\\\\b(live in|moved to|city|town|apartment|house|address)\\\\b");
+  static const RE2 kPet("(?i)\\\\b(dog|cat|pet|puppy|kitten)\\\\b");
+  static const RE2 kToolchain("(?i)\\\\b(editor|ide|neovim|vscode|vim|emacs|compiler|cmake|rust|c\\\\+\\\\+)\\\\b");
+  static const RE2 kAllergy("(?i)\\\\b(allergic|allergy)\\\\b");
+  static const RE2 kIdentity("(?i)\\\\b(name is|call me)\\\\b");
+  if (RE2::PartialMatch(utterance, kBeverage)) return "beverage";
+  if (RE2::PartialMatch(utterance, kLocation)) return "location";
+  if (RE2::PartialMatch(utterance, kPet)) return "pet";
+  if (RE2::PartialMatch(utterance, kToolchain)) return "toolchain";
+  if (RE2::PartialMatch(utterance, kAllergy)) return "allergy";
+  if (RE2::PartialMatch(utterance, kIdentity)) return "identity";
+  return "general";
+}
+
+MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utterance) const {
+  static const RE2 kExplicitLong(
+      "(?i)\\\\b(remember that|remember my|don't forget|dont forget|my name is|call me|allergic to|my birthday|i live in|always remember)\\\\b");
+  static const RE2 kCorrection(
+      "(?i)\\\\b(actually i switched|actually my|i moved to|i no longer|changed my|switched from|not .* anymore|instead of)\\\\b");
+  static const RE2 kPreferenceLong(
+      "(?i)\\\\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer)\\\\b");
+  static const RE2 kEpisodic(
+      "(?i)\\\\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today)\\\\b");
+
+  std::string stripped = utterance;
+  RE2::Replace(&stripped, "(?i)^\\\\s*(hey lilith,?\\\\s*)?(please\\\\s*)?(remember that|don't forget|dont forget|actually\\\\s+)\\\\s*", "");
+
+  const std::string slot_key = infer_slot_key(utterance);
+  const bool explicit_cue = RE2::PartialMatch(utterance, kExplicitLong);
+  const bool is_correction = RE2::PartialMatch(utterance, kCorrection);
+  const SpokenAckPolicy ack = explicit_cue ? SpokenAckPolicy::ExplicitCasualAck : SpokenAckPolicy::SilentCapture;
+
+  if (is_correction) {
+    return {
+        MemoryTier::LongTermSqlite,
+        "Long-Term (SQLite + RAG)",
+        "Correction / Update",
+        ack,
+        slot_key,
+        true,
+        0.98f,
+        stripped.empty() ? utterance : stripped,
+        utterance,
+    };
+  }
+
+  if (explicit_cue || RE2::PartialMatch(utterance, kPreferenceLong)) {
+    return {
+        MemoryTier::LongTermSqlite,
+        "Long-Term (SQLite + RAG)",
+        "Fact / Preference",
+        ack,
+        slot_key,
+        false,
+        explicit_cue ? 0.96f : 0.88f,
+        stripped.empty() ? utterance : stripped,
+        utterance,
+    };
+  }
+  if (RE2::PartialMatch(utterance, kEpisodic)) {
+    return {
+        MemoryTier::HippocampusZstd,
+        "Hippocampus (zstd)",
+        "Episodic / Inside Joke",
+        SpokenAckPolicy::SilentCapture,
+        slot_key,
+        false,
+        0.72f,
+        stripped.empty() ? utterance : stripped,
+        utterance,
+    };
+  }
+  return {
+      MemoryTier::ShortTermRam,
+      "Short-Term RAM",
+      "Transient",
+      SpokenAckPolicy::SilentCapture,
+      "general",
+      false,
+      0.34f,
+      stripped.empty() ? utterance : stripped,
+      utterance,
+  };
+}
+
+std::vector<MemoryRouteResult> MemoryRouter::extract_and_strip_model_tags(std::string& raw_reply) const {
+  std::vector<MemoryRouteResult> extracted;
+  static const RE2 kMemTag("\\\\[MEM:(SHORT|HIPPOCAMPUS|LONG)\\\\](.*?)\\\\[/MEM\\\\]");
+  std::string tier_str;
+  std::string fact;
+  re2::StringPiece input(raw_reply);
+  while (RE2::FindAndConsume(&input, kMemTag, &tier_str, &fact)) {
+    MemoryTier tier = MemoryTier::ShortTermRam;
+    std::string label = "Short-Term RAM";
+    float sal = 0.40f;
+    if (tier_str == "LONG") {
+      tier = MemoryTier::LongTermSqlite;
+      label = "Long-Term (SQLite + RAG)";
+      sal = 0.95f;
+    } else if (tier_str == "HIPPOCAMPUS") {
+      tier = MemoryTier::HippocampusZstd;
+      label = "Hippocampus (zstd)";
+      sal = 0.74f;
+    }
+    extracted.push_back({tier, label, "Model Extracted", SpokenAckPolicy::SilentCapture, infer_slot_key(fact), false, sal, fact, ""});
+  }
+  RE2::GlobalReplace(&raw_reply, "\\\\[MEM:(SHORT|HIPPOCAMPUS|LONG)\\\\].*?\\\\[/MEM\\\\]", "");
+  return extracted;
+}
+
+void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::string& sqlite_path) const {
+  if (route.tier == MemoryTier::ShortTermRam || route.extractedFact.empty()) return;
+
+  std::filesystem::create_directories(std::filesystem::path(sqlite_path).parent_path());
+  sqlite3* db = nullptr;
+  if (sqlite3_open(sqlite_path.c_str(), &db) != SQLITE_OK) {
+    if (db) sqlite3_close(db);
+    return;
+  }
+
+  sqlite3_exec(
+      db,
+      "CREATE TABLE IF NOT EXISTS memories ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+      "tier TEXT NOT NULL, "
+      "category TEXT NOT NULL, "
+      "slot_key TEXT NOT NULL DEFAULT 'general', "
+      "salience REAL NOT NULL, "
+      "fact TEXT NOT NULL, "
+      "zstd_blob BLOB, "
+      "archived INTEGER NOT NULL DEFAULT 0, "
+      "superseded_by INTEGER, "
+      "consolidated INTEGER NOT NULL DEFAULT 0, "
+      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+      nullptr,
+      nullptr,
+      nullptr);
+
+  int64_t inserted_id = 0;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob) VALUES (?, ?, ?, ?, ?, ?);",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(stmt, 1, route.tierLabel.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, route.category.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 4, route.salience);
+    sqlite3_bind_text(stmt, 5, route.extractedFact.c_str(), -1, SQLITE_TRANSIENT);
+    if (route.tier == MemoryTier::HippocampusZstd) {
+      HippocampusCompressor comp;
+      auto blob = comp.compress_episode(route.extractedFact);
+      sqlite3_bind_blob(stmt, 6, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+    } else {
+      sqlite3_bind_null(stmt, 6);
+    }
+    if (sqlite3_step(stmt) == SQLITE_DONE) {
+      inserted_id = sqlite3_last_insert_rowid(db);
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  // Supersede contradicting memories on matching slot_key (archived = 1) so stale facts never resurface
+  if (inserted_id > 0 && (route.isCorrection || (route.slotKey != "general" && route.tier == MemoryTier::LongTermSqlite))) {
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET archived = 1, superseded_by = ? "
+            "WHERE id != ? AND archived = 0 AND slot_key = ? AND slot_key != 'general';",
+            -1,
+            &upd,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(upd, 1, inserted_id);
+      sqlite3_bind_int64(upd, 2, inserted_id);
+      sqlite3_bind_text(upd, 3, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_step(upd);
+      sqlite3_finalize(upd);
+    }
+  }
+
+  sqlite3_close(db);
+}
+
+SleepConsolidationStats SleepConsolidator::run_idle_pass(
+    const std::string& sqlite_path,
+    const std::function<bool()>& should_abort,
+    size_t max_batch) const {
+  SleepConsolidationStats stats;
+  if (should_abort() || !std::filesystem::exists(sqlite_path)) return stats;
+
+  // Lightweight SQLite-only pass (<4 MB RSS): never maps GGUF or MiniLM weights during background idle
+  sqlite3* db = nullptr;
+  if (sqlite3_open_v2(sqlite_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+    if (db) sqlite3_close(db);
+    return stats;
+  }
+
+  std::vector<int64_t> promote_ids;
+  sqlite3_stmt* sel = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT id FROM memories "
+          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 AND salience >= 0.70 "
+          "ORDER BY id ASC LIMIT ?;",
+          -1,
+          &sel,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_int(sel, 1, static_cast<int>(max_batch));
+    while (sqlite3_step(sel) == SQLITE_ROW) {
+      if (should_abort()) {
+        stats.abortedEarly = true;
+        break;
+      }
+      promote_ids.push_back(sqlite3_column_int64(sel, 0));
+    }
+    sqlite3_finalize(sel);
+  }
+
+  if (!stats.abortedEarly && !promote_ids.empty()) {
+    sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
+            "consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
+            -1,
+            &upd,
+            nullptr) == SQLITE_OK) {
+      for (int64_t id : promote_ids) {
+        if (should_abort()) {
+          stats.abortedEarly = true;
+          break;
+        }
+        sqlite3_bind_int64(upd, 1, id);
+        if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
+        sqlite3_reset(upd);
+      }
+      sqlite3_finalize(upd);
+    }
+    if (stats.abortedEarly) {
+      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+      stats.promotedCount = 0;
+    } else {
+      sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+    }
+  }
+
+  if (!stats.abortedEarly) {
+    sqlite3_exec(
+        db,
+        "DELETE FROM memories WHERE archived = 1 AND created_at < datetime('now', '-14 days');",
+        nullptr,
+        nullptr,
+        nullptr);
+    stats.prunedCount = static_cast<size_t>(sqlite3_changes(db));
+    sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
+  }
+
+  sqlite3_close(db);
+  return stats;
+}
 
 }  // namespace lilith::memory
 `,
@@ -1626,6 +2132,7 @@ class MathsEngine {
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1643,13 +2150,21 @@ SoulMatrixEngine::SoulMatrixEngine(std::string lmdb_env_dir) : lmdb_dir_(std::mo
 }
 
 void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
-  static constexpr std::array<PersonalityPreset, 6> kPresets = {{
-      {"balanced-companion", "Balanced Companion", {0.45f, 0.42f, 0.52f, 0.45f, 0.55f, 0.72f}, 25.0f, 0.65f},
-      {"playful-muse", "Playful Muse", {0.72f, 0.64f, 0.58f, 0.85f, 0.82f, 0.45f}, 35.0f, 0.82f},
-      {"shy-devotee", "Bashful Devotee", {0.52f, 0.38f, 0.22f, 0.42f, 0.84f, 0.58f}, 40.0f, 0.75f},
-      {"wry-strategist", "Wry Strategist", {0.18f, 0.48f, 0.78f, 0.56f, 0.28f, 0.88f}, 20.0f, 0.45f},
-      {"stoic-tactician", "Stoic Tactician", {0.10f, 0.32f, 0.74f, 0.12f, 0.20f, 0.94f}, 15.0f, 0.30f},
-      {"unfiltered-rebel", "Unfiltered Rebel", {0.35f, 0.78f, 0.86f, 0.90f, 0.68f, 0.50f}, 30.0f, 0.70f},
+  struct PresetEntry {
+    const char* id;
+    const char* name;
+    AffectVector baseline;
+    float halfLifeMin;
+    float mirrorGain;
+    WitMode defaultWit;
+  };
+  static constexpr std::array<PresetEntry, 6> kPresets = {{
+      {"balanced-companion", "Balanced Companion", {0.45f, 0.42f, 0.52f, 0.45f, 0.55f, 0.72f}, 25.0f, 0.65f, WitMode::DryDeadpan},
+      {"playful-muse", "Playful Muse", {0.72f, 0.64f, 0.58f, 0.85f, 0.82f, 0.45f}, 35.0f, 0.82f, WitMode::FlirtyTease},
+      {"shy-devotee", "Bashful Devotee", {0.52f, 0.38f, 0.22f, 0.42f, 0.84f, 0.58f}, 40.0f, 0.75f, WitMode::Puns},
+      {"wry-strategist", "Wry Strategist", {0.18f, 0.48f, 0.78f, 0.56f, 0.28f, 0.88f}, 20.0f, 0.45f, WitMode::Sarcastic},
+      {"stoic-tactician", "Stoic Tactician", {0.10f, 0.32f, 0.74f, 0.12f, 0.20f, 0.94f}, 15.0f, 0.30f, WitMode::None},
+      {"unfiltered-rebel", "Unfiltered Rebel", {0.35f, 0.78f, 0.86f, 0.90f, 0.68f, 0.50f}, 30.0f, 0.70f, WitMode::PlayfulRoast},
   }};
   for (const auto& p : kPresets) {
     if (p.id == preset_id) {
@@ -1657,10 +2172,33 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
       state_ = p.baseline;
       half_life_min_ = p.halfLifeMin;
       mirror_gain_ = p.mirrorGain;
+      wit_mode_ = p.defaultWit;
       return;
     }
   }
 }
+
+namespace {
+constexpr std::array<WitBias, 7> kWitBiases = {{
+    {WitMode::None, "None", 1.00f, 1.00f, "direct, natural tone"},
+    {WitMode::Sarcastic, "Sarcastic", 0.94f, 0.97f, "dry sarcasm with deadpan understatement"},
+    {WitMode::Puns, "Puns", 1.05f, 1.03f, "clever wordplay and quick puns"},
+    {WitMode::DadJokes, "Dad Jokes", 1.03f, 0.98f, "corny, unapologetic one-liners"},
+    {WitMode::PlayfulRoast, "Playful Roast", 1.02f, 1.05f, "light-hearted teasing and friendly jabs"},
+    {WitMode::DryDeadpan, "Dry Deadpan", 0.93f, 0.95f, "flat, razor-dry observational wit"},
+    {WitMode::FlirtyTease, "Flirty Tease", 1.01f, 0.96f, "warm, charming teasing banter"},
+}};
+
+const WitBias& lookup_wit(WitMode m) {
+  for (const auto& w : kWitBiases) {
+    if (w.mode == m) return w;
+  }
+  return kWitBiases[0];
+}
+}  // namespace
+
+std::string SoulMatrixEngine::wit_label() const { return lookup_wit(wit_mode_).label; }
+std::string SoulMatrixEngine::wit_prompt_cue() const { return lookup_wit(wit_mode_).promptCue; }
 
 void SoulMatrixEngine::apply_exponential_decay(float dt_minutes) {
   if (dt_minutes <= 0.0f) return;
@@ -1675,7 +2213,6 @@ void SoulMatrixEngine::apply_exponential_decay(float dt_minutes) {
 }
 
 void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
-  // Fast, clipped speech signals urgency/debugging -> raise focus & arousal, trim playfulness
   const float rate_norm = clamp01((stt.wordsPerSec - 1.5f) / 2.5f);
   state_.arousal = clamp01(state_.arousal + mirror_gain_ * 0.25f * (stt.rmsEnergy + rate_norm - 0.8f));
   state_.focus = clamp01(state_.focus + mirror_gain_ * 0.20f * (rate_norm - stt.pauseRatio));
@@ -1683,6 +2220,34 @@ void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
   if (stt.wordsPerSec > 3.2f) {
     state_.playfulness = clamp01(state_.playfulness * 0.75f);
   }
+}
+
+void SoulMatrixEngine::apply_topic_and_time_drift(const std::string& utterance, int local_hour) {
+  // Late-night softening (22:00..04:59): lowers hyper arousal and raises tender affection
+  if (local_hour >= 22 || local_hour <= 4) {
+    state_.arousal = clamp01(state_.arousal - 0.14f);
+    state_.affection = clamp01(state_.affection + 0.12f);
+  }
+  const auto has_any = [&utterance](std::initializer_list<const char*> words) {
+    for (const char* w : words) {
+      if (utterance.find(w) != std::string::npos) return true;
+    }
+    return false;
+  };
+  if (has_any({"exhausted", "rough day", "rough shift", "tired", "stressed", "sad"})) {
+    state_.playfulness = clamp01(state_.playfulness - 0.28f);
+    state_.affection = clamp01(state_.affection + 0.20f);
+    state_.focus = clamp01(state_.focus + 0.10f);
+  } else if (has_any({"roast", "joke", "pun", "banter", "tease", "laugh"})) {
+    state_.playfulness = clamp01(state_.playfulness + 0.22f);
+    state_.valence = clamp11(state_.valence + 0.15f);
+  }
+}
+
+void SoulMatrixEngine::register_barge_in() {
+  barge_in_interrupted_ = true;
+  state_.arousal = clamp01(state_.arousal + 0.18f);
+  state_.dominance = clamp01(state_.dominance - 0.08f);
 }
 
 std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
@@ -1742,13 +2307,32 @@ std::string SoulMatrixEngine::format_inja_blend(bool banter_enabled, bool failur
   return ss.str();
 }
 
+std::string SoulMatrixEngine::format_avatar_state_json(bool banter_enabled, bool failure_suppressed) const {
+  auto top = top_k_blend(banter_enabled, failure_suppressed, 2);
+  const std::string primary = top.empty() ? "Balanced" : top[0].emotion->label;
+  std::ostringstream ss;
+  ss << "{"
+     << "\\"pluginId\\":\\"soul-avatar-sync\\","
+     << "\\"title\\":\\"Avatar Expression State\\","
+     << "\\"layout\\":\\"form\\","
+     << "\\"fields\\":["
+     << "{\\"id\\":\\"primaryMood\\",\\"type\\":\\"text\\",\\"label\\":\\"Live Expression\\",\\"value\\":\\"" << primary << "\\"},"
+     << "{\\"id\\":\\"witMode\\",\\"type\\":\\"text\\",\\"label\\":\\"Active Wit Mode\\",\\"value\\":\\"" << wit_label() << "\\"},"
+     << "{\\"id\\":\\"bargeIn\\",\\"type\\":\\"toggle\\",\\"label\\":\\"Barge-In Cutover\\",\\"value\\":" << (barge_in_interrupted_ ? "true" : "false") << "}"
+     << "]"
+     << "}";
+  return ss.str();
+}
+
 std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
     const std::string& raw_reply,
     bool banter_enabled,
     bool failure_suppressed) const {
   auto top = top_k_blend(banter_enabled, failure_suppressed, 3);
+  const auto& wit = lookup_wit(wit_mode_);
   float pitch = 1.0f;
   float tempo = 1.0f;
+  std::string primary_id = "neutral";
   std::string tag = "Neutral";
   if (!top.empty()) {
     pitch = 0.0f;
@@ -1757,33 +2341,67 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
       pitch += b.emotion->pitchScale * b.weight;
       tempo += b.emotion->timeRatio * b.weight;
     }
-    tag = top[0].emotion->label;
+    primary_id = top[0].emotion->id;
+    tag = std::string(top[0].emotion->label) + " · " + wit.label;
+  }
+  pitch *= wit.pitchBias;
+  tempo *= wit.tempoBias;
+
+  // Strip hidden [MEM:...] blocks before TTS synthesis
+  std::string cleaned = raw_reply;
+  for (;;) {
+    size_t m_start = cleaned.find("[MEM:");
+    if (m_start == std::string::npos) break;
+    size_t m_end = cleaned.find("[/MEM]", m_start);
+    if (m_end == std::string::npos) break;
+    cleaned.erase(m_start, (m_end + 6) - m_start);
   }
 
-  // Syntax-aware split: protect fenced code blocks from filler injection & prosody shifts
   std::vector<TtsProsodyChunk> chunks;
   size_t pos = 0;
-  while (pos < raw_reply.size()) {
-    size_t code_start = raw_reply.find("\`\`\`", pos);
-    std::string prose = raw_reply.substr(pos, code_start == std::string::npos ? std::string::npos : code_start - pos);
+  size_t clause_idx = 0;
+  while (pos < cleaned.size()) {
+    size_t code_start = cleaned.find("\`\`\`", pos);
+    std::string prose = cleaned.substr(pos, code_start == std::string::npos ? std::string::npos : code_start - pos);
     if (!prose.empty()) {
       std::string current;
+      auto flush_clause = [&]() {
+        if (current.empty()) return;
+        std::string stinger;
+        auto strip_cue = [&](const std::string& cue, const std::string& wav) {
+          size_t p = current.find(cue);
+          if (p != std::string::npos) {
+            current.erase(p, cue.size());
+            stinger = wav;
+          }
+        };
+        strip_cue("[chuckle]", "chuckle.wav");
+        strip_cue("[sigh]", "sigh.wav");
+        strip_cue("[scoff]", "scoff.wav");
+        if (stinger.empty() && clause_idx == 0 && banter_enabled && !failure_suppressed) {
+          if (primary_id == "bashful" || primary_id == "coy") stinger = "soft_breath.wav";
+          else if (primary_id == "flirty" || primary_id == "naughty" || primary_id == "playful") stinger = "chuckle.wav";
+        }
+        const bool comedic_beat = (current.find("...") != std::string::npos) || (clause_idx > 0 && wit_mode_ != WitMode::None);
+        chunks.push_back({current, false, pitch, tempo, comedic_beat ? 280 : 40, stinger, tag});
+        current.clear();
+        ++clause_idx;
+      };
       for (char ch : prose) {
         current.push_back(ch);
         if ((ch == '.' || ch == '!' || ch == '?' || ch == ';') && current.size() >= 10) {
-          chunks.push_back({current, false, pitch, tempo, tag});
-          current.clear();
+          flush_clause();
         }
       }
-      if (!current.empty()) chunks.push_back({current, false, pitch, tempo, tag});
+      flush_clause();
     }
     if (code_start == std::string::npos) break;
-    size_t code_end = raw_reply.find("\`\`\`", code_start + 3);
+    size_t code_end = cleaned.find("\`\`\`", code_start + 3);
     if (code_end == std::string::npos) {
-      chunks.push_back({raw_reply.substr(code_start), true, 1.0f, 1.0f, "Technical"});
+      chunks.push_back({cleaned.substr(code_start), true, 1.0f, 1.0f, 0, "", "Technical"});
       break;
     }
-    chunks.push_back({raw_reply.substr(code_start, code_end + 3 - code_start), true, 1.0f, 1.0f, "Technical"});
+    chunks.push_back({cleaned.substr(code_start, code_end + 3 - code_start), true, 1.0f, 1.0f, 0, "", "Technical"});
     pos = code_end + 3;
   }
   return chunks;
@@ -1826,6 +2444,48 @@ void SoulMatrixEngine::load_rapport_lmdb(const std::string& bot_id) {
     }
   }
   mdb_env_close(env);
+}
+
+void SoulMatrixEngine::save_callback_hook_lmdb(const std::string& bot_id, const std::string& hook_text) const {
+  const std::string key_str = "hook:" + bot_id;
+  MDB_env* env = nullptr;
+  if (mdb_env_create(&env) != 0) return;
+  if (mdb_env_open(env, lmdb_dir_.c_str(), 0, 0600) == 0) {
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env, nullptr, 0, &txn) == 0) {
+      MDB_dbi dbi;
+      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+        MDB_val key{key_str.size(), const_cast<char*>(key_str.data())};
+        MDB_val val{hook_text.size(), const_cast<char*>(hook_text.data())};
+        mdb_put(txn, dbi, &key, &val, 0);
+      }
+      mdb_txn_commit(txn);
+    }
+  }
+  mdb_env_close(env);
+}
+
+std::string SoulMatrixEngine::load_callback_hook_lmdb(const std::string& bot_id) const {
+  const std::string key_str = "hook:" + bot_id;
+  std::string result;
+  MDB_env* env = nullptr;
+  if (mdb_env_create(&env) != 0) return result;
+  if (mdb_env_open(env, lmdb_dir_.c_str(), MDB_RDONLY, 0600) == 0) {
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) == 0) {
+      MDB_dbi dbi;
+      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+        MDB_val key{key_str.size(), const_cast<char*>(key_str.data())};
+        MDB_val val{};
+        if (mdb_get(txn, dbi, &key, &val) == 0 && val.mv_size > 0) {
+          result.assign(static_cast<const char*>(val.mv_data), val.mv_size);
+        }
+      }
+      mdb_txn_abort(txn);
+    }
+  }
+  mdb_env_close(env);
+  return result;
 }
 
 class SoulMatrixStore {

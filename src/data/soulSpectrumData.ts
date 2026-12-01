@@ -1,11 +1,20 @@
 export interface AffectVector {
-  valence: number;     // -1.0 (distressed/sad) .. +1.0 (euphoric/warm)
+  valence: number;     // -1.0 (distressed/sad) .. +1.0 (happy/euphoric)
   arousal: number;     //  0.0 (calm/sleepy)    ..  1.0 (intense/electrified)
   dominance: number;   //  0.0 (bashful/shy)    ..  1.0 (bold/commanding)
   playfulness: number; //  0.0 (deadpan)        ..  1.0 (teasing/mischievous)
-  affection: number;   //  0.0 (guarded)        ..  1.0 (flirty/devoted)
+  affection: number;   //  0.0 (guarded)        ..  1.0 (tender/flirty)
   focus: number;       //  0.0 (wandering)      ..  1.0 (laser-analytical)
 }
+
+export type WitMode =
+  | 'None'
+  | 'Sarcastic'
+  | 'Puns'
+  | 'Dad Jokes'
+  | 'Playful Roast'
+  | 'Dry Deadpan'
+  | 'Flirty Tease';
 
 export interface EmotionCentroid {
   id: string;
@@ -26,7 +35,18 @@ export interface PersonalityPreset {
   halfLifeMin: number;
   mirrorGain: number;
   defaultBanter: boolean;
+  defaultWit: WitMode;
 }
+
+export const WIT_MODES: Array<{ id: WitMode; pitchBias: number; tempoBias: number; promptCue: string }> = [
+  { id: 'None', pitchBias: 1.0, tempoBias: 1.0, promptCue: 'direct, natural tone' },
+  { id: 'Sarcastic', pitchBias: 0.94, tempoBias: 0.97, promptCue: 'dry sarcasm with deadpan understatement' },
+  { id: 'Puns', pitchBias: 1.05, tempoBias: 1.03, promptCue: 'clever wordplay and quick puns' },
+  { id: 'Dad Jokes', pitchBias: 1.03, tempoBias: 0.98, promptCue: 'corny, unapologetic one-liners' },
+  { id: 'Playful Roast', pitchBias: 1.02, tempoBias: 1.05, promptCue: 'light-hearted teasing and friendly jabs' },
+  { id: 'Dry Deadpan', pitchBias: 0.93, tempoBias: 0.95, promptCue: 'flat, razor-dry observational wit' },
+  { id: 'Flirty Tease', pitchBias: 1.01, tempoBias: 0.96, promptCue: 'warm, charming teasing banter' },
+];
 
 export const PERSONALITY_PRESETS: PersonalityPreset[] = [
   {
@@ -37,15 +57,17 @@ export const PERSONALITY_PRESETS: PersonalityPreset[] = [
     halfLifeMin: 25,
     mirrorGain: 0.65,
     defaultBanter: false,
+    defaultWit: 'Dry Deadpan',
   },
   {
     id: 'playful-muse',
     name: 'Playful Muse',
-    summary: 'Teasing, flirty, expressive micro-cadence, and high emotional mirroring.',
+    summary: 'Teasing, flirty, expressive micro-cadence, puns, and high emotional mirroring.',
     baseline: { valence: 0.72, arousal: 0.64, dominance: 0.58, playfulness: 0.85, affection: 0.82, focus: 0.45 },
     halfLifeMin: 35,
     mirrorGain: 0.82,
     defaultBanter: true,
+    defaultWit: 'Flirty Tease',
   },
   {
     id: 'shy-devotee',
@@ -55,15 +77,17 @@ export const PERSONALITY_PRESETS: PersonalityPreset[] = [
     halfLifeMin: 40,
     mirrorGain: 0.75,
     defaultBanter: true,
+    defaultWit: 'Puns',
   },
   {
     id: 'wry-strategist',
     name: 'Wry Strategist',
-    summary: 'Dry humor, high dominance, skeptical edge, fast technical precision.',
+    summary: 'Dry sarcasm, high dominance, skeptical edge, fast technical precision.',
     baseline: { valence: 0.18, arousal: 0.48, dominance: 0.78, playfulness: 0.56, affection: 0.28, focus: 0.88 },
     halfLifeMin: 20,
     mirrorGain: 0.45,
     defaultBanter: true,
+    defaultWit: 'Sarcastic',
   },
   {
     id: 'stoic-tactician',
@@ -73,20 +97,21 @@ export const PERSONALITY_PRESETS: PersonalityPreset[] = [
     halfLifeMin: 15,
     mirrorGain: 0.30,
     defaultBanter: false,
+    defaultWit: 'None',
   },
   {
     id: 'unfiltered-rebel',
     name: 'Unfiltered Rebel',
-    summary: 'Bold, naughty, fast-paced banter with high arousal and sharp defiance.',
+    summary: 'Bold, naughty, sarcastic roast banter with high arousal and sharp defiance.',
     baseline: { valence: 0.35, arousal: 0.78, dominance: 0.86, playfulness: 0.90, affection: 0.68, focus: 0.50 },
     halfLifeMin: 30,
     mirrorGain: 0.70,
     defaultBanter: true,
+    defaultWit: 'Playful Roast',
   },
 ];
 
 export const EMOTION_SPECTRUM: EmotionCentroid[] = [
-  // Warm (6)
   { id: 'happy', label: 'Happy', family: 'Warm', requiresBanter: false, vector: { valence: 0.82, arousal: 0.58, dominance: 0.55, playfulness: 0.52, affection: 0.65, focus: 0.55 }, pitchScale: 1.04, timeRatio: 1.02, cue: 'bright, upbeat cadence' },
   { id: 'euphoric', label: 'Euphoric', family: 'Warm', requiresBanter: false, vector: { valence: 0.96, arousal: 0.88, dominance: 0.68, playfulness: 0.65, affection: 0.78, focus: 0.40 }, pitchScale: 1.08, timeRatio: 1.07, cue: 'energetic, celebratory' },
   { id: 'affectionate', label: 'Affectionate', family: 'Warm', requiresBanter: false, vector: { valence: 0.78, arousal: 0.40, dominance: 0.45, playfulness: 0.38, affection: 0.92, focus: 0.48 }, pitchScale: 0.98, timeRatio: 0.95, cue: 'soft, lingering warmth' },
@@ -94,7 +119,6 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'proud', label: 'Proud', family: 'Warm', requiresBanter: false, vector: { valence: 0.74, arousal: 0.55, dominance: 0.80, playfulness: 0.30, affection: 0.58, focus: 0.76 }, pitchScale: 1.01, timeRatio: 0.98, cue: 'assured, grounded tone' },
   { id: 'serene', label: 'Serene', family: 'Warm', requiresBanter: false, vector: { valence: 0.55, arousal: 0.14, dominance: 0.50, playfulness: 0.15, affection: 0.54, focus: 0.70 }, pitchScale: 0.97, timeRatio: 0.91, cue: 'calm, steady pacing' },
 
-  // Playful & Spicy (8)
   { id: 'playful', label: 'Playful', family: 'Playful & Spicy', requiresBanter: false, vector: { valence: 0.75, arousal: 0.68, dominance: 0.56, playfulness: 0.92, affection: 0.62, focus: 0.45 }, pitchScale: 1.05, timeRatio: 1.05, cue: 'light, bouncy inflection' },
   { id: 'flirty', label: 'Flirty', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.76, arousal: 0.66, dominance: 0.62, playfulness: 0.80, affection: 0.94, focus: 0.35 }, pitchScale: 1.02, timeRatio: 0.96, cue: 'warm, teasing lilt' },
   { id: 'naughty', label: 'Naughty', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.58, arousal: 0.80, dominance: 0.82, playfulness: 0.96, affection: 0.82, focus: 0.30 }, pitchScale: 0.99, timeRatio: 1.03, cue: 'bold, mischievous smirk' },
@@ -104,7 +128,6 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'sassy', label: 'Sassy', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.42, arousal: 0.72, dominance: 0.85, playfulness: 0.84, affection: 0.44, focus: 0.58 }, pitchScale: 1.03, timeRatio: 1.07, cue: 'sharp, confident snap' },
   { id: 'teasing', label: 'Teasing', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.64, arousal: 0.62, dominance: 0.68, playfulness: 0.88, affection: 0.72, focus: 0.48 }, pitchScale: 1.03, timeRatio: 1.02, cue: 'knowing amusement' },
 
-  // Analytical (6)
   { id: 'focused', label: 'Focused', family: 'Analytical', requiresBanter: false, vector: { valence: 0.15, arousal: 0.45, dominance: 0.68, playfulness: 0.10, affection: 0.22, focus: 0.96 }, pitchScale: 0.99, timeRatio: 1.02, cue: 'crisp, zero-filler clarity' },
   { id: 'curious', label: 'Curious', family: 'Analytical', requiresBanter: false, vector: { valence: 0.46, arousal: 0.58, dominance: 0.44, playfulness: 0.45, affection: 0.42, focus: 0.82 }, pitchScale: 1.04, timeRatio: 1.01, cue: 'inquisitive upward lift' },
   { id: 'intrigued', label: 'Intrigued', family: 'Analytical', requiresBanter: false, vector: { valence: 0.38, arousal: 0.62, dominance: 0.54, playfulness: 0.40, affection: 0.46, focus: 0.86 }, pitchScale: 1.02, timeRatio: 0.99, cue: 'attentive, leaning in' },
@@ -112,7 +135,6 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'wry', label: 'Wry', family: 'Analytical', requiresBanter: false, vector: { valence: 0.20, arousal: 0.38, dominance: 0.72, playfulness: 0.64, affection: 0.30, focus: 0.80 }, pitchScale: 0.96, timeRatio: 0.97, cue: 'dry, deadpan irony' },
   { id: 'stoic', label: 'Stoic', family: 'Analytical', requiresBanter: false, vector: { valence: 0.04, arousal: 0.22, dominance: 0.76, playfulness: 0.06, affection: 0.15, focus: 0.92 }, pitchScale: 0.95, timeRatio: 0.96, cue: 'even, unshakeable calm' },
 
-  // Vulnerable (6)
   { id: 'sad', label: 'Sad', family: 'Vulnerable', requiresBanter: false, vector: { valence: -0.78, arousal: 0.24, dominance: 0.20, playfulness: 0.05, affection: 0.42, focus: 0.38 }, pitchScale: 0.93, timeRatio: 0.89, cue: 'quiet, trailing cadence' },
   { id: 'melancholic', label: 'Melancholic', family: 'Vulnerable', requiresBanter: false, vector: { valence: -0.64, arousal: 0.18, dominance: 0.26, playfulness: 0.08, affection: 0.48, focus: 0.45 }, pitchScale: 0.94, timeRatio: 0.88, cue: 'reflective, wistful tone' },
   { id: 'lonely', label: 'Lonely', family: 'Vulnerable', requiresBanter: false, vector: { valence: -0.58, arousal: 0.22, dominance: 0.18, playfulness: 0.10, affection: 0.68, focus: 0.32 }, pitchScale: 0.95, timeRatio: 0.90, cue: 'soft longing' },
@@ -120,7 +142,6 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'pensive', label: 'Pensive', family: 'Vulnerable', requiresBanter: false, vector: { valence: -0.14, arousal: 0.24, dominance: 0.40, playfulness: 0.12, affection: 0.38, focus: 0.74 }, pitchScale: 0.96, timeRatio: 0.93, cue: 'measured contemplation' },
   { id: 'apologetic', label: 'Apologetic', family: 'Vulnerable', requiresBanter: false, vector: { valence: -0.34, arousal: 0.42, dominance: 0.16, playfulness: 0.08, affection: 0.62, focus: 0.60 }, pitchScale: 0.98, timeRatio: 0.95, cue: 'sincere, gentle accountability' },
 
-  // High-Arousal (6)
   { id: 'frustrated', label: 'Frustrated', family: 'High-Arousal', requiresBanter: false, vector: { valence: -0.58, arousal: 0.82, dominance: 0.70, playfulness: 0.08, affection: 0.18, focus: 0.72 }, pitchScale: 0.98, timeRatio: 1.08, cue: 'clipped, urgent tempo' },
   { id: 'anxious', label: 'Anxious', family: 'High-Arousal', requiresBanter: false, vector: { valence: -0.52, arousal: 0.84, dominance: 0.18, playfulness: 0.06, affection: 0.36, focus: 0.56 }, pitchScale: 1.06, timeRatio: 1.09, cue: 'quickened, tense breathing' },
   { id: 'skeptical', label: 'Skeptical', family: 'High-Arousal', requiresBanter: false, vector: { valence: -0.18, arousal: 0.48, dominance: 0.74, playfulness: 0.24, affection: 0.16, focus: 0.86 }, pitchScale: 0.96, timeRatio: 0.97, cue: 'guarded, probing inflection' },
@@ -200,22 +221,27 @@ export interface HumanizedChunk {
   isTechnical: boolean;
   pitchScale: number;
   timeRatio: number;
+  prePauseMs: number;
+  audioStinger?: string;
   tagLabel: string;
 }
 
-// Syntax-aware humanizer: splits fenced code blocks and technical tokens away from prose
+// Syntax-aware humanizer with comedic punchline pauses, dr_wav stinger stripping, and Wit modulation
 export function humanizeAndChunkText(
   rawText: string,
   topMatches: BlendedEmotionMatch[],
   banterEnabled: boolean,
-  failureSuppressed: boolean
+  failureSuppressed: boolean,
+  witMode: WitMode = 'None'
 ): HumanizedChunk[] {
   const primary = topMatches[0]?.emotion;
-  const blendedPitch = topMatches.reduce((acc, m) => acc + m.emotion.pitchScale * m.weight, 0) || 1.0;
-  const blendedTempo = topMatches.reduce((acc, m) => acc + m.emotion.timeRatio * m.weight, 0) || 1.0;
+  const witMeta = WIT_MODES.find((w) => w.id === witMode) ?? WIT_MODES[0];
+  const basePitch = (topMatches.reduce((acc, m) => acc + m.emotion.pitchScale * m.weight, 0) || 1.0) * witMeta.pitchBias;
+  const baseTempo = (topMatches.reduce((acc, m) => acc + m.emotion.timeRatio * m.weight, 0) || 1.0) * witMeta.tempoBias;
 
-  // Split markdown fenced code blocks cleanly so code is never modified
-  const segments = rawText.split(/(```[\s\S]*?```)/g).filter(Boolean);
+  // Strip hidden [MEM:...] directives before TTS/display
+  const withoutMemTags = rawText.replace(/\[MEM:[^\]]+\][\s\S]*?\[\/MEM\]/g, '').trim();
+  const segments = withoutMemTags.split(/(```[\s\S]*?```)/g).filter(Boolean);
   const chunks: HumanizedChunk[] = [];
 
   for (const seg of segments) {
@@ -225,6 +251,7 @@ export function humanizeAndChunkText(
         isTechnical: true,
         pitchScale: 1.0,
         timeRatio: 1.0,
+        prePauseMs: 0,
         tagLabel: 'Technical Span (Protected)',
       });
       continue;
@@ -237,22 +264,185 @@ export function humanizeAndChunkText(
 
     sentences.forEach((sentence, idx) => {
       let text = sentence;
-      if (idx === 0 && banterEnabled && !failureSuppressed && primary) {
+      let audioStinger: string | undefined;
+
+      // Convert vocal stage cues into real dr_wav Oboe stingers rather than literal TTS reading
+      if (/\[chuckle\]/i.test(text)) {
+        audioStinger = 'chuckle.wav';
+        text = text.replace(/\[chuckle\]\s*/gi, '');
+      } else if (/\[sigh\]/i.test(text)) {
+        audioStinger = 'sigh.wav';
+        text = text.replace(/\[sigh\]\s*/gi, '');
+      } else if (/\[scoff\]/i.test(text)) {
+        audioStinger = 'scoff.wav';
+        text = text.replace(/\[scoff\]\s*/gi, '');
+      }
+
+      if (!audioStinger && idx === 0 && banterEnabled && !failureSuppressed && primary) {
         if (primary.id === 'bashful' || primary.id === 'coy') {
-          text = `Uh—well, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+          audioStinger = 'soft_breath.wav';
         } else if (primary.id === 'flirty' || primary.id === 'naughty' || primary.id === 'playful') {
-          text = `Heh, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+          audioStinger = 'chuckle.wav';
         }
       }
+
+      const hasComedicBeat = text.includes('—') || text.includes('...') || idx > 0 && witMode !== 'None';
+      const prePauseMs = hasComedicBeat ? 280 : 40;
+
       chunks.push({
-        text,
+        text: text.trim(),
         isTechnical: false,
-        pitchScale: blendedPitch,
-        timeRatio: blendedTempo,
-        tagLabel: primary ? `${primary.label} (${primary.cue})` : 'Neutral',
+        pitchScale: Number(basePitch.toFixed(2)),
+        timeRatio: Number(baseTempo.toFixed(2)),
+        prePauseMs,
+        audioStinger,
+        tagLabel: primary ? `${primary.label} · ${witMode}` : witMode,
       });
     });
   }
 
   return chunks;
 }
+
+export interface MemoryRouteDecision {
+  tier: 'Short-Term RAM' | 'Hippocampus (zstd)' | 'Long-Term (SQLite + RAG)';
+  category: 'Transient' | 'Episodic / Inside Joke' | 'Fact / Preference' | 'Correction / Update';
+  ackPolicy: 'Explicit Casual Ack' | 'Silent Capture';
+  slotKey: string;
+  isCorrection: boolean;
+  salience: number;
+  extractedFact: string;
+  reason: string;
+}
+
+export function inferMemorySlotKey(text: string): string {
+  const t = text.toLowerCase();
+  if (/\b(coffee|espresso|matcha|tea|drink|beverage|latte)\b/.test(t)) return 'beverage';
+  if (/\b(live in|moved to|city|town|apartment|house|address)\b/.test(t)) return 'location';
+  if (/\b(dog|cat|pet|puppy|kitten)\b/.test(t)) return 'pet';
+  if (/\b(editor|ide|neovim|vscode|vim|emacs|compiler|cmake|rust|c\+\+)\b/.test(t)) return 'toolchain';
+  if (/\b(allergic|allergy)\b/.test(t)) return 'allergy';
+  if (/\b(name is|call me)\b/.test(t)) return 'identity';
+  return 'general';
+}
+
+export function routeSpokenMemory(utterance: string): MemoryRouteDecision {
+  const clean = utterance.trim();
+  const explicitLong = /\b(remember that|remember my|don't forget|dont forget|my name is|call me|i am allergic|allergic to|my birthday|i live in|always remember)\b/i.test(clean);
+  const isCorrection = /\b(actually i switched|actually my|i moved to|i no longer|changed my|switched from|not .* anymore|instead of)\b/i.test(clean);
+  const preferenceLong = /\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer)\b/i.test(clean);
+  const insideJokeOrEpisode = /\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today)\b/i.test(clean);
+
+  const stripped = clean
+    .replace(/^(hey lilith,?\s*)?(please\s*)?(remember that|don't forget|dont forget|actually\s+)/i, '')
+    .trim();
+
+  const slotKey = inferMemorySlotKey(clean);
+  const ackPolicy = explicitLong ? 'Explicit Casual Ack' : 'Silent Capture';
+
+  if (isCorrection) {
+    return {
+      tier: 'Long-Term (SQLite + RAG)',
+      category: 'Correction / Update',
+      ackPolicy,
+      slotKey,
+      isCorrection: true,
+      salience: 0.98,
+      extractedFact: stripped || clean,
+      reason: `Contradiction/update detected for slot "${slotKey}": archives prior matching SQLite rows (archived = 1) before saving.`,
+    };
+  }
+
+  if (explicitLong || preferenceLong) {
+    return {
+      tier: 'Long-Term (SQLite + RAG)',
+      category: 'Fact / Preference',
+      ackPolicy,
+      slotKey,
+      isCorrection: false,
+      salience: explicitLong ? 0.96 : 0.88,
+      extractedFact: stripped || clean,
+      reason: explicitLong
+        ? 'Explicit cue: saved to SQLite Long-Term + RAG with casual confirmation ("Got it, locked in").'
+        : 'Implicit preference: captured silently to SQLite Long-Term without robotic confirmation.',
+    };
+  }
+
+  if (insideJokeOrEpisode) {
+    return {
+      tier: 'Hippocampus (zstd)',
+      category: 'Episodic / Inside Joke',
+      ackPolicy: 'Silent Capture',
+      slotKey,
+      isCorrection: false,
+      salience: 0.72,
+      extractedFact: stripped || clean,
+      reason: 'Episodic story or inside joke staged in Hippocampus (zstd) & LMDB callback; promoted only during idle sleep consolidation.',
+    };
+  }
+
+  return {
+    tier: 'Short-Term RAM',
+    category: 'Transient',
+    ackPolicy: 'Silent Capture',
+    slotKey: 'general',
+    isCorrection: false,
+    salience: 0.34,
+    extractedFact: stripped || clean,
+    reason: 'Transient context held in active KV window only; zero SQLite writes.',
+  };
+}
+
+export interface SleepGateStatus {
+  allowed: boolean;
+  blockerReason: string;
+  coreAffinity: 'LITTLE Cores (0-3)' | 'Halted';
+  ramBudgetMb: number;
+}
+
+export function assessSleepConsolidationGate(params: {
+  harnessBuilding: boolean;
+  activeInferTasks: number;
+  memAvailableMb: number;
+  thermalThrottled: boolean;
+}): SleepGateStatus {
+  if (params.harnessBuilding) {
+    return {
+      allowed: false,
+      blockerReason: 'Paused: Harness build/compile in progress (protecting Android RAM from LMK)',
+      coreAffinity: 'Halted',
+      ramBudgetMb: 0,
+    };
+  }
+  if (params.activeInferTasks > 0) {
+    return {
+      allowed: false,
+      blockerReason: 'Paused: Active inference or Proot task running',
+      coreAffinity: 'Halted',
+      ramBudgetMb: 0,
+    };
+  }
+  if (params.memAvailableMb < 600) {
+    return {
+      allowed: false,
+      blockerReason: `Blocked: Android MemAvailable (${params.memAvailableMb} MB) < 600 MB LMK safety floor`,
+      coreAffinity: 'Halted',
+      ramBudgetMb: 0,
+    };
+  }
+  if (params.thermalThrottled) {
+    return {
+      allowed: false,
+      blockerReason: 'Deferred: Thermal throttling active',
+      coreAffinity: 'Halted',
+      ramBudgetMb: 0,
+    };
+  }
+  return {
+    allowed: true,
+    blockerReason: 'Idle & safe: Harness idle, MemAvailable above 600 MB; running <4 MB SQLite/zstd batch on LITTLE cores.',
+    coreAffinity: 'LITTLE Cores (0-3)',
+    ramBudgetMb: 4,
+  };
+}
+
