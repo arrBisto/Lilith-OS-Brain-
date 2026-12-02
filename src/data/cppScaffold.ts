@@ -402,6 +402,12 @@ inline std::string encode_task_failed(const std::string& error) {
 
 namespace lilith::uds {
 
+struct ClientSession {
+  int fd = -1;
+  std::atomic_bool closed{false};
+  std::mutex write_mu;
+};
+
 class UdsServer {
  public:
   explicit UdsServer(std::string fallback_dir);
@@ -411,14 +417,17 @@ class UdsServer {
   void run_accept_loop();
   void request_stop();
 
-  void send_line(int client_fd, const std::string& ndjson_line);
-  VaultSecretResponse request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias);
+  void send_line(const std::shared_ptr<ClientSession>& session, const std::string& ndjson_line);
+  VaultSecretResponse request_vault_secret(
+      const std::shared_ptr<ClientSession>& session,
+      const std::string& requestId,
+      const std::string& alias);
 
   static uint64_t read_mem_available_mb();
 
  private:
-  void serve_client(int client_fd);
-  void handle_inbound_line(int client_fd, const std::string& line);
+  void serve_client(const std::shared_ptr<ClientSession>& session);
+  void handle_inbound_line(const std::shared_ptr<ClientSession>& session, const std::string& line);
   void sleep_consolidation_loop();
 
   std::string fallback_dir_;
@@ -429,7 +438,6 @@ class UdsServer {
   std::atomic<int> active_infer_tasks_{0};
   std::atomic_bool harness_building_{false};
   std::atomic_bool device_charging_{false};
-  std::mutex write_mu_;
   std::mutex vault_mu_;
   std::mutex cancel_mu_;
   std::mutex activity_mu_;
@@ -510,6 +518,10 @@ class MemoryRouter {
   void persist_route(
       const MemoryRouteResult& route,
       const std::string& sqlite_path = "/tmp/lilith_os/memory.db") const;
+  std::vector<std::string> recall_relevant(
+      const std::string& prompt,
+      const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
+      size_t limit = 4) const;
 };
 
 class SleepConsolidator {
@@ -531,6 +543,8 @@ class CordisLuaVm {
   explicit CordisLuaVm(TabSchemaCallback on_tab);
   ~CordisLuaVm();
 
+  void set_tab_callback(TabSchemaCallback on_tab);
+  const std::string& active_plugin() const noexcept;
   bool hot_swap_plugin(const std::string& lua_path);
   bool load_arm64_extension(const std::string& so_path);
   std::string invoke_command(const std::string& cmd_name, const std::string& arg1, const std::string& arg2);
@@ -720,6 +734,7 @@ class MmapReadonlyTable {
     content: `#pragma once
 
 #include <array>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -805,6 +820,7 @@ class SoulMatrixEngine {
 
   void apply_preset(std::string_view preset_id);
   void apply_exponential_decay(float dt_minutes);
+  void sync_elapsed_decay();
   void mirror_whisper_cadence(const WhisperProsodyFrame& stt);
   void apply_topic_and_time_drift(const std::string& utterance, int local_hour);
 
@@ -839,6 +855,7 @@ class SoulMatrixEngine {
   mutable std::mutex lmdb_mu_;
   AffectVector baseline_;
   AffectVector state_;
+  std::chrono::steady_clock::time_point last_turn_tp_{std::chrono::steady_clock::now()};
   WitMode wit_mode_ = WitMode::DryDeadpan;
   bool barge_in_interrupted_ = false;
   float half_life_min_ = 25.0f;
@@ -1021,9 +1038,16 @@ void UdsServer::run_accept_loop() {
       if ((pfd.revents & POLLIN) == 0) continue;
       int client_fd = ::accept(pfd.fd, nullptr, nullptr);
       if (client_fd < 0) continue;
-      std::thread([this, client_fd]() {
-        serve_client(client_fd);
-        ::close(client_fd);
+      auto session = std::make_shared<ClientSession>();
+      session->fd = client_fd;
+      std::thread([this, session]() {
+        serve_client(session);
+        session->closed.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(session->write_mu);
+        if (session->fd >= 0) {
+          ::close(session->fd);
+          session->fd = -1;
+        }
       }).detach();
     }
   }
@@ -1089,17 +1113,25 @@ void UdsServer::sleep_consolidation_loop() {
   }
 }
 
-void UdsServer::send_line(int client_fd, const std::string& ndjson_line) {
-  std::lock_guard<std::mutex> lock(write_mu_);
+void UdsServer::send_line(const std::shared_ptr<ClientSession>& session, const std::string& ndjson_line) {
+  if (!session || session->closed.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> lock(session->write_mu);
+  if (session->closed.load(std::memory_order_relaxed) || session->fd < 0) return;
   size_t sent = 0;
   while (sent < ndjson_line.size()) {
-    ssize_t n = ::send(client_fd, ndjson_line.data() + sent, ndjson_line.size() - sent, MSG_NOSIGNAL);
-    if (n <= 0) break;
+    ssize_t n = ::send(session->fd, ndjson_line.data() + sent, ndjson_line.size() - sent, MSG_NOSIGNAL);
+    if (n <= 0) {
+      session->closed.store(true, std::memory_order_release);
+      break;
+    }
     sent += static_cast<size_t>(n);
   }
 }
 
-VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias) {
+VaultSecretResponse UdsServer::request_vault_secret(
+    const std::shared_ptr<ClientSession>& session,
+    const std::string& requestId,
+    const std::string& alias) {
   const std::string scoped_key = requestId.empty() ? alias : (requestId + ":" + alias);
   std::promise<VaultSecretResponse> promise;
   auto future = promise.get_future();
@@ -1107,7 +1139,7 @@ VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::st
     std::lock_guard<std::mutex> lock(vault_mu_);
     pending_vault_[scoped_key] = std::move(promise);
   }
-  send_line(client_fd, encode_vault_request(alias, requestId));
+  send_line(session, encode_vault_request(alias, requestId));
   if (future.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
     std::lock_guard<std::mutex> lock(vault_mu_);
     pending_vault_.erase(scoped_key);
@@ -1116,32 +1148,34 @@ VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::st
   return future.get();
 }
 
-void UdsServer::serve_client(int client_fd) {
+void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
   std::string buffer;
   char chunk[4096];
-  while (running_.load(std::memory_order_relaxed)) {
-    ssize_t n = ::recv(client_fd, chunk, sizeof(chunk), 0);
+  while (running_.load(std::memory_order_relaxed) && !session->closed.load(std::memory_order_acquire)) {
+    const int fd = session->fd;
+    if (fd < 0) break;
+    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
     if (n <= 0) break;
     buffer.append(chunk, static_cast<size_t>(n));
     size_t pos = 0;
     while ((pos = buffer.find('\\n')) != std::string::npos) {
       std::string line = buffer.substr(0, pos);
       buffer.erase(0, pos + 1);
-      if (!line.empty()) handle_inbound_line(client_fd, line);
+      if (!line.empty()) handle_inbound_line(session, line);
     }
   }
 }
 
-void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
+void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& session, const std::string& line) {
   auto msg = nlohmann::json::parse(line, nullptr, false);
   if (msg.is_discarded() || !msg.contains("type")) {
-    send_line(client_fd, encode_task_failed("Malformed NDJSON frame"));
+    send_line(session, encode_task_failed("Malformed NDJSON frame"));
     return;
   }
 
   const std::string type = msg.at("type").get<std::string>();
   if (type == "PING") {
-    send_line(client_fd, encode_pong());
+    send_line(session, encode_pong());
   } else if (type == "VOICE_PREWARM") {
     const std::string bot_name = safe_val<std::string>(msg, "botName", "Lilith");
     const std::string model_id = safe_val<std::string>(msg, "modelId", "Qwen2.5-3B-Instruct-Q4_K_M");
@@ -1150,10 +1184,10 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
       std::lock_guard<std::mutex> lock(activity_mu_);
       last_activity_tp_ = std::chrono::steady_clock::now();
     }
-    std::thread([this, client_fd, bot_name, model_id, throttled]() {
+    std::thread([this, session, bot_name, model_id, throttled]() {
       core::prewarm_voice_turn(bot_name, model_id, throttled);
       send_line(
-          client_fd,
+          session,
           encode_task_event(
               "TASK_HEARTBEAT",
               "VOICE_PREWARM ready -> Big cores, resident Soul LMDB & SQLite WAL warm for " + bot_name));
@@ -1181,12 +1215,12 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
       cancel_flags_[req.requestId] = cancel_flag;
     }
     const std::string req_id = req.requestId;
-    std::thread([this, client_fd, req = std::move(req), req_id, cancel_flag]() {
+    std::thread([this, session, req = std::move(req), req_id, cancel_flag]() {
       core::execute_infer_task(
           req,
           cancel_flag,
-          [this, client_fd](const std::string& frame) { send_line(client_fd, frame); },
-          [this, client_fd, req_id](const std::string& alias) { return request_vault_secret(client_fd, req_id, alias); });
+          [this, session](const std::string& frame) { send_line(session, frame); },
+          [this, session, req_id](const std::string& alias) { return request_vault_secret(session, req_id, alias); });
       {
         std::lock_guard<std::mutex> lock(cancel_mu_);
         cancel_flags_.erase(req_id);
@@ -1239,6 +1273,7 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
 #include <miniz.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <ctime>
@@ -1247,6 +1282,7 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1254,7 +1290,7 @@ namespace lilith::core {
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 
-// Keeps active GGUF metadata, KV prefix hash, and persistent SoulMatrix handles hot across turns
+// Keeps active llama_model/llama_context, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
 class ResidentRuntime {
  public:
   static ResidentRuntime& instance() {
@@ -1262,13 +1298,30 @@ class ResidentRuntime {
     return inst;
   }
 
-  std::shared_ptr<audio::SoulMatrixEngine> get_or_load_soul(const std::string& bot_name) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto& entry = soul_cache_[bot_name];
-    if (!entry) {
-      entry = std::make_shared<audio::SoulMatrixEngine>();
-      entry->load_rapport_lmdb(bot_name);
+  ~ResidentRuntime() {
+    std::lock_guard<std::mutex> lock(llama_mu_);
+    if (llama_ctx_) {
+      llama_free(llama_ctx_);
+      llama_ctx_ = nullptr;
     }
+    if (llama_model_) {
+      llama_model_free(llama_model_);
+      llama_model_ = nullptr;
+    }
+  }
+
+  std::shared_ptr<audio::SoulMatrixEngine> get_or_load_soul(const std::string& bot_name) {
+    std::shared_ptr<audio::SoulMatrixEngine> entry;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto& slot = soul_cache_[bot_name];
+      if (!slot) {
+        slot = std::make_shared<audio::SoulMatrixEngine>();
+        slot->load_rapport_lmdb(bot_name);
+      }
+      entry = slot;
+    }
+    entry->sync_elapsed_decay();
     return entry;
   }
 
@@ -1288,6 +1341,69 @@ class ResidentRuntime {
     warm_model_id_ = model_id;
   }
 
+  plugins::CordisLuaVm& acquire_lua_vm(
+      plugins::CordisLuaVm::TabSchemaCallback on_tab,
+      std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(lua_mu_);
+    if (!lua_vm_) {
+      lua_vm_ = std::make_unique<plugins::CordisLuaVm>(std::move(on_tab));
+    } else {
+      lua_vm_->set_tab_callback(std::move(on_tab));
+    }
+    return *lua_vm_;
+  }
+
+  static std::string resolve_gguf_path(const std::string& model_id) {
+    namespace fs = std::filesystem;
+    if (fs::exists(model_id)) return model_id;
+    const std::string candidates[] = {
+        "/data/local/tmp/models/" + model_id + ".gguf",
+        "/opt/lilith/models/" + model_id + ".gguf",
+        "models/" + model_id + ".gguf",
+    };
+    for (const auto& path : candidates) {
+      if (fs::exists(path)) return path;
+    }
+    return {};
+  }
+
+  bool ensure_llama_ready(
+      const std::string& model_id,
+      const llama_model_params& mparams,
+      const llama_context_params& cparams,
+      llama_model*& out_model,
+      llama_context*& out_ctx,
+      std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(llama_mu_);
+    const std::string path = resolve_gguf_path(model_id);
+    if (path.empty()) return false;
+
+    if (!llama_model_ || !llama_ctx_ || loaded_model_path_ != path) {
+      if (llama_ctx_) {
+        llama_free(llama_ctx_);
+        llama_ctx_ = nullptr;
+      }
+      if (llama_model_) {
+        llama_model_free(llama_model_);
+        llama_model_ = nullptr;
+      }
+      llama_model_ = llama_model_load_from_file(path.c_str(), mparams);
+      if (!llama_model_) return false;
+      llama_ctx_ = llama_init_from_model(llama_model_, cparams);
+      if (!llama_ctx_) {
+        llama_model_free(llama_model_);
+        llama_model_ = nullptr;
+        return false;
+      }
+      loaded_model_path_ = path;
+      spdlog::info("Resident llama.cpp weights mmap'd: {}", loaded_model_path_);
+    }
+
+    out_model = llama_model_;
+    out_ctx = llama_ctx_;
+    return true;
+  }
+
  private:
   ResidentRuntime() = default;
   std::mutex mu_;
@@ -1295,6 +1411,14 @@ class ResidentRuntime {
   size_t last_prefix_hash_ = 0;
   bool kv_warmed_ = false;
   std::unordered_map<std::string, std::shared_ptr<audio::SoulMatrixEngine>> soul_cache_;
+
+  std::mutex lua_mu_;
+  std::unique_ptr<plugins::CordisLuaVm> lua_vm_;
+
+  std::mutex llama_mu_;
+  llama_model* llama_model_ = nullptr;
+  llama_context* llama_ctx_ = nullptr;
+  std::string loaded_model_path_;
 };
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
@@ -1426,7 +1550,6 @@ class DirectiveEngine {
       bool barge_in_interrupted,
       bool voice_avatar_mode,
       bool banter_suppressed) const {
-    inja::Environment env;
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
         {"bot_prompt", req.activeBotPrompt},
@@ -1477,7 +1600,12 @@ class DirectiveEngine {
         "{% for a in attachments %}- Attachment ({{ a.name }}): {{ a.snippet }}\\n{% endfor %}"
         "Scratchpad:\\n{{ scratchpad }}\\n";
 
-    return env.render(kTemplate, data);
+    static std::mutex tmpl_mu;
+    static inja::Environment env;
+    static inja::Template cached_tmpl = env.parse(kTemplate);
+
+    std::lock_guard<std::mutex> lock(tmpl_mu);
+    return env.render(cached_tmpl, data);
   }
 };
 
@@ -1523,18 +1651,21 @@ void execute_infer_task(
   ::localtime_r(&now_t, &local_tm);
   soul->apply_topic_and_time_drift(req.prompt, local_tm.tm_hour);
 
-  // Automatic spoken memory extraction, contradiction archiving, & ack-policy routing
+  // Automatic spoken memory extraction, contradiction archiving, & async SQLite persistence off TTFT path
   memory::MemoryRouter mem_router;
   auto user_mem = mem_router.route_user_utterance(req.prompt);
   if (user_mem.tier != memory::MemoryTier::ShortTermRam) {
-    mem_router.persist_route(user_mem);
-    if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
-      soul->save_callback_hook_lmdb(req.activeBotName, user_mem.extractedFact);
-    }
     emit_ndjson(uds::encode_task_event(
         "TASK_HEARTBEAT",
         "MemoryRouter -> " + user_mem.tierLabel + " [" + user_mem.slotKey +
             (user_mem.isCorrection ? ", supersedes prior" : "") + "]: " + user_mem.extractedFact));
+    std::thread([user_mem, soul, bot = req.activeBotName]() {
+      memory::MemoryRouter async_router;
+      async_router.persist_route(user_mem);
+      if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
+        soul->save_callback_hook_lmdb(bot, user_mem.extractedFact);
+      }
+    }).detach();
   }
 
   const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
@@ -1546,9 +1677,12 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
 
-  // Deterministic C++ Maths, RE, Physics & App verification + zero-copy Grimoire RAG injection
-  auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
+  // Cross-turn SQLite long-term recall + C++ Maths/RE/Physics verification + Grimoire RAG injection
   uds::InferRequest enriched_req = req;
+  for (const auto& recalled : mem_router.recall_relevant(req.prompt)) {
+    enriched_req.ragSnippets.push_back("Recalled Memory: " + recalled);
+  }
+  auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
   if (math_res.ok) {
     enriched_req.ragSnippets.push_back("Verified C++ Maths Result: " + math_res.latexOrSummary);
     emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "MathsEngine verified -> " + math_res.latexOrSummary));
@@ -1584,12 +1718,14 @@ void execute_infer_task(
     return;
   }
 
-  // Only allocate CordisLuaVm when sandboxed plugins (REA / Craft) are requested;
-  // Standard voice/chat skips LuaJIT startup overhead completely.
+  // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.
   if (req.mode == "REA" || req.mode == "Craft") {
-    plugins::CordisLuaVm lua_vm([&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-      emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-    });
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
 
     if (req.mode == "REA") {
       lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
@@ -1622,13 +1758,10 @@ void execute_infer_task(
     verifier_params.use_mmap = true;
     verifier_params.use_mlock = false;
 
-    llama_model_params draft_params = llama_model_default_params();
-    draft_params.use_mmap = true;
-    draft_params.use_mlock = true;
-
     // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
     // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
     llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = 4096;
     ctx_params.n_threads = 4;
     ctx_params.n_threads_batch = 4;
     ctx_params.n_batch = 512;
@@ -1648,16 +1781,69 @@ void execute_infer_task(
             (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
             " · threads=4 · prefix=" + prefix_file));
 
-    std::string model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId + ".";
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
+    std::string model_reply;
+
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    std::unique_lock<std::mutex> llama_lock;
+    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, llama_lock)) {
+      const llama_vocab* vocab = llama_model_get_vocab(model);
+      const std::string formatted_prompt =
+          system_prompt + "\\nUser: " + req.prompt + "\\nAssistant:";
+      std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
+      int n_prompt = llama_tokenize(
+          vocab,
+          formatted_prompt.data(),
+          static_cast<int32_t>(formatted_prompt.size()),
+          prompt_tokens.data(),
+          static_cast<int32_t>(prompt_tokens.size()),
+          true,
+          true);
+      if (n_prompt > 0) {
+        prompt_tokens.resize(static_cast<size_t>(n_prompt));
+        llama_memory_clear(llama_get_memory(ctx), true);
+        llama_decode(ctx, llama_batch_get_one(prompt_tokens.data(), n_prompt));
+
+        auto sparams = llama_sampler_chain_default_params();
+        llama_sampler* sampler = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+        const int max_tokens = voice_avatar_mode ? 96 : 384;
+        for (int step = 0; step < max_tokens; ++step) {
+          if (cancel_flag->load(std::memory_order_relaxed)) break;
+          llama_token tok = llama_sampler_sample(sampler, ctx, -1);
+          if (llama_vocab_is_eog(vocab, tok)) break;
+
+          char piece_buf[128];
+          const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
+          if (piece_len > 0) {
+            std::string piece(piece_buf, static_cast<size_t>(piece_len));
+            model_reply += piece;
+            if (voice_avatar_mode) clause_tts.push_token(piece);
+            coalescer.push(piece);
+          }
+
+          if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+        }
+        llama_sampler_free(sampler);
+        if (voice_avatar_mode) clause_tts.flush_clause();
+        coalescer.push("\\n");
+      }
+    } else {
+      model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId +
+                    " (mount .gguf weights under models/ to stream live tokens).";
+      if (voice_avatar_mode) {
+        clause_tts.push_token(model_reply);
+        clause_tts.flush_clause();
+      }
+      coalescer.push(model_reply + "\\n");
+    }
+
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
     for (const auto& tag_route : model_tags) mem_router.persist_route(tag_route);
-
-    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
-    if (voice_avatar_mode) {
-      clause_tts.push_token(model_reply);
-      clause_tts.flush_clause();
-    }
-    coalescer.push(model_reply + "\\n");
   }
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
@@ -1686,6 +1872,7 @@ void execute_infer_task(
 #include <zstd.h>
 #include <Eigen/Dense>
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <filesystem>
 #include <mutex>
@@ -2016,6 +2203,77 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
   }
 }
 
+std::vector<std::string> MemoryRouter::recall_relevant(
+    const std::string& prompt,
+    const std::string& sqlite_path,
+    size_t limit) const {
+  std::vector<std::string> out;
+  if (limit == 0 || !std::filesystem::exists(sqlite_path)) return out;
+
+  std::vector<std::string> keywords;
+  std::string cur;
+  for (unsigned char ch : prompt) {
+    if (std::isalnum(ch)) {
+      cur.push_back(static_cast<char>(std::tolower(ch)));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 3) keywords.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 3) keywords.push_back(cur);
+
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (!db) return out;
+
+  struct ScoredMem {
+    double score;
+    std::string formatted;
+  };
+  std::vector<ScoredMem> hits;
+
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT tier, slot_key, salience, fact FROM memories "
+          "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      const double salience = sqlite3_column_double(stmt, 2);
+      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+      if (!fact_c) continue;
+
+      std::string fact = fact_c;
+      std::string low_fact = fact;
+      std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+
+      double overlap = 0.0;
+      for (const auto& kw : keywords) {
+        if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
+      }
+      hits.push_back({
+          salience + overlap,
+          "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
+      });
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  const size_t n = std::min(limit, hits.size());
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
+                    [](const ScoredMem& a, const ScoredMem& b) { return a.score > b.score; });
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back(std::move(hits[i].formatted));
+  }
+  return out;
+}
+
 SleepConsolidationStats SleepConsolidator::run_idle_pass(
     const std::string& sqlite_path,
     const std::function<bool()>& should_abort,
@@ -2090,6 +2348,7 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
     sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
   }
 
+  sqlite3_db_release_memory(db);
   return stats;
 }
 
@@ -2104,6 +2363,7 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
     content: `#include "brain_subsystems.hpp"
 
 #include <lua.hpp>
+#include <cerrno>
 #include <dlfcn.h>
 #include <seccomp.h>
 #include <spdlog/spdlog.h>
@@ -2114,6 +2374,8 @@ namespace lilith::plugins {
 struct CordisLuaVm::Impl {
   lua_State* L = nullptr;
   TabSchemaCallback on_tab;
+  std::string active_plugin_;
+  bool seccomp_armed_ = false;
   std::unordered_map<std::string, void*> loaded_so;
 
   static int lua_emit_tab(lua_State* L) {
@@ -2176,7 +2438,19 @@ CordisLuaVm::~CordisLuaVm() {
   if (impl_->L) lua_close(impl_->L);
 }
 
+void CordisLuaVm::set_tab_callback(TabSchemaCallback on_tab) {
+  impl_->on_tab = std::move(on_tab);
+}
+
+const std::string& CordisLuaVm::active_plugin() const noexcept {
+  return impl_->active_plugin_;
+}
+
 bool CordisLuaVm::hot_swap_plugin(const std::string& lua_path) {
+  if (!impl_->active_plugin_.empty() && impl_->active_plugin_ == lua_path) {
+    return true;
+  }
+
   lua_getglobal(impl_->L, "ctx");
   lua_getfield(impl_->L, -1, "dispose_all");
   if (lua_isfunction(impl_->L, -1)) lua_pcall(impl_->L, 0, 0, 0);
@@ -2202,16 +2476,37 @@ bool CordisLuaVm::hot_swap_plugin(const std::string& lua_path) {
     }
   }
   lua_pop(impl_->L, 1);
+  impl_->active_plugin_ = lua_path;
   return true;
 }
 
 bool CordisLuaVm::load_arm64_extension(const std::string& so_path) {
+  if (!impl_->seccomp_armed_) {
+    scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+    if (!ctx) {
+      spdlog::error("libseccomp init failed before loading {}", so_path);
+      return false;
+    }
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(ptrace), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(kexec_load), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(init_module), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(finit_module), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(mount), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(umount2), 0);
+    if (seccomp_load(ctx) == 0) {
+      impl_->seccomp_armed_ = true;
+    } else {
+      spdlog::warn("libseccomp filter load deferred/unsupported in current sandbox for {}", so_path);
+    }
+    seccomp_release(ctx);
+  }
+
   void* handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!handle) {
     spdlog::error("Native Extension Bridge dlopen failed: {}", ::dlerror());
     return false;
   }
-  impl_->loaded_so_[so_path] = handle;
+  impl_->loaded_so[so_path] = handle;
   return true;
 }
 
@@ -3363,6 +3658,16 @@ void SoulMatrixEngine::apply_exponential_decay(float dt_minutes) {
   state_.focus = lerp(state_.focus, baseline_.focus);
 }
 
+void SoulMatrixEngine::sync_elapsed_decay() {
+  const auto now = std::chrono::steady_clock::now();
+  const float dt_min =
+      std::chrono::duration<float, std::ratio<60>>(now - last_turn_tp_).count();
+  last_turn_tp_ = now;
+  if (dt_min >= 0.25f) {
+    apply_exponential_decay(dt_min);
+  }
+}
+
 void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
   const float rate_norm = clamp01((stt.wordsPerSec - 1.5f) / 2.5f);
   state_.arousal = clamp01(state_.arousal + mirror_gain_ * 0.25f * (stt.rmsEnergy + rate_norm - 0.8f));
@@ -3374,6 +3679,8 @@ void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
 }
 
 void SoulMatrixEngine::apply_topic_and_time_drift(const std::string& utterance, int local_hour) {
+  sync_elapsed_decay();
+
   // Late-night softening (22:00..04:59): lowers hyper arousal and raises tender affection
   if (local_hour >= 22 || local_hour <= 4) {
     state_.arousal = clamp01(state_.arousal - 0.14f);
@@ -3414,11 +3721,11 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
   const bool allow_spicy = banter_enabled && !failure_suppressed;
 
   struct Scored {
-    const EmotionCentroid* ptr;
-    float score;
+    const EmotionCentroid* ptr = nullptr;
+    float score = 0.0f;
   };
-  std::vector<Scored> all;
-  all.reserve(kEmotionSpectrum.size());
+  std::array<Scored, kEmotionSpectrum.size()> all{};
+  size_t count = 0;
 
   for (const auto& e : kEmotionSpectrum) {
     if (e.requiresBanter && !allow_spicy) continue;
@@ -3429,11 +3736,12 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
         (eff.playfulness - e.vec.playfulness) * (eff.playfulness - e.vec.playfulness) +
         (eff.affection - e.vec.affection) * (eff.affection - e.vec.affection) +
         (eff.focus - e.vec.focus) * (eff.focus - e.vec.focus);
-    all.push_back({&e, std::exp(-d2 * 3.2f)});
+    all[count++] = {&e, std::exp(-d2 * 3.2f)};
   }
 
-  const size_t n = std::min(k, all.size());
-  std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n), all.end(),
+  const size_t n = std::min(k, count);
+  std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n),
+                    all.begin() + static_cast<std::ptrdiff_t>(count),
                     [](const Scored& a, const Scored& b) { return a.score > b.score; });
 
   float sum = 0.0f;
@@ -3441,6 +3749,7 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
   if (sum <= 0.0f) sum = 1.0f;
 
   std::vector<BlendedEmotion> out;
+  out.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     out.push_back({all[i].ptr, all[i].score / sum});
   }

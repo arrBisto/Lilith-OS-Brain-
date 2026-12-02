@@ -102,6 +102,16 @@ void SoulMatrixEngine::apply_exponential_decay(float dt_minutes) {
   state_.focus = lerp(state_.focus, baseline_.focus);
 }
 
+void SoulMatrixEngine::sync_elapsed_decay() {
+  const auto now = std::chrono::steady_clock::now();
+  const float dt_min =
+      std::chrono::duration<float, std::ratio<60>>(now - last_turn_tp_).count();
+  last_turn_tp_ = now;
+  if (dt_min >= 0.25f) {
+    apply_exponential_decay(dt_min);
+  }
+}
+
 void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
   const float rate_norm = clamp01((stt.wordsPerSec - 1.5f) / 2.5f);
   state_.arousal = clamp01(state_.arousal + mirror_gain_ * 0.25f * (stt.rmsEnergy + rate_norm - 0.8f));
@@ -113,6 +123,8 @@ void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
 }
 
 void SoulMatrixEngine::apply_topic_and_time_drift(const std::string& utterance, int local_hour) {
+  sync_elapsed_decay();
+
   // Late-night softening (22:00..04:59): lowers hyper arousal and raises tender affection
   if (local_hour >= 22 || local_hour <= 4) {
     state_.arousal = clamp01(state_.arousal - 0.14f);
@@ -153,11 +165,11 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
   const bool allow_spicy = banter_enabled && !failure_suppressed;
 
   struct Scored {
-    const EmotionCentroid* ptr;
-    float score;
+    const EmotionCentroid* ptr = nullptr;
+    float score = 0.0f;
   };
-  std::vector<Scored> all;
-  all.reserve(kEmotionSpectrum.size());
+  std::array<Scored, kEmotionSpectrum.size()> all{};
+  size_t count = 0;
 
   for (const auto& e : kEmotionSpectrum) {
     if (e.requiresBanter && !allow_spicy) continue;
@@ -168,11 +180,12 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
         (eff.playfulness - e.vec.playfulness) * (eff.playfulness - e.vec.playfulness) +
         (eff.affection - e.vec.affection) * (eff.affection - e.vec.affection) +
         (eff.focus - e.vec.focus) * (eff.focus - e.vec.focus);
-    all.push_back({&e, std::exp(-d2 * 3.2f)});
+    all[count++] = {&e, std::exp(-d2 * 3.2f)};
   }
 
-  const size_t n = std::min(k, all.size());
-  std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n), all.end(),
+  const size_t n = std::min(k, count);
+  std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(n),
+                    all.begin() + static_cast<std::ptrdiff_t>(count),
                     [](const Scored& a, const Scored& b) { return a.score > b.score; });
 
   float sum = 0.0f;
@@ -180,6 +193,7 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
   if (sum <= 0.0f) sum = 1.0f;
 
   std::vector<BlendedEmotion> out;
+  out.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     out.push_back({all[i].ptr, all[i].score / sum});
   }

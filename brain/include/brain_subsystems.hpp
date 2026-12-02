@@ -60,6 +60,10 @@ class MemoryRouter {
   void persist_route(
       const MemoryRouteResult& route,
       const std::string& sqlite_path = "/tmp/lilith_os/memory.db") const;
+  std::vector<std::string> recall_relevant(
+      const std::string& prompt,
+      const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
+      size_t limit = 4) const;
 };
 
 class SleepConsolidator {
@@ -81,6 +85,8 @@ class CordisLuaVm {
   explicit CordisLuaVm(TabSchemaCallback on_tab);
   ~CordisLuaVm();
 
+  void set_tab_callback(TabSchemaCallback on_tab);
+  const std::string& active_plugin() const noexcept;
   bool hot_swap_plugin(const std::string& lua_path);
   bool load_arm64_extension(const std::string& so_path);
   std::string invoke_command(const std::string& cmd_name, const std::string& arg1, const std::string& arg2);

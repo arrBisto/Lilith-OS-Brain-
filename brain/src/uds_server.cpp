@@ -79,9 +79,16 @@ void UdsServer::run_accept_loop() {
       if ((pfd.revents & POLLIN) == 0) continue;
       int client_fd = ::accept(pfd.fd, nullptr, nullptr);
       if (client_fd < 0) continue;
-      std::thread([this, client_fd]() {
-        serve_client(client_fd);
-        ::close(client_fd);
+      auto session = std::make_shared<ClientSession>();
+      session->fd = client_fd;
+      std::thread([this, session]() {
+        serve_client(session);
+        session->closed.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(session->write_mu);
+        if (session->fd >= 0) {
+          ::close(session->fd);
+          session->fd = -1;
+        }
       }).detach();
     }
   }
@@ -147,17 +154,25 @@ void UdsServer::sleep_consolidation_loop() {
   }
 }
 
-void UdsServer::send_line(int client_fd, const std::string& ndjson_line) {
-  std::lock_guard<std::mutex> lock(write_mu_);
+void UdsServer::send_line(const std::shared_ptr<ClientSession>& session, const std::string& ndjson_line) {
+  if (!session || session->closed.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> lock(session->write_mu);
+  if (session->closed.load(std::memory_order_relaxed) || session->fd < 0) return;
   size_t sent = 0;
   while (sent < ndjson_line.size()) {
-    ssize_t n = ::send(client_fd, ndjson_line.data() + sent, ndjson_line.size() - sent, MSG_NOSIGNAL);
-    if (n <= 0) break;
+    ssize_t n = ::send(session->fd, ndjson_line.data() + sent, ndjson_line.size() - sent, MSG_NOSIGNAL);
+    if (n <= 0) {
+      session->closed.store(true, std::memory_order_release);
+      break;
+    }
     sent += static_cast<size_t>(n);
   }
 }
 
-VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias) {
+VaultSecretResponse UdsServer::request_vault_secret(
+    const std::shared_ptr<ClientSession>& session,
+    const std::string& requestId,
+    const std::string& alias) {
   const std::string scoped_key = requestId.empty() ? alias : (requestId + ":" + alias);
   std::promise<VaultSecretResponse> promise;
   auto future = promise.get_future();
@@ -165,7 +180,7 @@ VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::st
     std::lock_guard<std::mutex> lock(vault_mu_);
     pending_vault_[scoped_key] = std::move(promise);
   }
-  send_line(client_fd, encode_vault_request(alias, requestId));
+  send_line(session, encode_vault_request(alias, requestId));
   if (future.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
     std::lock_guard<std::mutex> lock(vault_mu_);
     pending_vault_.erase(scoped_key);
@@ -174,32 +189,34 @@ VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::st
   return future.get();
 }
 
-void UdsServer::serve_client(int client_fd) {
+void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
   std::string buffer;
   char chunk[4096];
-  while (running_.load(std::memory_order_relaxed)) {
-    ssize_t n = ::recv(client_fd, chunk, sizeof(chunk), 0);
+  while (running_.load(std::memory_order_relaxed) && !session->closed.load(std::memory_order_acquire)) {
+    const int fd = session->fd;
+    if (fd < 0) break;
+    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
     if (n <= 0) break;
     buffer.append(chunk, static_cast<size_t>(n));
     size_t pos = 0;
     while ((pos = buffer.find('\n')) != std::string::npos) {
       std::string line = buffer.substr(0, pos);
       buffer.erase(0, pos + 1);
-      if (!line.empty()) handle_inbound_line(client_fd, line);
+      if (!line.empty()) handle_inbound_line(session, line);
     }
   }
 }
 
-void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
+void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& session, const std::string& line) {
   auto msg = nlohmann::json::parse(line, nullptr, false);
   if (msg.is_discarded() || !msg.contains("type")) {
-    send_line(client_fd, encode_task_failed("Malformed NDJSON frame"));
+    send_line(session, encode_task_failed("Malformed NDJSON frame"));
     return;
   }
 
   const std::string type = msg.at("type").get<std::string>();
   if (type == "PING") {
-    send_line(client_fd, encode_pong());
+    send_line(session, encode_pong());
   } else if (type == "VOICE_PREWARM") {
     const std::string bot_name = safe_val<std::string>(msg, "botName", "Lilith");
     const std::string model_id = safe_val<std::string>(msg, "modelId", "Qwen2.5-3B-Instruct-Q4_K_M");
@@ -208,10 +225,10 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
       std::lock_guard<std::mutex> lock(activity_mu_);
       last_activity_tp_ = std::chrono::steady_clock::now();
     }
-    std::thread([this, client_fd, bot_name, model_id, throttled]() {
+    std::thread([this, session, bot_name, model_id, throttled]() {
       core::prewarm_voice_turn(bot_name, model_id, throttled);
       send_line(
-          client_fd,
+          session,
           encode_task_event(
               "TASK_HEARTBEAT",
               "VOICE_PREWARM ready -> Big cores, resident Soul LMDB & SQLite WAL warm for " + bot_name));
@@ -239,12 +256,12 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
       cancel_flags_[req.requestId] = cancel_flag;
     }
     const std::string req_id = req.requestId;
-    std::thread([this, client_fd, req = std::move(req), req_id, cancel_flag]() {
+    std::thread([this, session, req = std::move(req), req_id, cancel_flag]() {
       core::execute_infer_task(
           req,
           cancel_flag,
-          [this, client_fd](const std::string& frame) { send_line(client_fd, frame); },
-          [this, client_fd, req_id](const std::string& alias) { return request_vault_secret(client_fd, req_id, alias); });
+          [this, session](const std::string& frame) { send_line(session, frame); },
+          [this, session, req_id](const std::string& alias) { return request_vault_secret(session, req_id, alias); });
       {
         std::lock_guard<std::mutex> lock(cancel_mu_);
         cancel_flags_.erase(req_id);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -86,6 +87,7 @@ class SoulMatrixEngine {
 
   void apply_preset(std::string_view preset_id);
   void apply_exponential_decay(float dt_minutes);
+  void sync_elapsed_decay();
   void mirror_whisper_cadence(const WhisperProsodyFrame& stt);
   void apply_topic_and_time_drift(const std::string& utterance, int local_hour);
 
@@ -120,6 +122,7 @@ class SoulMatrixEngine {
   mutable std::mutex lmdb_mu_;
   AffectVector baseline_;
   AffectVector state_;
+  std::chrono::steady_clock::time_point last_turn_tp_{std::chrono::steady_clock::now()};
   WitMode wit_mode_ = WitMode::DryDeadpan;
   bool barge_in_interrupted_ = false;
   float half_life_min_ = 25.0f;

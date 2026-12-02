@@ -1,6 +1,7 @@
 #include "brain_subsystems.hpp"
 
 #include <lua.hpp>
+#include <cerrno>
 #include <dlfcn.h>
 #include <seccomp.h>
 #include <spdlog/spdlog.h>
@@ -11,6 +12,8 @@ namespace lilith::plugins {
 struct CordisLuaVm::Impl {
   lua_State* L = nullptr;
   TabSchemaCallback on_tab;
+  std::string active_plugin_;
+  bool seccomp_armed_ = false;
   std::unordered_map<std::string, void*> loaded_so;
 
   static int lua_emit_tab(lua_State* L) {
@@ -73,7 +76,19 @@ CordisLuaVm::~CordisLuaVm() {
   if (impl_->L) lua_close(impl_->L);
 }
 
+void CordisLuaVm::set_tab_callback(TabSchemaCallback on_tab) {
+  impl_->on_tab = std::move(on_tab);
+}
+
+const std::string& CordisLuaVm::active_plugin() const noexcept {
+  return impl_->active_plugin_;
+}
+
 bool CordisLuaVm::hot_swap_plugin(const std::string& lua_path) {
+  if (!impl_->active_plugin_.empty() && impl_->active_plugin_ == lua_path) {
+    return true;
+  }
+
   lua_getglobal(impl_->L, "ctx");
   lua_getfield(impl_->L, -1, "dispose_all");
   if (lua_isfunction(impl_->L, -1)) lua_pcall(impl_->L, 0, 0, 0);
@@ -99,16 +114,37 @@ bool CordisLuaVm::hot_swap_plugin(const std::string& lua_path) {
     }
   }
   lua_pop(impl_->L, 1);
+  impl_->active_plugin_ = lua_path;
   return true;
 }
 
 bool CordisLuaVm::load_arm64_extension(const std::string& so_path) {
+  if (!impl_->seccomp_armed_) {
+    scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+    if (!ctx) {
+      spdlog::error("libseccomp init failed before loading {}", so_path);
+      return false;
+    }
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(ptrace), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(kexec_load), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(init_module), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(finit_module), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(mount), 0);
+    seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(umount2), 0);
+    if (seccomp_load(ctx) == 0) {
+      impl_->seccomp_armed_ = true;
+    } else {
+      spdlog::warn("libseccomp filter load deferred/unsupported in current sandbox for {}", so_path);
+    }
+    seccomp_release(ctx);
+  }
+
   void* handle = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!handle) {
     spdlog::error("Native Extension Bridge dlopen failed: {}", ::dlerror());
     return false;
   }
-  impl_->loaded_so_[so_path] = handle;
+  impl_->loaded_so[so_path] = handle;
   return true;
 }
 

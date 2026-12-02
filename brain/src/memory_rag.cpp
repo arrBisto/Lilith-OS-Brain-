@@ -6,6 +6,7 @@
 #include <zstd.h>
 #include <Eigen/Dense>
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <filesystem>
 #include <mutex>
@@ -336,6 +337,77 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
   }
 }
 
+std::vector<std::string> MemoryRouter::recall_relevant(
+    const std::string& prompt,
+    const std::string& sqlite_path,
+    size_t limit) const {
+  std::vector<std::string> out;
+  if (limit == 0 || !std::filesystem::exists(sqlite_path)) return out;
+
+  std::vector<std::string> keywords;
+  std::string cur;
+  for (unsigned char ch : prompt) {
+    if (std::isalnum(ch)) {
+      cur.push_back(static_cast<char>(std::tolower(ch)));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 3) keywords.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 3) keywords.push_back(cur);
+
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (!db) return out;
+
+  struct ScoredMem {
+    double score;
+    std::string formatted;
+  };
+  std::vector<ScoredMem> hits;
+
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT tier, slot_key, salience, fact FROM memories "
+          "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      const double salience = sqlite3_column_double(stmt, 2);
+      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+      if (!fact_c) continue;
+
+      std::string fact = fact_c;
+      std::string low_fact = fact;
+      std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+
+      double overlap = 0.0;
+      for (const auto& kw : keywords) {
+        if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
+      }
+      hits.push_back({
+          salience + overlap,
+          "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
+      });
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  const size_t n = std::min(limit, hits.size());
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
+                    [](const ScoredMem& a, const ScoredMem& b) { return a.score > b.score; });
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back(std::move(hits[i].formatted));
+  }
+  return out;
+}
+
 SleepConsolidationStats SleepConsolidator::run_idle_pass(
     const std::string& sqlite_path,
     const std::function<bool()>& should_abort,
@@ -410,6 +482,7 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
     sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
   }
 
+  sqlite3_db_release_memory(db);
   return stats;
 }
 

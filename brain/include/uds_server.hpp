@@ -15,6 +15,12 @@
 
 namespace lilith::uds {
 
+struct ClientSession {
+  int fd = -1;
+  std::atomic_bool closed{false};
+  std::mutex write_mu;
+};
+
 class UdsServer {
  public:
   explicit UdsServer(std::string fallback_dir);
@@ -24,14 +30,17 @@ class UdsServer {
   void run_accept_loop();
   void request_stop();
 
-  void send_line(int client_fd, const std::string& ndjson_line);
-  VaultSecretResponse request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias);
+  void send_line(const std::shared_ptr<ClientSession>& session, const std::string& ndjson_line);
+  VaultSecretResponse request_vault_secret(
+      const std::shared_ptr<ClientSession>& session,
+      const std::string& requestId,
+      const std::string& alias);
 
   static uint64_t read_mem_available_mb();
 
  private:
-  void serve_client(int client_fd);
-  void handle_inbound_line(int client_fd, const std::string& line);
+  void serve_client(const std::shared_ptr<ClientSession>& session);
+  void handle_inbound_line(const std::shared_ptr<ClientSession>& session, const std::string& line);
   void sleep_consolidation_loop();
 
   std::string fallback_dir_;
@@ -42,7 +51,6 @@ class UdsServer {
   std::atomic<int> active_infer_tasks_{0};
   std::atomic_bool harness_building_{false};
   std::atomic_bool device_charging_{false};
-  std::mutex write_mu_;
   std::mutex vault_mu_;
   std::mutex cancel_mu_;
   std::mutex activity_mu_;

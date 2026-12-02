@@ -7,6 +7,7 @@
 #include <miniz.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <ctime>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -22,7 +24,7 @@ namespace lilith::core {
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 
-// Keeps active GGUF metadata, KV prefix hash, and persistent SoulMatrix handles hot across turns
+// Keeps active llama_model/llama_context, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
 class ResidentRuntime {
  public:
   static ResidentRuntime& instance() {
@@ -30,13 +32,30 @@ class ResidentRuntime {
     return inst;
   }
 
-  std::shared_ptr<audio::SoulMatrixEngine> get_or_load_soul(const std::string& bot_name) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto& entry = soul_cache_[bot_name];
-    if (!entry) {
-      entry = std::make_shared<audio::SoulMatrixEngine>();
-      entry->load_rapport_lmdb(bot_name);
+  ~ResidentRuntime() {
+    std::lock_guard<std::mutex> lock(llama_mu_);
+    if (llama_ctx_) {
+      llama_free(llama_ctx_);
+      llama_ctx_ = nullptr;
     }
+    if (llama_model_) {
+      llama_model_free(llama_model_);
+      llama_model_ = nullptr;
+    }
+  }
+
+  std::shared_ptr<audio::SoulMatrixEngine> get_or_load_soul(const std::string& bot_name) {
+    std::shared_ptr<audio::SoulMatrixEngine> entry;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto& slot = soul_cache_[bot_name];
+      if (!slot) {
+        slot = std::make_shared<audio::SoulMatrixEngine>();
+        slot->load_rapport_lmdb(bot_name);
+      }
+      entry = slot;
+    }
+    entry->sync_elapsed_decay();
     return entry;
   }
 
@@ -56,6 +75,69 @@ class ResidentRuntime {
     warm_model_id_ = model_id;
   }
 
+  plugins::CordisLuaVm& acquire_lua_vm(
+      plugins::CordisLuaVm::TabSchemaCallback on_tab,
+      std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(lua_mu_);
+    if (!lua_vm_) {
+      lua_vm_ = std::make_unique<plugins::CordisLuaVm>(std::move(on_tab));
+    } else {
+      lua_vm_->set_tab_callback(std::move(on_tab));
+    }
+    return *lua_vm_;
+  }
+
+  static std::string resolve_gguf_path(const std::string& model_id) {
+    namespace fs = std::filesystem;
+    if (fs::exists(model_id)) return model_id;
+    const std::string candidates[] = {
+        "/data/local/tmp/models/" + model_id + ".gguf",
+        "/opt/lilith/models/" + model_id + ".gguf",
+        "models/" + model_id + ".gguf",
+    };
+    for (const auto& path : candidates) {
+      if (fs::exists(path)) return path;
+    }
+    return {};
+  }
+
+  bool ensure_llama_ready(
+      const std::string& model_id,
+      const llama_model_params& mparams,
+      const llama_context_params& cparams,
+      llama_model*& out_model,
+      llama_context*& out_ctx,
+      std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(llama_mu_);
+    const std::string path = resolve_gguf_path(model_id);
+    if (path.empty()) return false;
+
+    if (!llama_model_ || !llama_ctx_ || loaded_model_path_ != path) {
+      if (llama_ctx_) {
+        llama_free(llama_ctx_);
+        llama_ctx_ = nullptr;
+      }
+      if (llama_model_) {
+        llama_model_free(llama_model_);
+        llama_model_ = nullptr;
+      }
+      llama_model_ = llama_model_load_from_file(path.c_str(), mparams);
+      if (!llama_model_) return false;
+      llama_ctx_ = llama_init_from_model(llama_model_, cparams);
+      if (!llama_ctx_) {
+        llama_model_free(llama_model_);
+        llama_model_ = nullptr;
+        return false;
+      }
+      loaded_model_path_ = path;
+      spdlog::info("Resident llama.cpp weights mmap'd: {}", loaded_model_path_);
+    }
+
+    out_model = llama_model_;
+    out_ctx = llama_ctx_;
+    return true;
+  }
+
  private:
   ResidentRuntime() = default;
   std::mutex mu_;
@@ -63,6 +145,14 @@ class ResidentRuntime {
   size_t last_prefix_hash_ = 0;
   bool kv_warmed_ = false;
   std::unordered_map<std::string, std::shared_ptr<audio::SoulMatrixEngine>> soul_cache_;
+
+  std::mutex lua_mu_;
+  std::unique_ptr<plugins::CordisLuaVm> lua_vm_;
+
+  std::mutex llama_mu_;
+  llama_model* llama_model_ = nullptr;
+  llama_context* llama_ctx_ = nullptr;
+  std::string loaded_model_path_;
 };
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
@@ -194,7 +284,6 @@ class DirectiveEngine {
       bool barge_in_interrupted,
       bool voice_avatar_mode,
       bool banter_suppressed) const {
-    inja::Environment env;
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
         {"bot_prompt", req.activeBotPrompt},
@@ -245,7 +334,12 @@ class DirectiveEngine {
         "{% for a in attachments %}- Attachment ({{ a.name }}): {{ a.snippet }}\n{% endfor %}"
         "Scratchpad:\n{{ scratchpad }}\n";
 
-    return env.render(kTemplate, data);
+    static std::mutex tmpl_mu;
+    static inja::Environment env;
+    static inja::Template cached_tmpl = env.parse(kTemplate);
+
+    std::lock_guard<std::mutex> lock(tmpl_mu);
+    return env.render(cached_tmpl, data);
   }
 };
 
@@ -291,18 +385,21 @@ void execute_infer_task(
   ::localtime_r(&now_t, &local_tm);
   soul->apply_topic_and_time_drift(req.prompt, local_tm.tm_hour);
 
-  // Automatic spoken memory extraction, contradiction archiving, & ack-policy routing
+  // Automatic spoken memory extraction, contradiction archiving, & async SQLite persistence off TTFT path
   memory::MemoryRouter mem_router;
   auto user_mem = mem_router.route_user_utterance(req.prompt);
   if (user_mem.tier != memory::MemoryTier::ShortTermRam) {
-    mem_router.persist_route(user_mem);
-    if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
-      soul->save_callback_hook_lmdb(req.activeBotName, user_mem.extractedFact);
-    }
     emit_ndjson(uds::encode_task_event(
         "TASK_HEARTBEAT",
         "MemoryRouter -> " + user_mem.tierLabel + " [" + user_mem.slotKey +
             (user_mem.isCorrection ? ", supersedes prior" : "") + "]: " + user_mem.extractedFact));
+    std::thread([user_mem, soul, bot = req.activeBotName]() {
+      memory::MemoryRouter async_router;
+      async_router.persist_route(user_mem);
+      if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
+        soul->save_callback_hook_lmdb(bot, user_mem.extractedFact);
+      }
+    }).detach();
   }
 
   const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
@@ -314,9 +411,12 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
 
-  // Deterministic C++ Maths, RE, Physics & App verification + zero-copy Grimoire RAG injection
-  auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
+  // Cross-turn SQLite long-term recall + C++ Maths/RE/Physics verification + Grimoire RAG injection
   uds::InferRequest enriched_req = req;
+  for (const auto& recalled : mem_router.recall_relevant(req.prompt)) {
+    enriched_req.ragSnippets.push_back("Recalled Memory: " + recalled);
+  }
+  auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
   if (math_res.ok) {
     enriched_req.ragSnippets.push_back("Verified C++ Maths Result: " + math_res.latexOrSummary);
     emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "MathsEngine verified -> " + math_res.latexOrSummary));
@@ -352,12 +452,14 @@ void execute_infer_task(
     return;
   }
 
-  // Only allocate CordisLuaVm when sandboxed plugins (REA / Craft) are requested;
-  // Standard voice/chat skips LuaJIT startup overhead completely.
+  // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.
   if (req.mode == "REA" || req.mode == "Craft") {
-    plugins::CordisLuaVm lua_vm([&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-      emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-    });
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
 
     if (req.mode == "REA") {
       lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
@@ -390,13 +492,10 @@ void execute_infer_task(
     verifier_params.use_mmap = true;
     verifier_params.use_mlock = false;
 
-    llama_model_params draft_params = llama_model_default_params();
-    draft_params.use_mmap = true;
-    draft_params.use_mlock = true;
-
     // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
     // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
     llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = 4096;
     ctx_params.n_threads = 4;
     ctx_params.n_threads_batch = 4;
     ctx_params.n_batch = 512;
@@ -416,16 +515,69 @@ void execute_infer_task(
             (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
             " · threads=4 · prefix=" + prefix_file));
 
-    std::string model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId + ".";
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
+    std::string model_reply;
+
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    std::unique_lock<std::mutex> llama_lock;
+    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, llama_lock)) {
+      const llama_vocab* vocab = llama_model_get_vocab(model);
+      const std::string formatted_prompt =
+          system_prompt + "\nUser: " + req.prompt + "\nAssistant:";
+      std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
+      int n_prompt = llama_tokenize(
+          vocab,
+          formatted_prompt.data(),
+          static_cast<int32_t>(formatted_prompt.size()),
+          prompt_tokens.data(),
+          static_cast<int32_t>(prompt_tokens.size()),
+          true,
+          true);
+      if (n_prompt > 0) {
+        prompt_tokens.resize(static_cast<size_t>(n_prompt));
+        llama_memory_clear(llama_get_memory(ctx), true);
+        llama_decode(ctx, llama_batch_get_one(prompt_tokens.data(), n_prompt));
+
+        auto sparams = llama_sampler_chain_default_params();
+        llama_sampler* sampler = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+        const int max_tokens = voice_avatar_mode ? 96 : 384;
+        for (int step = 0; step < max_tokens; ++step) {
+          if (cancel_flag->load(std::memory_order_relaxed)) break;
+          llama_token tok = llama_sampler_sample(sampler, ctx, -1);
+          if (llama_vocab_is_eog(vocab, tok)) break;
+
+          char piece_buf[128];
+          const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
+          if (piece_len > 0) {
+            std::string piece(piece_buf, static_cast<size_t>(piece_len));
+            model_reply += piece;
+            if (voice_avatar_mode) clause_tts.push_token(piece);
+            coalescer.push(piece);
+          }
+
+          if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+        }
+        llama_sampler_free(sampler);
+        if (voice_avatar_mode) clause_tts.flush_clause();
+        coalescer.push("\n");
+      }
+    } else {
+      model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId +
+                    " (mount .gguf weights under models/ to stream live tokens).";
+      if (voice_avatar_mode) {
+        clause_tts.push_token(model_reply);
+        clause_tts.flush_clause();
+      }
+      coalescer.push(model_reply + "\n");
+    }
+
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
     for (const auto& tag_route : model_tags) mem_router.persist_route(tag_route);
-
-    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
-    if (voice_avatar_mode) {
-      clause_tts.push_token(model_reply);
-      clause_tts.flush_clause();
-    }
-    coalescer.push(model_reply + "\n");
   }
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
