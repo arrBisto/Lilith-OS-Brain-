@@ -101,6 +101,15 @@ export type InboundMessage =
       y?: number;
     }
   | { type: 'DYNAMIC_TAB_SCHEMA'; title: string; schemaJson: string }
+  | {
+      type: 'IMAGE_GENERATED';
+      requestId: string;
+      modelPath: string;
+      imagePath: string;
+      width: number;
+      height: number;
+      prompt: string;
+    }
   | { type: 'SCRATCHPAD_UPDATE'; text: string }
   | {
       type: 'GOTCHA_RECORD';

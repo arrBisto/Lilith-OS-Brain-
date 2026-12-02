@@ -23,7 +23,7 @@ interface UdsHarnessPanelProps {
   onRecordGotcha: (entry: Omit<GotchaEntry, 'id' | 'hits'>) => void;
 }
 
-type PresetId = 'standard' | 'rea' | 'craft-vault' | 'loop-breaker' | 'screen-web';
+type PresetId = 'standard' | 'image-gen' | 'rea' | 'craft-vault' | 'loop-breaker' | 'screen-web';
 
 const LOCAL_MODEL_OPTIONS = [
   'Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf',
@@ -33,6 +33,8 @@ const LOCAL_MODEL_OPTIONS = [
   'Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf',
   'Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
   'dolphin-2.6-mistral-7b.Q4_K_M.gguf',
+  'stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf',
+  'anything-v5.q4_1.gguf',
 ];
 
 export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
@@ -135,6 +137,8 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       } catch {
         // ignore invalid preview schema
       }
+    } else if (msg.type === 'IMAGE_GENERATED') {
+      setLifecycleState(`Image Rendered · ${msg.width}x${msg.height} · ${msg.imagePath}`);
     } else if (msg.type === 'SCRATCHPAD_UPDATE') {
       onUpdateScratchpad(msg.text);
     } else if (msg.type === 'GOTCHA_RECORD') {
@@ -164,6 +168,15 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setSoulBanterEnabled(false);
       setAllowDeviceActions(false);
       setPrompt('Benchmark 0.5B draft + 3B verifier speculative decoding with mmap KV prefix reuse.');
+    } else if (preset === 'image-gen') {
+      setMode('Standard');
+      setReasoningMode('Fast');
+      setSwarmMode('Relay');
+      setModelId('anything-v5.q4_1.gguf');
+      setThermalThrottled(false);
+      setSoulBanterEnabled(false);
+      setAllowDeviceActions(false);
+      setPrompt('Generate image: cyberpunk neon Tokyo alley in rain, cinematic volumetric lighting');
     } else if (preset === 'screen-web') {
       setMode('Standard');
       setReasoningMode('Agentic');
@@ -403,6 +416,83 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
         schedule(240, () => emitInbound({ type: 'TOKEN_DELTA', delta: msg }));
         schedule(560, () => emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · ${approved ? 'Action completed' : 'Action declined'}` }));
       };
+      return;
+    }
+
+    const lowerModelId = modelId.toLowerCase();
+    const isImageGen =
+      lowerModelId.includes('anything-v5') ||
+      lowerModelId.includes('stable-diffusion') ||
+      lowerPrompt.includes('generate image') ||
+      lowerPrompt.includes('generate an image') ||
+      lowerPrompt.includes('draw ') ||
+      lowerPrompt.includes('render image');
+
+    if (isImageGen) {
+      const useAnything =
+        lowerModelId.includes('anything-v5') ||
+        (!lowerModelId.includes('stable-diffusion') &&
+          (lowerPrompt.includes('anime') ||
+            lowerPrompt.includes('anything') ||
+            lowerPrompt.includes('manga') ||
+            lowerPrompt.includes('illustration') ||
+            lowerPrompt.includes('waifu')));
+      const sdModelName = useAnything
+        ? 'anything-v5.q4_1.gguf'
+        : 'stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf';
+      const sdModelPath = `/storage/emulated/0/Download/Ai offline models/${sdModelName}`;
+      const sdPrompt =
+        prompt
+          .replace(/^(generate|create|draw|render)\s+(an?\s+)?(image|picture|art|illustration)\s*(of|:)?\s*/i, '')
+          .trim() || prompt.trim();
+      const outPng = `/tmp/lilith_os/generated/${reqId}.png`;
+
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `ImageGen: unloaded resident LLM to protect Android LMK RAM · model=${sdModelPath}`,
+        });
+      });
+      schedule(780, () => {
+        emitInbound({
+          type: 'IMAGE_GENERATED',
+          requestId: reqId,
+          modelPath: sdModelPath,
+          imagePath: outPng,
+          width: 512,
+          height: 512,
+          prompt: sdPrompt,
+        });
+        emitInbound({
+          type: 'DYNAMIC_TAB_SCHEMA',
+          title: 'Offline Image Synthesizer',
+          schemaJson: JSON.stringify({
+            pluginId: 'lilith-sd-imagegen',
+            title: 'Offline Image Synthesizer',
+            layout: 'form',
+            fields: [
+              { id: 'model', type: 'metric', label: 'GGUF Diffusion Model', value: sdModelPath },
+              { id: 'res', type: 'metric', label: 'Output Canvas', value: '512x512 · 20 steps · EULER_A' },
+              { id: 'path', type: 'text', label: 'Rendered PNG', value: outPng },
+              { id: 'prompt', type: 'text', label: 'Diffusion Prompt', value: sdPrompt },
+            ],
+          }),
+        });
+        emitInbound({
+          type: 'TOKEN_DELTA',
+          delta: `[ImageGen] Rendered offline PNG via ${sdModelPath} -> ${outPng}\n`,
+        });
+      });
+      schedule(1120, () => {
+        emitInbound({
+          type: 'SCRATCHPAD_UPDATE',
+          text: `${scratchpad}\n- Completed ImageGen ${reqId} (${sdModelName})`,
+        });
+        emitInbound({
+          type: 'TASK_COMPLETED',
+          detail: `${reqId} · Offline image rendered (${sdModelName})`,
+        });
+      });
       return;
     }
 
@@ -653,6 +743,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               {(
                 [
                   ['standard', 'Speculative'],
+                  ['image-gen', 'Image Gen'],
                   ['screen-web', 'Screen & Web Click'],
                   ['rea', 'REA Proot'],
                   ['craft-vault', 'Craft + Vault'],

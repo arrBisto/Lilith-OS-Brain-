@@ -45,6 +45,8 @@ target_include_directories(lilith_brain PRIVATE
   ${LILITH_WIZARD_DIR}/include
 )
 
+option(LILITH_ENABLE_SD "Link stable-diffusion.cpp for offline GGUF image synthesis (SD 1.5 / AnythingV5)" ON)
+
 # Note: REA (Node.js/TS) and Craft Anything (Rust) are NEVER compiled into this target.
 # They execute exclusively inside the Proot Kali Linux sandbox via LuaJIT CLI wrappers.
 target_link_libraries(lilith_brain PRIVATE
@@ -68,3 +70,8 @@ target_link_libraries(lilith_brain PRIVATE
   dl
   pthread
 )
+
+if(LILITH_ENABLE_SD)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_SD=1)
+  target_link_libraries(lilith_brain PRIVATE stable-diffusion)
+endif()

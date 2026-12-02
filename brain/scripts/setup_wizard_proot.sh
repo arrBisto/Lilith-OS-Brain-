@@ -24,6 +24,6 @@ CRAFT_URL="https://github.com/storytold/craft-anything/releases/latest/download/
 curl -fsSL "$CRAFT_URL" -o "$LILITH_OPT/bin/craft-anything"
 chmod +x "$LILITH_OPT/bin/craft-anything"
 
-echo "[4/5] Fetching Setup Wizard C++ SDKs (llama.cpp, libsodium, Eigen, cpr, re2, zstd, libzip, Oboe, Rubber Band, libseccomp, libgit2, libuv, LMDB)..."
+echo "[4/5] Fetching Setup Wizard C++ SDKs (llama.cpp, stable-diffusion.cpp, libsodium, Eigen, cpr, re2, zstd, libzip, Oboe, Rubber Band, libseccomp, libgit2, libuv, LMDB)..."
 # Managed manifest download & SHA-256 verification into $LILITH_OPT/wizard_sdk
 echo "[5/5] Setup Wizard provisioning complete."

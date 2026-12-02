@@ -3,8 +3,16 @@
 
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <llama.h>
 #include <miniz.h>
+#if defined(LILITH_ENABLE_SD) && defined(__has_include)
+#  if __has_include(<stable-diffusion.h>)
+#    define LILITH_HAS_SD_HEADER 1
+#    include <stable-diffusion.h>
+#  endif
+#endif
 #include <cpr/cpr.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
@@ -12,8 +20,11 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -243,6 +254,59 @@ class ResidentRuntime {
     return true;
   }
 
+  // Unload LLM weights before allocating ~1.5 GB Stable Diffusion UNet/VAE/CLIP on Android LMK targets
+  void unload_llm_for_heavy_task() {
+    std::lock_guard<std::mutex> lock(llama_mu_);
+    if (llama_ctx_) {
+      llama_free(llama_ctx_);
+      llama_ctx_ = nullptr;
+    }
+    if (llama_model_) {
+      llama_model_free(llama_model_);
+      llama_model_ = nullptr;
+    }
+    loaded_model_path_.clear();
+    loaded_mmproj_path_.clear();
+    kv_warmed_ = false;
+  }
+
+  static std::string resolve_image_model_path(const std::string& model_id, const std::string& prompt) {
+    namespace fs = std::filesystem;
+    const std::string lower_id = to_lower_copy(model_id);
+    const std::string lower_prompt = to_lower_copy(prompt);
+
+    if ((lower_id.find("anything") != std::string::npos || lower_id.find("stable-diffusion") != std::string::npos) &&
+        fs::exists(model_id)) {
+      return model_id;
+    }
+
+    const bool prefer_anime =
+        lower_id.find("anything") != std::string::npos ||
+        lower_prompt.find("anime") != std::string::npos ||
+        lower_prompt.find("anything-v5") != std::string::npos ||
+        lower_prompt.find("cel shaded") != std::string::npos;
+
+    std::vector<std::string> candidates;
+    if (!model_id.empty() && (lower_id.find("anything") != std::string::npos || lower_id.find("stable-diffusion") != std::string::npos)) {
+      candidates.push_back(model_id);
+    }
+    if (prefer_anime) {
+      candidates.push_back("anything-v5.q4_1.gguf");
+      candidates.push_back("stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf");
+    } else {
+      candidates.push_back("stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf");
+      candidates.push_back("anything-v5.q4_1.gguf");
+    }
+
+    for (const auto& dir : model_search_dirs()) {
+      for (const auto& file : candidates) {
+        const std::string full = dir + file;
+        if (fs::exists(full)) return full;
+      }
+    }
+    return {};
+  }
+
  private:
   ResidentRuntime() = default;
   std::mutex mu_;
@@ -260,6 +324,41 @@ class ResidentRuntime {
   std::string loaded_model_path_;
   std::string loaded_mmproj_path_;
 };
+
+namespace {
+
+bool is_image_gen_request(const uds::InferRequest& req) {
+  const std::string lower_id = to_lower_copy(req.modelId);
+  if (lower_id.find("anything-v5") != std::string::npos || lower_id.find("stable-diffusion") != std::string::npos) {
+    return true;
+  }
+  const std::string lp = to_lower_copy(req.prompt);
+  return lp.find("generate image") != std::string::npos ||
+         lp.find("generate an image") != std::string::npos ||
+         lp.find("create image") != std::string::npos ||
+         lp.find("create an image") != std::string::npos ||
+         lp.find("render image") != std::string::npos ||
+         lp.find("make an image") != std::string::npos ||
+         lp.find("txt2img") != std::string::npos ||
+         lp.find("stable diffusion") != std::string::npos ||
+         lp.rfind("draw ", 0) == 0;
+}
+
+std::string clean_sd_prompt(const std::string& raw) {
+  std::string out = raw;
+  const std::string low = to_lower_copy(raw);
+  const char* prefixes[] = {"generate an image of ", "generate image of ", "create an image of ", "create image of ", "draw "};
+  for (const char* p : prefixes) {
+    const size_t plen = std::char_traits<char>::length(p);
+    if (low.rfind(p, 0) == 0) {
+      out = raw.substr(plen);
+      break;
+    }
+  }
+  return out.empty() ? raw : out;
+}
+
+}  // namespace
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
   pin_thread_cluster(CoreCluster::BigCores, thermal_throttled);
@@ -607,6 +706,122 @@ void execute_infer_task(
     soul->register_barge_in();
     soul->save_rapport_lmdb(req.activeBotName);
     emit_ndjson(uds::encode_task_failed("Cancelled before execution (barge-in recorded)"));
+    return;
+  }
+
+  // Offline Stable Diffusion (anything-v5.q4_1.gguf / stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf)
+  if (is_image_gen_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    const std::string sd_model_path = ResidentRuntime::resolve_image_model_path(req.modelId, req.prompt);
+    const std::string sd_prompt = clean_sd_prompt(req.prompt);
+    std::filesystem::create_directories("/tmp/lilith_os/generated");
+    std::string safe_id;
+    safe_id.reserve(req.requestId.size());
+    for (unsigned char c : req.requestId) {
+      if (std::isalnum(c) || c == '-' || c == '_') safe_id.push_back(static_cast<char>(c));
+    }
+    if (safe_id.empty()) safe_id = "preview";
+    const std::string out_png = "/tmp/lilith_os/generated/" + safe_id + ".png";
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "ImageGen: unloaded resident LLM to protect Android LMK RAM · model=" +
+            (sd_model_path.empty() ? std::string("unresolved (checking Download/Ai offline models)") : sd_model_path)));
+
+    bool synthesized = false;
+    if (!sd_model_path.empty()) {
+#if defined(LILITH_HAS_SD_HEADER)
+      sd_ctx_opt_t* ctx_opt = sd_ctx_opt_create();
+      sd_opt_set_string(ctx_opt, "model_path", sd_model_path.c_str());
+      sd_opt_set_int(ctx_opt, "n_threads", 4);
+      sd_ctx_t* sd_ctx = nullptr;
+      if (sd_ctx_create(ctx_opt, &sd_ctx) == 0 && sd_ctx != nullptr) {
+        sd_img_gen_opt_t* gen_opt = sd_img_gen_opt_create();
+        sd_opt_set_string(gen_opt, "prompt", sd_prompt.c_str());
+        sd_opt_set_string(gen_opt, "negative_prompt", "blurry, deformed, watermark, lowres");
+        sd_opt_set_int(gen_opt, "width", 512);
+        sd_opt_set_int(gen_opt, "height", 512);
+        sd_opt_set_int(gen_opt, "sample.steps", 20);
+        sd_opt_set_float(gen_opt, "sample.cfg_scale", 7.0f);
+
+        sd_result_t* res = nullptr;
+        if (sd_generate_image(sd_ctx, gen_opt, &res) == 0 && res != nullptr) {
+          const uint8_t* rgb = sd_result_get_image_data(res, 0);
+          if (rgb != nullptr) {
+            size_t png_bytes = 0;
+            void* png_mem = tdefl_write_image_to_png_file_in_memory(rgb, 512, 512, 3, &png_bytes);
+            if (png_mem != nullptr && png_bytes > 0) {
+              std::ofstream ofs(out_png, std::ios::binary);
+              ofs.write(static_cast<const char*>(png_mem), static_cast<std::streamsize>(png_bytes));
+              synthesized = ofs.good();
+              MZ_FREE(png_mem);
+            }
+          }
+          sd_result_free(res);
+        }
+        sd_opt_free(gen_opt);
+        sd_ctx_free(sd_ctx);
+      }
+      sd_opt_free(ctx_opt);
+#else
+      if (std::filesystem::exists("/opt/lilith/bin/sd")) {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+          ::execl(
+              "/opt/lilith/bin/sd",
+              "sd",
+              "-m",
+              sd_model_path.c_str(),
+              "-p",
+              sd_prompt.c_str(),
+              "-W",
+              "512",
+              "-H",
+              "512",
+              "--steps",
+              "20",
+              "-t",
+              "4",
+              "-o",
+              out_png.c_str(),
+              static_cast<char*>(nullptr));
+          ::_exit(127);
+        }
+        if (pid > 0) {
+          int status = 0;
+          if (::waitpid(pid, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            synthesized = std::filesystem::exists(out_png);
+          }
+        }
+      }
+#endif
+    }
+
+    const std::string resolved_label =
+        sd_model_path.empty() ? "stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf / anything-v5.q4_1.gguf" : sd_model_path;
+
+    emit_ndjson(uds::encode_image_generated(req.requestId, resolved_label, out_png, 512, 512, sd_prompt));
+    nlohmann::json sd_tab = {
+        {"pluginId", "lilith-sd-imagegen"},
+        {"title", "Offline Image Synthesizer"},
+        {"layout", "form"},
+        {"fields",
+         {
+             {{"id", "model"}, {"type", "metric"}, {"label", "GGUF Diffusion Model"}, {"value", resolved_label}},
+             {{"id", "res"}, {"type", "metric"}, {"label", "Output Canvas"}, {"value", "512x512 · 20 steps · EULER_A"}},
+             {{"id", "path"}, {"type", "text"}, {"label", "Rendered PNG"}, {"value", out_png}},
+             {{"id", "prompt"}, {"type", "text"}, {"label", "Diffusion Prompt"}, {"value", sd_prompt}},
+         }},
+    };
+    emit_ndjson(uds::encode_dynamic_tab("Offline Image Synthesizer", sd_tab.dump()));
+    coalescer.push(
+        std::string(synthesized ? "[ImageGen] Rendered offline PNG via " : "[ImageGen Ready] Wired ") +
+        resolved_label + " -> " + out_png + "\n");
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed ImageGen " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
 

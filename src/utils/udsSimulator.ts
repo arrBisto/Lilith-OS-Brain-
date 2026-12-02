@@ -23,6 +23,7 @@ const VALID_INBOUND_TYPES = new Set([
   'VAULT_SECRET_REQUEST',
   'ACTION_REQUEST',
   'DYNAMIC_TAB_SCHEMA',
+  'IMAGE_GENERATED',
   'SCRATCHPAD_UPDATE',
   'GOTCHA_RECORD',
   'TASK_COMPLETED',
@@ -94,6 +95,12 @@ export function validateNdjsonPacket(
     if (parsed.type === 'GOTCHA_RECORD') {
       if (typeof parsed.errorSignature !== 'string' || typeof parsed.mitigationRule !== 'string') {
         return { valid: false, note: 'GOTCHA_RECORD requires errorSignature and mitigationRule' };
+      }
+    }
+
+    if (parsed.type === 'IMAGE_GENERATED') {
+      if (typeof parsed.imagePath !== 'string' || typeof parsed.modelPath !== 'string') {
+        return { valid: false, note: 'IMAGE_GENERATED requires imagePath and modelPath' };
       }
     }
 

@@ -163,6 +163,24 @@ inline std::string encode_dynamic_tab(const std::string& title, const std::strin
   return nlohmann::json{{"type", "DYNAMIC_TAB_SCHEMA"}, {"title", title}, {"schemaJson", schemaJson}}.dump() + "\n";
 }
 
+inline std::string encode_image_generated(
+    const std::string& requestId,
+    const std::string& modelPath,
+    const std::string& imagePath,
+    int width,
+    int height,
+    const std::string& prompt) {
+  return nlohmann::json{
+      {"type", "IMAGE_GENERATED"},
+      {"requestId", requestId},
+      {"modelPath", modelPath},
+      {"imagePath", imagePath},
+      {"width", width},
+      {"height", height},
+      {"prompt", prompt},
+  }.dump() + "\n";
+}
+
 inline std::string encode_scratchpad_update(const std::string& text) {
   return nlohmann::json{{"type", "SCRATCHPAD_UPDATE"}, {"text", text}}.dump() + "\n";
 }
