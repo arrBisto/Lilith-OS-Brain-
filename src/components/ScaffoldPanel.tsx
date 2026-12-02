@@ -40,7 +40,7 @@ export const ScaffoldPanel: React.FC<ScaffoldPanelProps> = ({ onDownloadZip }) =
             C++20, CMake, LuaJIT & Proot Setup Scaffold
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Complete reference implementation matching the Lilith-OS Brain contract and library manifest.
+            This web app is the TypeScript workbench. Use Download Complete Archive (.zip) for a standalone C++-only repo, or push directly to use the unzipped /brain directory and ARM64 GitHub workflow.
           </p>
         </div>
 

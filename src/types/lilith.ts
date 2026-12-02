@@ -70,6 +70,7 @@ export type OutboundMessage =
       found: boolean;
     }
   | { type: 'HARNESS_ACTIVITY'; building: boolean; taskLabel?: string; charging?: boolean }
+  | { type: 'VOICE_PREWARM'; botName: string; modelId?: string; thermalThrottled?: boolean }
   | { type: 'CANCEL_TASK'; requestId: string };
 
 export type InboundMessage =

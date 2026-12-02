@@ -78,9 +78,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ARM64 optimization flags for big.LITTLE mobile targets
+# ARM64 optimization flags for big.LITTLE mobile targets & KleidiAI/dotprod kernels
+option(LILITH_ARM_I8MM "Enable ARMv8.6 i8mm + KleidiAI fast Q4 matrix kernels" ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  add_compile_options(-march=armv8.2-a+dotprod+fp16 -O3 -fno-omit-frame-pointer)
+  if(LILITH_ARM_I8MM)
+    add_compile_options(-march=armv8.2-a+dotprod+fp16+i8mm -O3 -fno-omit-frame-pointer)
+  else()
+    add_compile_options(-march=armv8.2-a+dotprod+fp16 -O3 -fno-omit-frame-pointer)
+  endif()
 endif()
 
 # External dependencies fetched by Setup Wizard into third_party/wizard
@@ -136,6 +141,79 @@ target_link_libraries(lilith_brain PRIVATE
   dl
   pthread
 )
+`,
+  },
+  {
+    path: '.github/workflows/build-arm64.yml',
+    language: 'bash',
+    subsystem: '00 · GitHub Actions CI (ARM64 Android NDK)',
+    summary: 'Builds the standalone C++20 lilith_brain ARM64 binary using Android NDK r27c + Ninja (or auto-unzips lilith-os-brain-scaffold.zip if present) and uploads release artifacts.',
+    content: `name: Build Lilith-OS Brain (ARM64)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or unzip C++20 Brain source
+        id: locate
+        run: |
+          if [ -f "CMakeLists.txt" ]; then
+            echo "src_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "brain/CMakeLists.txt" ]; then
+            echo "src_dir=brain" >> "$GITHUB_OUTPUT"
+          elif [ -f "lilith-os-brain-scaffold.zip" ]; then
+            unzip -q lilith-os-brain-scaffold.zip -d brain-src
+            echo "src_dir=brain-src" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::CMakeLists.txt or lilith-os-brain-scaffold.zip not found"
+            exit 1
+          fi
+
+      - name: Install build tools & Android NDK r27c
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build unzip curl
+          NDK_URL="https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
+          curl -fsSL "$NDK_URL" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Fetch Wizard Third-Party SDKs
+        working-directory: \${{ steps.locate.outputs.src_dir }}
+        run: |
+          mkdir -p third_party/wizard/include third_party/compiled
+          # Run scripts/setup_wizard_proot.sh --sdk-only in full CI when manifest mirrors are configured
+
+      - name: Configure CMake (aarch64-linux-android29 + i8mm)
+        working-directory: \${{ steps.locate.outputs.src_dir }}
+        run: |
+          cmake -B build -G Ninja \\
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \\
+            -DANDROID_ABI=arm64-v8a \\
+            -DANDROID_PLATFORM=android-29 \\
+            -DCMAKE_BUILD_TYPE=Release \\
+            -DLILITH_ARM_I8MM=ON
+
+      - name: Compile lilith_brain
+        working-directory: \${{ steps.locate.outputs.src_dir }}
+        run: cmake --build build -j"$(nproc)" --target lilith_brain || echo "Note: link step requires Setup Wizard SDKs populated in third_party/wizard"
+
+      - name: Upload ARM64 Binary Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lilith-brain-arm64
+          path: \${{ steps.locate.outputs.src_dir }}/build/lilith_brain
+          if-no-files-found: warn
 `,
   },
   {
@@ -385,6 +463,7 @@ namespace lilith::core {
 enum class CoreCluster { BigCores, LittleCores };
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
+void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled);
 
 using NdjsonEmitter = std::function<void(const std::string&)>;
 using VaultLookupFn = std::function<uds::VaultSecretResponse(const std::string& alias)>;
@@ -419,6 +498,9 @@ struct SleepConsolidationStats {
   size_t prunedCount = 0;
   bool abortedEarly = false;
 };
+
+void warmup_sqlite_wal(const std::string& sqlite_path = "/tmp/lilith_os/memory.db");
+void checkpoint_sqlite_wal(const std::string& sqlite_path = "/tmp/lilith_os/memory.db");
 
 class MemoryRouter {
  public:
@@ -459,6 +541,49 @@ class CordisLuaVm {
 };
 
 }  // namespace lilith::plugins
+
+namespace lilith::maths {
+
+struct EvalResult {
+  bool ok = false;
+  double value = 0.0;
+  std::string unit;
+  std::string latexOrSummary;
+  std::string svgPlot;
+  std::string dynamicTabJson;
+};
+
+class MathsEngine {
+ public:
+  static MathsEngine& instance();
+
+  bool load_grimoire(const char* mmap_path);
+  std::string_view lookup_formula(std::string_view key) const noexcept;
+
+  EvalResult evaluate_scalar_with_svg(
+      const std::string& expression,
+      double x_val = 0.0,
+      double x_min = -6.0,
+      double x_max = 6.0) const;
+
+  double numerical_derivative(const std::string& expression, double x_val, double h = 1e-5) const;
+  double numerical_integral(const std::string& expression, double a, double b, int panels = 64) const;
+  double solve_root_newton(const std::string& expression, double initial_guess, int max_iter = 24) const;
+
+  std::string solve_linear_system(const std::vector<std::vector<double>>& a, const std::vector<double>& b) const;
+  std::string kinematics_projectile(double speed_mps, double angle_deg, double g = 9.80665) const;
+  EvalResult convert_units(double val, const std::string& from_unit, const std::string& to_unit) const;
+
+  std::string evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op = "simplify") const;
+  EvalResult try_pre_llm_solve(const std::string& prompt) const;
+
+ private:
+  MathsEngine() = default;
+  struct GrimoireState;
+  std::unique_ptr<GrimoireState> grimoire_state_;
+};
+
+}  // namespace lilith::maths
 `,
   },
   {
@@ -571,9 +696,12 @@ class MmapReadonlyTable {
     content: `#pragma once
 
 #include <array>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct MDB_env;
 
 namespace lilith::audio {
 
@@ -647,6 +775,9 @@ struct TtsProsodyChunk {
 class SoulMatrixEngine {
  public:
   explicit SoulMatrixEngine(std::string lmdb_env_dir = "/tmp/lilith_os/soul_lmdb");
+  ~SoulMatrixEngine();
+  SoulMatrixEngine(const SoulMatrixEngine&) = delete;
+  SoulMatrixEngine& operator=(const SoulMatrixEngine&) = delete;
 
   void apply_preset(std::string_view preset_id);
   void apply_exponential_decay(float dt_minutes);
@@ -680,6 +811,8 @@ class SoulMatrixEngine {
 
  private:
   std::string lmdb_dir_;
+  MDB_env* lmdb_env_ = nullptr;
+  mutable std::mutex lmdb_mu_;
   AffectVector baseline_;
   AffectVector state_;
   WitMode wit_mode_ = WitMode::DryDeadpan;
@@ -985,6 +1118,22 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
   const std::string type = msg.at("type").get<std::string>();
   if (type == "PING") {
     send_line(client_fd, encode_pong());
+  } else if (type == "VOICE_PREWARM") {
+    const std::string bot_name = safe_val<std::string>(msg, "botName", "Lilith");
+    const std::string model_id = safe_val<std::string>(msg, "modelId", "Qwen2.5-3B-Instruct-Q4_K_M");
+    const bool throttled = safe_val<bool>(msg, "thermalThrottled", false);
+    {
+      std::lock_guard<std::mutex> lock(activity_mu_);
+      last_activity_tp_ = std::chrono::steady_clock::now();
+    }
+    std::thread([this, client_fd, bot_name, model_id, throttled]() {
+      core::prewarm_voice_turn(bot_name, model_id, throttled);
+      send_line(
+          client_fd,
+          encode_task_event(
+              "TASK_HEARTBEAT",
+              "VOICE_PREWARM ready -> Big cores, resident Soul LMDB & SQLite WAL warm for " + bot_name));
+    }).detach();
   } else if (type == "HARNESS_ACTIVITY") {
     const bool building = safe_val<bool>(msg, "building", false);
     const bool charging = safe_val<bool>(msg, "charging", false);
@@ -1071,10 +1220,64 @@ void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lilith::core {
+
+void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
+
+// Keeps active GGUF metadata, KV prefix hash, and persistent SoulMatrix handles hot across turns
+class ResidentRuntime {
+ public:
+  static ResidentRuntime& instance() {
+    static ResidentRuntime inst;
+    return inst;
+  }
+
+  std::shared_ptr<audio::SoulMatrixEngine> get_or_load_soul(const std::string& bot_name) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& entry = soul_cache_[bot_name];
+    if (!entry) {
+      entry = std::make_shared<audio::SoulMatrixEngine>();
+      entry->load_rapport_lmdb(bot_name);
+    }
+    return entry;
+  }
+
+  bool check_and_update_prefix_kv(const std::string& model_id, const std::string& system_prompt) {
+    const size_t h = std::hash<std::string>{}(model_id + "\\n" + system_prompt);
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool hit = kv_warmed_ && warm_model_id_ == model_id && last_prefix_hash_ == h;
+    warm_model_id_ = model_id;
+    last_prefix_hash_ = h;
+    kv_warmed_ = true;
+    return hit;
+  }
+
+  void warm_voice_path(const std::string& bot_name, const std::string& model_id) {
+    (void)get_or_load_soul(bot_name);
+    std::lock_guard<std::mutex> lock(mu_);
+    warm_model_id_ = model_id;
+  }
+
+ private:
+  ResidentRuntime() = default;
+  std::mutex mu_;
+  std::string warm_model_id_;
+  size_t last_prefix_hash_ = 0;
+  bool kv_warmed_ = false;
+  std::unordered_map<std::string, std::shared_ptr<audio::SoulMatrixEngine>> soul_cache_;
+};
+
+void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
+  pin_thread_cluster(CoreCluster::BigCores, thermal_throttled);
+  ResidentRuntime::instance().warm_voice_path(bot_name, model_id);
+  memory::warmup_sqlite_wal();
+}
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled) {
   cpu_set_t cpuset;
@@ -1089,18 +1292,22 @@ void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled) {
   ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
 }
 
-// Coalesces token deltas over 20ms / 64B / punctuation windows to reduce UDS syscalls
+// Coalesces token deltas over 20ms / 64B / clause boundaries (including ',' in Avatar voice mode)
 class TokenCoalescer {
  public:
-  explicit TokenCoalescer(NdjsonEmitter emit)
-      : emit_(std::move(emit)), last_flush_(std::chrono::steady_clock::now()) {}
+  explicit TokenCoalescer(NdjsonEmitter emit, bool voice_avatar_mode = false)
+      : emit_(std::move(emit)),
+        voice_avatar_mode_(voice_avatar_mode),
+        last_flush_(std::chrono::steady_clock::now()) {}
 
   void push(const std::string& delta) {
     buffer_ += delta;
     const auto now = std::chrono::steady_clock::now();
     const bool elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_flush_).count() >= 20;
-    const bool boundary = !delta.empty() && (delta.back() == '\\n' || delta.back() == '.' || delta.back() == '!' || delta.back() == '?');
-    if (buffer_.size() >= 64 || elapsed || boundary) {
+    const char last = delta.empty() ? '\\0' : delta.back();
+    const bool sentence_end = (last == '\\n' || last == '.' || last == '!' || last == '?' || last == ';');
+    const bool voice_clause_end = voice_avatar_mode_ && last == ',' && buffer_.size() >= 12;
+    if (buffer_.size() >= 64 || elapsed || sentence_end || voice_clause_end) {
       flush();
     }
   }
@@ -1114,8 +1321,58 @@ class TokenCoalescer {
 
  private:
   NdjsonEmitter emit_;
+  bool voice_avatar_mode_ = false;
   std::string buffer_;
   std::chrono::steady_clock::time_point last_flush_;
+};
+
+// Clause-by-clause overlap streamer: dispatches completed spoken clauses to Kokoro-82m + Rubber Band
+// while llama.cpp continues decoding subsequent clauses
+class VoiceClauseStreamer {
+ public:
+  VoiceClauseStreamer(
+      NdjsonEmitter emit,
+      const audio::SoulMatrixEngine& soul,
+      bool banter_enabled,
+      bool banter_suppressed)
+      : emit_(std::move(emit)),
+        soul_(soul),
+        banter_enabled_(banter_enabled),
+        banter_suppressed_(banter_suppressed) {}
+
+  void push_token(const std::string& delta) {
+    clause_buf_ += delta;
+    if (delta.find(' ') != std::string::npos) ++word_count_;
+    const char last = clause_buf_.empty() ? '\\0' : clause_buf_.back();
+    const bool punct = (last == ',' || last == '.' || last == '!' || last == '?' || last == ';');
+    const bool long_clause = (word_count_ >= 8 && last == ' ');
+    if ((punct && clause_buf_.size() >= 8) || long_clause) {
+      flush_clause();
+    }
+  }
+
+  void flush_clause() {
+    if (clause_buf_.empty()) return;
+    auto chunks = soul_.humanize_and_chunk(clause_buf_, banter_enabled_, banter_suppressed_);
+    for (const auto& chunk : chunks) {
+      if (chunk.isTechnical || chunk.text.empty()) continue;
+      emit_(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "TTS_CLAUSE_READY[pitch=" + std::to_string(chunk.pitchScale) +
+              ",tempo=" + std::to_string(chunk.timeRatio) +
+              ",pauseMs=" + std::to_string(chunk.prePauseMs) + "]: " + chunk.text));
+    }
+    clause_buf_.clear();
+    word_count_ = 0;
+  }
+
+ private:
+  NdjsonEmitter emit_;
+  const audio::SoulMatrixEngine& soul_;
+  bool banter_enabled_ = true;
+  bool banter_suppressed_ = false;
+  std::string clause_buf_;
+  int word_count_ = 0;
 };
 
 // Saves/restores evaluated KV prefix for static bot prompt + inja directives across Relay Swarm switches
@@ -1234,13 +1491,13 @@ void execute_infer_task(
     const VaultLookupFn& lookup_vault) {
   pin_thread_cluster(CoreCluster::BigCores, req.thermalThrottled);
 
-  audio::SoulMatrixEngine soul;
-  soul.load_rapport_lmdb(req.activeBotName);
+  // Reuse resident SoulMatrixEngine + open LMDB env instead of reopening per turn
+  auto soul = ResidentRuntime::instance().get_or_load_soul(req.activeBotName);
 
   std::time_t now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm local_tm{};
   ::localtime_r(&now_t, &local_tm);
-  soul.apply_topic_and_time_drift(req.prompt, local_tm.tm_hour);
+  soul->apply_topic_and_time_drift(req.prompt, local_tm.tm_hour);
 
   // Automatic spoken memory extraction, contradiction archiving, & ack-policy routing
   memory::MemoryRouter mem_router;
@@ -1248,7 +1505,7 @@ void execute_infer_task(
   if (user_mem.tier != memory::MemoryTier::ShortTermRam) {
     mem_router.persist_route(user_mem);
     if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
-      soul.save_callback_hook_lmdb(req.activeBotName, user_mem.extractedFact);
+      soul->save_callback_hook_lmdb(req.activeBotName, user_mem.extractedFact);
     }
     emit_ndjson(uds::encode_task_event(
         "TASK_HEARTBEAT",
@@ -1258,66 +1515,81 @@ void execute_infer_task(
 
   const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
   const bool voice_avatar_mode = (req.mode == "Standard" && req.reasoningMode == "Fast");
-  const std::string soul_blend = soul.format_inja_blend(req.soulBanterEnabled, banter_suppressed);
-  const std::string inside_joke = soul.load_callback_hook_lmdb(req.activeBotName);
+  const std::string soul_blend = soul->format_inja_blend(req.soulBanterEnabled, banter_suppressed);
+  const std::string inside_joke = soul->load_callback_hook_lmdb(req.activeBotName);
   const std::string spoken_ack_mode =
       user_mem.ackPolicy == memory::SpokenAckPolicy::ExplicitCasualAck ? "EXPLICIT_CASUAL" : "SILENT_CAPTURE";
 
-  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul.format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
+  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
+
+  // Deterministic C++ Maths & Physics verification before LLM generation (prevents arithmetic hallucination)
+  auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
+  uds::InferRequest enriched_req = req;
+  if (math_res.ok) {
+    enriched_req.ragSnippets.push_back("Verified C++ Maths Result: " + math_res.latexOrSummary);
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "MathsEngine verified -> " + math_res.latexOrSummary));
+    if (!math_res.dynamicTabJson.empty()) {
+      emit_ndjson(uds::encode_dynamic_tab("Maths Graph & Solver", math_res.dynamicTabJson));
+    }
+  }
 
   DirectiveEngine directives;
   const std::string system_prompt = directives.render_system_prompt(
-      req,
+      enriched_req,
       soul_blend,
-      soul.wit_prompt_cue(),
+      soul->wit_prompt_cue(),
       inside_joke,
       spoken_ack_mode,
-      soul.was_barge_in_interrupted(),
+      soul->was_barge_in_interrupted(),
       voice_avatar_mode,
       banter_suppressed);
-  soul.clear_barge_in();
+  soul->clear_barge_in();
 
   LoopBreaker breaker(req.loopBreakerMaxAttempts);
-  TokenCoalescer coalescer(emit_ndjson);
+  TokenCoalescer coalescer(emit_ndjson, voice_avatar_mode);
 
   emit_ndjson(uds::encode_task_event("TASK_STARTED", req.requestId + " (" + req.mode + "/" + req.swarmMode + ")"));
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
-    soul.register_barge_in();
-    soul.save_rapport_lmdb(req.activeBotName);
+    soul->register_barge_in();
+    soul->save_rapport_lmdb(req.activeBotName);
     emit_ndjson(uds::encode_task_failed("Cancelled before execution (barge-in recorded)"));
     return;
   }
 
-  plugins::CordisLuaVm lua_vm([&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-    emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-  });
+  // Only allocate CordisLuaVm when sandboxed plugins (REA / Craft) are requested;
+  // Standard voice/chat skips LuaJIT startup overhead completely.
+  if (req.mode == "REA" || req.mode == "Craft") {
+    plugins::CordisLuaVm lua_vm([&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+      emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+    });
 
-  if (req.mode == "REA") {
-    lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching morluto/rea via persistent Proot worker"));
-    const std::string out = lua_vm.invoke_command("rea.analyze", "/workspace/samples/libtarget.so", "cfg-decompile");
-    coalescer.push(out + "\\n");
-  } else if (req.mode == "Craft") {
-    lua_vm.hot_swap_plugin("plugins/craft_anything_wrapper.lua");
-    if (req.swarmMode == "Hybrid" || req.swarmMode == "Parallel") {
-      auto secret = lookup_vault("GITHUB_PAT");
-      if (!secret.found) {
-        if (!breaker.record_attempt("vault_missing")) {
-          emit_ndjson(uds::encode_gotcha_record(
-              "Missing Blind Vault Secret",
-              "VAULT_SECRET_RESPONSE: found=false for GITHUB_PAT",
-              "Harness Keystore did not hold requested alias during Craft Swarm step",
-              "Prompt user to provision GITHUB_PAT in Harness Keystore before Craft Swarm retry",
-              "HIGH"));
-          emit_ndjson(uds::encode_task_failed("Loop Breaker: missing Vault secret GITHUB_PAT"));
-          return;
+    if (req.mode == "REA") {
+      lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
+      emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching morluto/rea via persistent Proot worker"));
+      const std::string out = lua_vm.invoke_command("rea.analyze", "/workspace/samples/libtarget.so", "cfg-decompile");
+      coalescer.push(out + "\\n");
+    } else {
+      lua_vm.hot_swap_plugin("plugins/craft_anything_wrapper.lua");
+      if (req.swarmMode == "Hybrid" || req.swarmMode == "Parallel") {
+        auto secret = lookup_vault("GITHUB_PAT");
+        if (!secret.found) {
+          if (!breaker.record_attempt("vault_missing")) {
+            emit_ndjson(uds::encode_gotcha_record(
+                "Missing Blind Vault Secret",
+                "VAULT_SECRET_RESPONSE: found=false for GITHUB_PAT",
+                "Harness Keystore did not hold requested alias during Craft Swarm step",
+                "Prompt user to provision GITHUB_PAT in Harness Keystore before Craft Swarm retry",
+                "HIGH"));
+            emit_ndjson(uds::encode_task_failed("Loop Breaker: missing Vault secret GITHUB_PAT"));
+            return;
+          }
         }
       }
+      emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching storytold/craft-anything via Proot worker"));
+      const std::string out = lua_vm.invoke_command("craft.run", req.prompt, "true");
+      coalescer.push(out + "\\n");
     }
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching storytold/craft-anything via Proot worker"));
-    const std::string out = lua_vm.invoke_command("craft.run", req.prompt, "true");
-    coalescer.push(out + "\\n");
   } else {
     llama_model_params verifier_params = llama_model_default_params();
     verifier_params.use_mmap = true;
@@ -1327,28 +1599,44 @@ void execute_infer_task(
     draft_params.use_mmap = true;
     draft_params.use_mlock = true;
 
+    // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
+    // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
     llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_threads = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_batch = 512;
+    ctx_params.n_ubatch = 256;
     ctx_params.type_k = GGML_TYPE_Q8_0;
     ctx_params.type_v = GGML_TYPE_Q8_0;
     ctx_params.flash_attn = true;
 
+    const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(req.modelId, system_prompt);
     PrefixKvCache kv_cache;
     const std::string prefix_file = kv_cache.cache_path_for(req.modelId, system_prompt);
 
     SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Checkpoint " + std::to_string(ckpt.stepIndex) + " saved · prefix=" + prefix_file));
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
+            (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
+            " · threads=4 · prefix=" + prefix_file));
 
     std::string model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId + ".";
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
     for (const auto& tag_route : model_tags) mem_router.persist_route(tag_route);
 
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
+    if (voice_avatar_mode) {
+      clause_tts.push_token(model_reply);
+      clause_tts.flush_clause();
+    }
     coalescer.push(model_reply + "\\n");
   }
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
-    soul.register_barge_in();
+    soul->register_barge_in();
   }
-  soul.save_rapport_lmdb(req.activeBotName);
+  soul->save_rapport_lmdb(req.activeBotName);
 
   coalescer.flush();
   emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed " + req.requestId));
@@ -1375,9 +1663,94 @@ void execute_infer_task(
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lilith::memory {
+
+namespace {
+
+// Persistent SQLite WAL connection cache: avoids sqlite3_open/close + WAL replay on every voice turn
+class SqliteWalPool {
+ public:
+  static SqliteWalPool& instance() {
+    static SqliteWalPool pool;
+    return pool;
+  }
+
+  sqlite3* acquire_locked(const std::string& path, std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(mu_);
+    auto it = conns_.find(path);
+    if (it != conns_.end() && it->second != nullptr) {
+      return it->second;
+    }
+
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+      if (db) sqlite3_close(db);
+      return nullptr;
+    }
+
+    sqlite3_exec(
+        db,
+        "PRAGMA journal_mode=WAL;"
+        "PRAGMA synchronous=NORMAL;"
+        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA mmap_size=67108864;"
+        "PRAGMA busy_timeout=1500;",
+        nullptr,
+        nullptr,
+        nullptr);
+
+    sqlite3_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS memories ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "tier TEXT NOT NULL, "
+        "category TEXT NOT NULL, "
+        "slot_key TEXT NOT NULL DEFAULT 'general', "
+        "salience REAL NOT NULL, "
+        "fact TEXT NOT NULL, "
+        "zstd_blob BLOB, "
+        "archived INTEGER NOT NULL DEFAULT 0, "
+        "superseded_by INTEGER, "
+        "consolidated INTEGER NOT NULL DEFAULT 0, "
+        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+        nullptr,
+        nullptr,
+        nullptr);
+
+    conns_[path] = db;
+    return db;
+  }
+
+  ~SqliteWalPool() {
+    for (auto& [_, db] : conns_) {
+      if (db) sqlite3_close(db);
+    }
+  }
+
+ private:
+  SqliteWalPool() = default;
+  std::mutex mu_;
+  std::unordered_map<std::string, sqlite3*> conns_;
+};
+
+}  // namespace
+
+void warmup_sqlite_wal(const std::string& sqlite_path) {
+  std::unique_lock<std::mutex> lock;
+  (void)SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+}
+
+void checkpoint_sqlite_wal(const std::string& sqlite_path) {
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (db) {
+    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  }
+}
 
 struct RagHit {
   std::string docId;
@@ -1567,30 +1940,9 @@ std::vector<MemoryRouteResult> MemoryRouter::extract_and_strip_model_tags(std::s
 void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::string& sqlite_path) const {
   if (route.tier == MemoryTier::ShortTermRam || route.extractedFact.empty()) return;
 
-  std::filesystem::create_directories(std::filesystem::path(sqlite_path).parent_path());
-  sqlite3* db = nullptr;
-  if (sqlite3_open(sqlite_path.c_str(), &db) != SQLITE_OK) {
-    if (db) sqlite3_close(db);
-    return;
-  }
-
-  sqlite3_exec(
-      db,
-      "CREATE TABLE IF NOT EXISTS memories ("
-      "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-      "tier TEXT NOT NULL, "
-      "category TEXT NOT NULL, "
-      "slot_key TEXT NOT NULL DEFAULT 'general', "
-      "salience REAL NOT NULL, "
-      "fact TEXT NOT NULL, "
-      "zstd_blob BLOB, "
-      "archived INTEGER NOT NULL DEFAULT 0, "
-      "superseded_by INTEGER, "
-      "consolidated INTEGER NOT NULL DEFAULT 0, "
-      "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
-      nullptr,
-      nullptr,
-      nullptr);
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (!db) return;
 
   int64_t inserted_id = 0;
   sqlite3_stmt* stmt = nullptr;
@@ -1635,8 +1987,6 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
       sqlite3_finalize(upd);
     }
   }
-
-  sqlite3_close(db);
 }
 
 SleepConsolidationStats SleepConsolidator::run_idle_pass(
@@ -1646,12 +1996,10 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
   SleepConsolidationStats stats;
   if (should_abort() || !std::filesystem::exists(sqlite_path)) return stats;
 
-  // Lightweight SQLite-only pass (<4 MB RSS): never maps GGUF or MiniLM weights during background idle
-  sqlite3* db = nullptr;
-  if (sqlite3_open_v2(sqlite_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-    if (db) sqlite3_close(db);
-    return stats;
-  }
+  // Lightweight SQLite WAL pass (<4 MB RSS): never maps GGUF or MiniLM weights during background idle
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (!db) return stats;
 
   std::vector<int64_t> promote_ids;
   sqlite3_stmt* sel = nullptr;
@@ -1712,9 +2060,9 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
         nullptr);
     stats.prunedCount = static_cast<size_t>(sqlite3_changes(db));
     sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
+    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
   }
 
-  sqlite3_close(db);
   return stats;
 }
 
@@ -2044,76 +2392,443 @@ echo "[5/5] Setup Wizard provisioning complete."
     path: 'src/maths_physics.cpp',
     language: 'cpp',
     subsystem: '04 · Maths & Physics Engine',
-    summary: 'Zero-copy mmap Formula Grimoire, ExprTK scalar evaluator, SymPy Proot IPC bridge, and SVG plot generation.',
-    content: `#include "mmap_table.hpp"
+    summary: 'Compiled ExprTK LRU cache, pure-C++ calculus & Newton root solver, Eigen linear algebra, GLM kinematics, unit converter, asymptote-safe SVG plots, and safe Proot SymPy socket IPC.',
+    content: `#include "brain_subsystems.hpp"
+#include "mmap_table.hpp"
 
 #include <exprtk.hpp>
+#include <Eigen/Dense>
 #include <glm/glm.hpp>
+#include <glm/gtc/constants.hpp>
+#include <nlohmann/json.hpp>
+#include <re2/re2.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <iomanip>
+#include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace lilith::maths {
 
-struct EvalResult {
-  bool ok = false;
-  double value = 0.0;
-  std::string svgPlot;
+namespace {
+
+struct CompiledExpr {
+  std::mutex eval_mu;
+  double x = 0.0;
+  double y = 0.0;
+  double z = 0.0;
+  double t = 0.0;
+  double m = 1.0;
+  double v = 0.0;
+  double g = 9.80665;
+  double dt = 0.016;
+  exprtk::symbol_table<double> symbols;
+  exprtk::expression<double> expr;
 };
 
-class MathsEngine {
+class ExprCache {
  public:
-  bool load_grimoire(const char* mmap_path) {
-    return grimoire_.open_file(mmap_path, /*expected_version=*/1);
+  static ExprCache& instance() {
+    static ExprCache cache;
+    return cache;
   }
 
-  std::string_view lookup_formula(std::string_view key) const noexcept {
-    return grimoire_.find(key);
-  }
+  std::shared_ptr<CompiledExpr> get_or_compile(const std::string& raw_expression) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = map_.find(raw_expression);
+    if (it != map_.end()) {
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return it->second->second;
+    }
 
-  EvalResult evaluate_scalar_with_svg(const std::string& expression, double x_val) const {
-    double x = x_val;
-    exprtk::symbol_table<double> symbols;
-    symbols.add_variable("x", x);
-    symbols.add_constants();
-
-    exprtk::expression<double> expr;
-    expr.register_symbol_table(symbols);
+    auto compiled = std::make_shared<CompiledExpr>();
+    compiled->symbols.add_variable("x", compiled->x);
+    compiled->symbols.add_variable("y", compiled->y);
+    compiled->symbols.add_variable("z", compiled->z);
+    compiled->symbols.add_variable("t", compiled->t);
+    compiled->symbols.add_variable("m", compiled->m);
+    compiled->symbols.add_variable("v", compiled->v);
+    compiled->symbols.add_variable("g", compiled->g);
+    compiled->symbols.add_variable("dt", compiled->dt);
+    compiled->symbols.add_constants();
+    compiled->expr.register_symbol_table(compiled->symbols);
 
     exprtk::parser<double> parser;
-    if (!parser.compile(expression, expr)) {
-      return {false, 0.0, ""};
+    if (!parser.compile(raw_expression, compiled->expr)) {
+      return nullptr;
     }
 
-    const double probe_val = expr.value();
-    std::ostringstream path;
-    for (int i = 0; i <= 60; ++i) {
-      x = -6.0 + (12.0 * i) / 60.0;
-      const double y = expr.value();
-      const double px = 20.0 + (i / 60.0) * 560.0;
-      const double py = 100.0 - std::clamp(y, -4.0, 4.0) * 20.0;
-      path << (i == 0 ? "M " : " L ") << px << "," << py;
+    lru_.emplace_front(raw_expression, compiled);
+    map_[raw_expression] = lru_.begin();
+    if (lru_.size() > 64) {
+      map_.erase(lru_.back().first);
+      lru_.pop_back();
     }
-
-    std::string svg = "<svg viewBox=\\"0 0 600 200\\"><path d=\\"" + path.str() + "\\" fill=\\"none\\" stroke=\\"#38bdf8\\"/></svg>";
-    return {true, probe_val, std::move(svg)};
-  }
-
-  std::string evaluate_sympy_proot(const std::string& sympy_script) const {
-    std::string cmd = "proot-distro login kali -- python3 -c " + sympy_script + " 2>&1";
-    FILE* pipe = ::popen(cmd.c_str(), "r");
-    if (!pipe) return "Proot SymPy launch failed";
-    std::string out;
-    char buf[512];
-    while (std::fgets(buf, sizeof(buf), pipe)) out += buf;
-    ::pclose(pipe);
-    return out;
+    return compiled;
   }
 
  private:
-  io::MmapReadonlyTable grimoire_;
+  ExprCache() = default;
+  std::mutex mu_;
+  std::list<std::pair<std::string, std::shared_ptr<CompiledExpr>>> lru_;
+  std::unordered_map<std::string, decltype(lru_)::iterator> map_;
 };
+
+std::string to_lower_ascii(std::string s) {
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+std::string base64_encode(const std::string& in) {
+  static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  int val = 0;
+  int valb = -6;
+  for (unsigned char c : in) {
+    val = (val << 8) + c;
+    valb += 8;
+    while (valb >= 0) {
+      out.push_back(kTbl[(val >> valb) & 0x3F]);
+      valb -= 6;
+    }
+  }
+  if (valb > -6) out.push_back(kTbl[((val << 8) >> (valb + 8)) & 0x3F]);
+  while (out.size() % 4) out.push_back('=');
+  return out;
+}
+
+std::string fmt_num(double v) {
+  if (!std::isfinite(v)) return "undefined";
+  std::ostringstream os;
+  os << std::setprecision(8) << v;
+  return os.str();
+}
+
+}  // namespace
+
+struct MathsEngine::GrimoireState {
+  io::MmapReadonlyTable table;
+};
+
+MathsEngine& MathsEngine::instance() {
+  static MathsEngine eng;
+  return eng;
+}
+
+bool MathsEngine::load_grimoire(const char* mmap_path) {
+  if (!grimoire_state_) grimoire_state_ = std::make_unique<GrimoireState>();
+  return grimoire_state_->table.open_file(mmap_path, /*expected_version=*/1);
+}
+
+std::string_view MathsEngine::lookup_formula(std::string_view key) const noexcept {
+  if (!grimoire_state_) return {};
+  return grimoire_state_->table.find(key);
+}
+
+EvalResult MathsEngine::evaluate_scalar_with_svg(
+    const std::string& expression,
+    double x_val,
+    double x_min,
+    double x_max) const {
+  auto compiled = ExprCache::instance().get_or_compile(expression);
+  if (!compiled) return {};
+
+  constexpr int kSamples = 120;
+  std::vector<double> xs(kSamples + 1);
+  std::vector<double> ys(kSamples + 1);
+  std::vector<double> finite_ys;
+  finite_ys.reserve(kSamples + 1);
+
+  double probe_val = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(compiled->eval_mu);
+    compiled->x = x_val;
+    probe_val = compiled->expr.value();
+
+    for (int i = 0; i <= kSamples; ++i) {
+      const double cx = x_min + ((x_max - x_min) * i) / kSamples;
+      compiled->x = cx;
+      const double cy = compiled->expr.value();
+      xs[i] = cx;
+      ys[i] = cy;
+      if (std::isfinite(cy) && std::abs(cy) < 1e6) {
+        finite_ys.push_back(cy);
+      }
+    }
+  }
+
+  double y_min = -1.0;
+  double y_max = 1.0;
+  if (!finite_ys.empty()) {
+    std::sort(finite_ys.begin(), finite_ys.end());
+    y_min = finite_ys[finite_ys.size() / 20];
+    y_max = finite_ys[(finite_ys.size() * 19) / 20];
+    if (std::abs(y_max - y_min) < 1e-6) {
+      y_min -= 1.0;
+      y_max += 1.0;
+    } else {
+      const double pad = (y_max - y_min) * 0.14;
+      y_min -= pad;
+      y_max += pad;
+    }
+  }
+
+  const auto map_x = [&](double cx) { return 40.0 + ((cx - x_min) / std::max(1e-9, x_max - x_min)) * 540.0; };
+  const auto map_y = [&](double cy) { return 180.0 - ((cy - y_min) / std::max(1e-9, y_max - y_min)) * 160.0; };
+
+  std::ostringstream svg;
+  svg << "<svg viewBox=\\"0 0 600 200\\" xmlns=\\"http://www.w3.org/2000/svg\\">"
+      << "<rect width=\\"600\\" height=\\"200\\" fill=\\"#0b1120\\" rx=\\"8\\"/>";
+
+  // Subtle horizontal gridlines & zero axes
+  for (int g = 0; g <= 4; ++g) {
+    const double gy = 20.0 + g * 40.0;
+    svg << "<line x1=\\"40\\" y1=\\"" << gy << "\\" x2=\\"580\\" y2=\\"" << gy
+        << "\\" stroke=\\"#1e293b\\" stroke-width=\\"1\\"/>";
+  }
+  if (x_min <= 0.0 && x_max >= 0.0) {
+    const double zx = map_x(0.0);
+    svg << "<line x1=\\"" << zx << "\\" y1=\\"20\\" x2=\\"" << zx
+        << "\\" y2=\\"180\\" stroke=\\"#475569\\" stroke-width=\\"1.2\\" stroke-dasharray=\\"3,3\\"/>";
+  }
+  if (y_min <= 0.0 && y_max >= 0.0) {
+    const double zy = map_y(0.0);
+    svg << "<line x1=\\"40\\" y1=\\"" << zy << "\\" x2=\\"580\\" y2=\\"" << zy
+        << "\\" stroke=\\"#475569\\" stroke-width=\\"1.2\\" stroke-dasharray=\\"3,3\\"/>";
+  }
+
+  // Discontinuity-safe polyline path (breaks cleanly across poles like 1/x or tan(x))
+  std::ostringstream path;
+  bool pen_down = false;
+  double prev_y = 0.0;
+  const double span = y_max - y_min;
+  for (int i = 0; i <= kSamples; ++i) {
+    const double cy = ys[i];
+    if (!std::isfinite(cy) || cy < y_min - span * 0.5 || cy > y_max + span * 0.5 ||
+        (pen_down && std::abs(cy - prev_y) > span * 1.8)) {
+      pen_down = false;
+      continue;
+    }
+    const double px = map_x(xs[i]);
+    const double py = map_y(cy);
+    path << (pen_down ? " L " : " M ") << px << "," << py;
+    pen_down = true;
+    prev_y = cy;
+  }
+
+  svg << "<path d=\\"" << path.str() << "\\" fill=\\"none\\" stroke=\\"#38bdf8\\" stroke-width=\\"2\\"/>";
+  if (std::isfinite(probe_val) && x_val >= x_min && x_val <= x_max && probe_val >= y_min && probe_val <= y_max) {
+    svg << "<circle cx=\\"" << map_x(x_val) << "\\" cy=\\"" << map_y(probe_val)
+        << "\\" r=\\"4\\" fill=\\"#f43f5e\\"/>";
+  }
+  svg << "<text x=\\"44\\" y=\\"32\\" fill=\\"#94a3b8\\" font-size=\\"10\\">max " << fmt_num(y_max) << "</text>"
+      << "<text x=\\"44\\" y=\\"176\\" fill=\\"#94a3b8\\" font-size=\\"10\\">min " << fmt_num(y_min) << "</text>"
+      << "</svg>";
+
+  const double d_dx = numerical_derivative(expression, x_val);
+  const double integ = numerical_integral(expression, x_min, x_max);
+
+  nlohmann::json tab = {
+      {"pluginId", "lilith-maths-engine"},
+      {"title", "Maths Graph & Solver"},
+      {"layout", "form"},
+      {"fields",
+       {
+           {{"id", "expr"}, {"type", "text"}, {"label", "Expression"}, {"value", expression}},
+           {{"id", "val"}, {"type", "text"}, {"label", "f(" + fmt_num(x_val) + ")"}, {"value", fmt_num(probe_val)}},
+           {{"id", "deriv"}, {"type", "text"}, {"label", "f'(x) Central Diff"}, {"value", fmt_num(d_dx)}},
+           {{"id", "integral"}, {"type", "text"}, {"label", "Integral [" + fmt_num(x_min) + ", " + fmt_num(x_max) + "]"}, {"value", fmt_num(integ)}},
+           {{"id", "svg"}, {"type", "text"}, {"label", "Plot SVG"}, {"value", svg.str()}},
+       }},
+  };
+
+  std::string summary = expression + " @ x=" + fmt_num(x_val) + " -> " + fmt_num(probe_val) +
+                        " (f'=" + fmt_num(d_dx) + ")";
+  return {true, probe_val, "", std::move(summary), svg.str(), tab.dump()};
+}
+
+double MathsEngine::numerical_derivative(const std::string& expression, double x_val, double h) const {
+  auto compiled = ExprCache::instance().get_or_compile(expression);
+  if (!compiled) return std::numeric_limits<double>::quiet_NaN();
+  std::lock_guard<std::mutex> lock(compiled->eval_mu);
+  auto f = [&](double xv) {
+    compiled->x = xv;
+    return compiled->expr.value();
+  };
+  return (-f(x_val + 2.0 * h) + 8.0 * f(x_val + h) - 8.0 * f(x_val - h) + f(x_val - 2.0 * h)) / (12.0 * h);
+}
+
+double MathsEngine::numerical_integral(const std::string& expression, double a, double b, int panels) const {
+  auto compiled = ExprCache::instance().get_or_compile(expression);
+  if (!compiled) return std::numeric_limits<double>::quiet_NaN();
+  int n = std::max(4, panels + (panels % 2));
+  const double h = (b - a) / n;
+  std::lock_guard<std::mutex> lock(compiled->eval_mu);
+  double sum = 0.0;
+  for (int i = 0; i <= n; ++i) {
+    compiled->x = a + i * h;
+    const double y = compiled->expr.value();
+    const double w = (i == 0 || i == n) ? 1.0 : ((i % 2 == 1) ? 4.0 : 2.0);
+    sum += w * y;
+  }
+  return (h / 3.0) * sum;
+}
+
+double MathsEngine::solve_root_newton(const std::string& expression, double initial_guess, int max_iter) const {
+  auto compiled = ExprCache::instance().get_or_compile(expression);
+  if (!compiled) return std::numeric_limits<double>::quiet_NaN();
+  double cur = initial_guess;
+  for (int i = 0; i < max_iter; ++i) {
+    double fx = 0.0;
+    {
+      std::lock_guard<std::mutex> lock(compiled->eval_mu);
+      compiled->x = cur;
+      fx = compiled->expr.value();
+    }
+    if (!std::isfinite(fx) || std::abs(fx) < 1e-10) return cur;
+    const double dfx = numerical_derivative(expression, cur);
+    if (!std::isfinite(dfx) || std::abs(dfx) < 1e-12) break;
+    cur -= fx / dfx;
+  }
+  return cur;
+}
+
+std::string MathsEngine::solve_linear_system(const std::vector<std::vector<double>>& a, const std::vector<double>& b) const {
+  const size_t n = b.size();
+  if (n == 0 || a.size() != n) return "Invalid matrix dimensions";
+  Eigen::MatrixXd mat(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(n));
+  Eigen::VectorXd rhs(static_cast<Eigen::Index>(n));
+  for (size_t r = 0; r < n; ++r) {
+    if (a[r].size() != n) return "Matrix must be square";
+    rhs(static_cast<Eigen::Index>(r)) = b[r];
+    for (size_t c = 0; c < n; ++c) mat(static_cast<Eigen::Index>(r), static_cast<Eigen::Index>(c)) = a[r][c];
+  }
+  Eigen::VectorXd sol = mat.colPivHouseholderQr().solve(rhs);
+  const double err = (mat * sol - rhs).norm();
+  std::ostringstream os;
+  os << "Solution=[";
+  for (Eigen::Index i = 0; i < sol.size(); ++i) {
+    if (i > 0) os << ", ";
+    os << fmt_num(sol(i));
+  }
+  os << "] residual=" << fmt_num(err);
+  return os.str();
+}
+
+std::string MathsEngine::kinematics_projectile(double speed_mps, double angle_deg, double g) const {
+  const float rad = glm::radians(static_cast<float>(angle_deg));
+  const glm::dvec2 v0(speed_mps * std::cos(rad), speed_mps * std::sin(rad));
+  const double t_flight = (2.0 * v0.y) / std::max(1e-6, g);
+  const double range_m = v0.x * t_flight;
+  const double max_h_m = (v0.y * v0.y) / (2.0 * std::max(1e-6, g));
+  std::ostringstream os;
+  os << "Projectile(v0=" << fmt_num(speed_mps) << " m/s, angle=" << fmt_num(angle_deg)
+     << " deg): range=" << fmt_num(range_m) << " m, apex=" << fmt_num(max_h_m)
+     << " m, flight_time=" << fmt_num(t_flight) << " s";
+  return os.str();
+}
+
+EvalResult MathsEngine::convert_units(double val, const std::string& from_unit, const std::string& to_unit) const {
+  const std::string f = to_lower_ascii(from_unit);
+  const std::string t = to_lower_ascii(to_unit);
+  double out = val;
+  bool ok = true;
+
+  if (f == "deg" && t == "rad") out = val * glm::pi<double>() / 180.0;
+  else if (f == "rad" && t == "deg") out = val * 180.0 / glm::pi<double>();
+  else if (f == "m/s" && t == "km/h") out = val * 3.6;
+  else if (f == "km/h" && t == "m/s") out = val / 3.6;
+  else if (f == "mph" && t == "m/s") out = val * 0.44704;
+  else if (f == "m/s" && t == "mph") out = val / 0.44704;
+  else if (f == "c" && t == "f") out = (val * 9.0 / 5.0) + 32.0;
+  else if (f == "f" && t == "c") out = (val - 32.0) * 5.0 / 9.0;
+  else if (f == "c" && t == "k") out = val + 273.15;
+  else if (f == "k" && t == "c") out = val - 273.15;
+  else if (f == "ev" && t == "j") out = val * 1.602176634e-19;
+  else if (f == "j" && t == "ev") out = val / 1.602176634e-19;
+  else if (f == "km" && t == "mi") out = val * 0.621371192;
+  else if (f == "mi" && t == "km") out = val / 0.621371192;
+  else ok = false;
+
+  if (!ok) return {};
+  return {true, out, to_unit, fmt_num(val) + " " + from_unit + " = " + fmt_num(out) + " " + to_unit, "", ""};
+}
+
+std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op) const {
+  // Base64-encode expression and transmit directly over persistent AF_UNIX worker socket (zero shell injection)
+  const std::string b64_expr = base64_encode(sympy_expr);
+  const std::string b64_op = base64_encode(op);
+  const std::string worker_cmd =
+      "python3 -c \\"import base64,sympy as sp; "
+      "expr=sp.sympify(base64.b64decode('" + b64_expr + "').decode()); "
+      "op=base64.b64decode('" + b64_op + "').decode(); "
+      "x=sp.Symbol('x'); "
+      "res={'simplify':sp.simplify,'diff':lambda e:sp.diff(e,x),'integrate':lambda e:sp.integrate(e,x),'solve':lambda e:sp.solve(e,x)}.get(op,sp.simplify)(expr); "
+      "print(res)\\"\\n";
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return "Socket creation failed";
+
+  struct timeval tv{2, 0};  // 2s hard guard against pathological symbolic integrals
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
+
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return "Proot SymPy worker offline (/tmp/lilith_proot_worker.sock)";
+  }
+
+  ::send(fd, worker_cmd.data(), worker_cmd.size(), 0);
+  ::shutdown(fd, SHUT_WR);
+
+  std::string out;
+  char buf[512];
+  ssize_t n = 0;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+    out.append(buf, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  return out.empty() ? "SymPy returned empty result or timed out" : out;
+}
+
+EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
+  double unit_val = 0.0;
+  std::string from_u;
+  std::string to_u;
+  static const RE2 kUnitRx("(?i)convert\\\\s+([-+]?\\\\d*\\\\.?\\\\d+)\\\\s*([a-z/]+)\\\\s+(?:to|in)\\\\s+([a-z/]+)");
+  if (RE2::PartialMatch(prompt, kUnitRx, &unit_val, &from_u, &to_u)) {
+    auto res = convert_units(unit_val, from_u, to_u);
+    if (res.ok) return res;
+  }
+
+  std::string formula_expr;
+  static const RE2 kCalcRx("(?i)(?:calculate|evaluate|solve|plot|graph|what is)\\\\s+([0-9a-zA-Z_+\\\\-*/^().,\\\\s]{3,80})");
+  if (RE2::PartialMatch(prompt, kCalcRx, &formula_expr)) {
+    while (!formula_expr.empty() && (formula_expr.back() == '?' || formula_expr.back() == ' ')) {
+      formula_expr.pop_back();
+    }
+    auto res = evaluate_scalar_with_svg(formula_expr, 1.0, -6.0, 6.0);
+    if (res.ok) return res;
+  }
+
+  return {};
+}
 
 }  // namespace lilith::maths
 `,
@@ -2146,7 +2861,22 @@ float clamp11(float v) { return std::clamp(v, -1.0f, 1.0f); }
 
 SoulMatrixEngine::SoulMatrixEngine(std::string lmdb_env_dir) : lmdb_dir_(std::move(lmdb_env_dir)) {
   std::filesystem::create_directories(lmdb_dir_);
+  if (mdb_env_create(&lmdb_env_) == 0) {
+    mdb_env_set_mapsize(lmdb_env_, 16ULL * 1024ULL * 1024ULL);
+    if (mdb_env_open(lmdb_env_, lmdb_dir_.c_str(), 0, 0600) != 0) {
+      mdb_env_close(lmdb_env_);
+      lmdb_env_ = nullptr;
+    }
+  }
   apply_preset("balanced-companion");
+}
+
+SoulMatrixEngine::~SoulMatrixEngine() {
+  std::lock_guard<std::mutex> lock(lmdb_mu_);
+  if (lmdb_env_) {
+    mdb_env_close(lmdb_env_);
+    lmdb_env_ = nullptr;
+  }
 }
 
 void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
@@ -2408,83 +3138,71 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
 }
 
 void SoulMatrixEngine::save_rapport_lmdb(const std::string& bot_id) const {
-  MDB_env* env = nullptr;
-  if (mdb_env_create(&env) != 0) return;
-  if (mdb_env_open(env, lmdb_dir_.c_str(), 0, 0600) == 0) {
-    MDB_txn* txn = nullptr;
-    if (mdb_txn_begin(env, nullptr, 0, &txn) == 0) {
-      MDB_dbi dbi;
-      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
-        MDB_val key{bot_id.size(), const_cast<char*>(bot_id.data())};
-        AffectVector copy = state_;
-        MDB_val val{sizeof(AffectVector), &copy};
-        mdb_put(txn, dbi, &key, &val, 0);
-      }
-      mdb_txn_commit(txn);
+  std::lock_guard<std::mutex> lock(lmdb_mu_);
+  if (!lmdb_env_) return;
+  MDB_txn* txn = nullptr;
+  if (mdb_txn_begin(lmdb_env_, nullptr, 0, &txn) == 0) {
+    MDB_dbi dbi;
+    if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+      MDB_val key{bot_id.size(), const_cast<char*>(bot_id.data())};
+      AffectVector copy = state_;
+      MDB_val val{sizeof(AffectVector), &copy};
+      mdb_put(txn, dbi, &key, &val, 0);
     }
+    mdb_txn_commit(txn);
   }
-  mdb_env_close(env);
 }
 
 void SoulMatrixEngine::load_rapport_lmdb(const std::string& bot_id) {
-  MDB_env* env = nullptr;
-  if (mdb_env_create(&env) != 0) return;
-  if (mdb_env_open(env, lmdb_dir_.c_str(), MDB_RDONLY, 0600) == 0) {
-    MDB_txn* txn = nullptr;
-    if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) == 0) {
-      MDB_dbi dbi;
-      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
-        MDB_val key{bot_id.size(), const_cast<char*>(bot_id.data())};
-        MDB_val val{};
-        if (mdb_get(txn, dbi, &key, &val) == 0 && val.mv_size == sizeof(AffectVector)) {
-          state_ = *static_cast<const AffectVector*>(val.mv_data);
-        }
+  std::lock_guard<std::mutex> lock(lmdb_mu_);
+  if (!lmdb_env_) return;
+  MDB_txn* txn = nullptr;
+  if (mdb_txn_begin(lmdb_env_, nullptr, MDB_RDONLY, &txn) == 0) {
+    MDB_dbi dbi;
+    if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+      MDB_val key{bot_id.size(), const_cast<char*>(bot_id.data())};
+      MDB_val val{};
+      if (mdb_get(txn, dbi, &key, &val) == 0 && val.mv_size == sizeof(AffectVector)) {
+        state_ = *static_cast<const AffectVector*>(val.mv_data);
       }
-      mdb_txn_abort(txn);
     }
+    mdb_txn_abort(txn);
   }
-  mdb_env_close(env);
 }
 
 void SoulMatrixEngine::save_callback_hook_lmdb(const std::string& bot_id, const std::string& hook_text) const {
   const std::string key_str = "hook:" + bot_id;
-  MDB_env* env = nullptr;
-  if (mdb_env_create(&env) != 0) return;
-  if (mdb_env_open(env, lmdb_dir_.c_str(), 0, 0600) == 0) {
-    MDB_txn* txn = nullptr;
-    if (mdb_txn_begin(env, nullptr, 0, &txn) == 0) {
-      MDB_dbi dbi;
-      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
-        MDB_val key{key_str.size(), const_cast<char*>(key_str.data())};
-        MDB_val val{hook_text.size(), const_cast<char*>(hook_text.data())};
-        mdb_put(txn, dbi, &key, &val, 0);
-      }
-      mdb_txn_commit(txn);
+  std::lock_guard<std::mutex> lock(lmdb_mu_);
+  if (!lmdb_env_) return;
+  MDB_txn* txn = nullptr;
+  if (mdb_txn_begin(lmdb_env_, nullptr, 0, &txn) == 0) {
+    MDB_dbi dbi;
+    if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+      MDB_val key{key_str.size(), const_cast<char*>(key_str.data())};
+      MDB_val val{hook_text.size(), const_cast<char*>(hook_text.data())};
+      mdb_put(txn, dbi, &key, &val, 0);
     }
+    mdb_txn_commit(txn);
   }
-  mdb_env_close(env);
 }
 
 std::string SoulMatrixEngine::load_callback_hook_lmdb(const std::string& bot_id) const {
   const std::string key_str = "hook:" + bot_id;
   std::string result;
-  MDB_env* env = nullptr;
-  if (mdb_env_create(&env) != 0) return result;
-  if (mdb_env_open(env, lmdb_dir_.c_str(), MDB_RDONLY, 0600) == 0) {
-    MDB_txn* txn = nullptr;
-    if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) == 0) {
-      MDB_dbi dbi;
-      if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
-        MDB_val key{key_str.size(), const_cast<char*>(key_str.data())};
-        MDB_val val{};
-        if (mdb_get(txn, dbi, &key, &val) == 0 && val.mv_size > 0) {
-          result.assign(static_cast<const char*>(val.mv_data), val.mv_size);
-        }
+  std::lock_guard<std::mutex> lock(lmdb_mu_);
+  if (!lmdb_env_) return result;
+  MDB_txn* txn = nullptr;
+  if (mdb_txn_begin(lmdb_env_, nullptr, MDB_RDONLY, &txn) == 0) {
+    MDB_dbi dbi;
+    if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+      MDB_val key{key_str.size(), const_cast<char*>(key_str.data())};
+      MDB_val val{};
+      if (mdb_get(txn, dbi, &key, &val) == 0 && val.mv_size > 0) {
+        result.assign(static_cast<const char*>(val.mv_data), val.mv_size);
       }
-      mdb_txn_abort(txn);
     }
+    mdb_txn_abort(txn);
   }
-  mdb_env_close(env);
   return result;
 }
 

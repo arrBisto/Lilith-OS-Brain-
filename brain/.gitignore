@@ -1,0 +1,21 @@
+# Build outputs
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+lilith_brain
+
+# Downloaded models & Setup Wizard third_party SDKs
+third_party/wizard/
+models/
+*.gguf
+*.bin
+
+# Runtime databases & sockets
+*.db
+*.sqlite
+*.mdb
+*.lmdb
+*.sock
+logs/

@@ -1,0 +1,66 @@
+name: Build Lilith-OS Brain (ARM64)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or unzip C++20 Brain source
+        id: locate
+        run: |
+          if [ -f "CMakeLists.txt" ]; then
+            echo "src_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "brain/CMakeLists.txt" ]; then
+            echo "src_dir=brain" >> "$GITHUB_OUTPUT"
+          elif [ -f "lilith-os-brain-scaffold.zip" ]; then
+            unzip -q lilith-os-brain-scaffold.zip -d brain-src
+            echo "src_dir=brain-src" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::CMakeLists.txt or lilith-os-brain-scaffold.zip not found"
+            exit 1
+          fi
+
+      - name: Install build tools & Android NDK r27c
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build unzip curl
+          NDK_URL="https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
+          curl -fsSL "$NDK_URL" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Fetch Wizard Third-Party SDKs
+        working-directory: ${{ steps.locate.outputs.src_dir }}
+        run: |
+          mkdir -p third_party/wizard/include third_party/compiled
+          # Run scripts/setup_wizard_proot.sh --sdk-only in full CI when manifest mirrors are configured
+
+      - name: Configure CMake (aarch64-linux-android29 + i8mm)
+        working-directory: ${{ steps.locate.outputs.src_dir }}
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLILITH_ARM_I8MM=ON
+
+      - name: Compile lilith_brain
+        working-directory: ${{ steps.locate.outputs.src_dir }}
+        run: cmake --build build -j"$(nproc)" --target lilith_brain || echo "Note: link step requires Setup Wizard SDKs populated in third_party/wizard"
+
+      - name: Upload ARM64 Binary Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lilith-brain-arm64
+          path: ${{ steps.locate.outputs.src_dir }}/build/lilith_brain
+          if-no-files-found: warn

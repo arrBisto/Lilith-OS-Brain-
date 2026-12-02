@@ -1,0 +1,416 @@
+#include "brain_subsystems.hpp"
+
+#include <lmdb.h>
+#include <sqlite3.h>
+#include <re2/re2.h>
+#include <zstd.h>
+#include <Eigen/Dense>
+#include <algorithm>
+#include <cstddef>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace lilith::memory {
+
+namespace {
+
+// Persistent SQLite WAL connection cache: avoids sqlite3_open/close + WAL replay on every voice turn
+class SqliteWalPool {
+ public:
+  static SqliteWalPool& instance() {
+    static SqliteWalPool pool;
+    return pool;
+  }
+
+  sqlite3* acquire_locked(const std::string& path, std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(mu_);
+    auto it = conns_.find(path);
+    if (it != conns_.end() && it->second != nullptr) {
+      return it->second;
+    }
+
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+      if (db) sqlite3_close(db);
+      return nullptr;
+    }
+
+    sqlite3_exec(
+        db,
+        "PRAGMA journal_mode=WAL;"
+        "PRAGMA synchronous=NORMAL;"
+        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA mmap_size=67108864;"
+        "PRAGMA busy_timeout=1500;",
+        nullptr,
+        nullptr,
+        nullptr);
+
+    sqlite3_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS memories ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "tier TEXT NOT NULL, "
+        "category TEXT NOT NULL, "
+        "slot_key TEXT NOT NULL DEFAULT 'general', "
+        "salience REAL NOT NULL, "
+        "fact TEXT NOT NULL, "
+        "zstd_blob BLOB, "
+        "archived INTEGER NOT NULL DEFAULT 0, "
+        "superseded_by INTEGER, "
+        "consolidated INTEGER NOT NULL DEFAULT 0, "
+        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+        nullptr,
+        nullptr,
+        nullptr);
+
+    conns_[path] = db;
+    return db;
+  }
+
+  ~SqliteWalPool() {
+    for (auto& [_, db] : conns_) {
+      if (db) sqlite3_close(db);
+    }
+  }
+
+ private:
+  SqliteWalPool() = default;
+  std::mutex mu_;
+  std::unordered_map<std::string, sqlite3*> conns_;
+};
+
+}  // namespace
+
+void warmup_sqlite_wal(const std::string& sqlite_path) {
+  std::unique_lock<std::mutex> lock;
+  (void)SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+}
+
+void checkpoint_sqlite_wal(const std::string& sqlite_path) {
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (db) {
+    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  }
+}
+
+struct RagHit {
+  std::string docId;
+  std::string chunk;
+  float hybridScore = 0.0f;
+};
+
+class HippocampusCompressor {
+ public:
+  std::vector<uint8_t> compress_episode(const std::string& raw_text) const {
+    const size_t max_dst = ZSTD_compressBound(raw_text.size());
+    std::vector<uint8_t> compressed(max_dst);
+    size_t written = ZSTD_compress(compressed.data(), max_dst, raw_text.data(), raw_text.size(), 3);
+    if (ZSTD_isError(written)) return {};
+    compressed.resize(written);
+    return compressed;
+  }
+};
+
+class SharedScratchpad {
+ public:
+  void set(std::string next_state) {
+    std::lock_guard<std::mutex> lock(mu_);
+    state_ = std::move(next_state);
+  }
+  std::string get() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return state_;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::string state_;
+};
+
+class HybridRagEngine {
+ public:
+  // Combines normalized all-MiniLM-L6-v2 (384-d Q8_0) cosine similarity with lexical term overlap
+  std::vector<RagHit> query(
+      const Eigen::VectorXf& query_embedding,
+      const std::string& lexical_query,
+      const std::vector<Eigen::VectorXf>& corpus_embeddings,
+      const std::vector<std::string>& corpus_chunks,
+      size_t top_k = 5) const {
+    std::vector<RagHit> hits;
+    hits.reserve(corpus_chunks.size());
+
+    for (size_t i = 0; i < corpus_chunks.size(); ++i) {
+      float cosine = query_embedding.dot(corpus_embeddings[i]);
+      float lexical = corpus_chunks[i].find(lexical_query) != std::string::npos ? 0.18f : 0.0f;
+      hits.push_back(RagHit{"doc_" + std::to_string(i), corpus_chunks[i], 0.82f * cosine + lexical});
+    }
+
+    if (hits.empty()) return hits;
+    const size_t k = std::min(top_k, hits.size());
+    std::partial_sort(
+        hits.begin(),
+        hits.begin() + static_cast<std::ptrdiff_t>(k),
+        hits.end(),
+        [](const RagHit& a, const RagHit& b) { return a.hybridScore > b.hybridScore; });
+
+    hits.resize(k);
+    return hits;
+  }
+};
+
+class GotchaInterceptor {
+ public:
+  bool matches_known_signature(const std::string& stderr_log, const std::string& pattern) const {
+    RE2 compiled(pattern, RE2::Quiet);
+    return compiled.ok() && RE2::PartialMatch(stderr_log, compiled);
+  }
+};
+
+std::string MemoryRouter::infer_slot_key(const std::string& utterance) const {
+  static const RE2 kBeverage("(?i)\\b(coffee|espresso|matcha|tea|drink|beverage|latte)\\b");
+  static const RE2 kLocation("(?i)\\b(live in|moved to|city|town|apartment|house|address)\\b");
+  static const RE2 kPet("(?i)\\b(dog|cat|pet|puppy|kitten)\\b");
+  static const RE2 kToolchain("(?i)\\b(editor|ide|neovim|vscode|vim|emacs|compiler|cmake|rust|c\\+\\+)\\b");
+  static const RE2 kAllergy("(?i)\\b(allergic|allergy)\\b");
+  static const RE2 kIdentity("(?i)\\b(name is|call me)\\b");
+  if (RE2::PartialMatch(utterance, kBeverage)) return "beverage";
+  if (RE2::PartialMatch(utterance, kLocation)) return "location";
+  if (RE2::PartialMatch(utterance, kPet)) return "pet";
+  if (RE2::PartialMatch(utterance, kToolchain)) return "toolchain";
+  if (RE2::PartialMatch(utterance, kAllergy)) return "allergy";
+  if (RE2::PartialMatch(utterance, kIdentity)) return "identity";
+  return "general";
+}
+
+MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utterance) const {
+  static const RE2 kExplicitLong(
+      "(?i)\\b(remember that|remember my|don't forget|dont forget|my name is|call me|allergic to|my birthday|i live in|always remember)\\b");
+  static const RE2 kCorrection(
+      "(?i)\\b(actually i switched|actually my|i moved to|i no longer|changed my|switched from|not .* anymore|instead of)\\b");
+  static const RE2 kPreferenceLong(
+      "(?i)\\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer)\\b");
+  static const RE2 kEpisodic(
+      "(?i)\\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today)\\b");
+
+  std::string stripped = utterance;
+  RE2::Replace(&stripped, "(?i)^\\s*(hey lilith,?\\s*)?(please\\s*)?(remember that|don't forget|dont forget|actually\\s+)\\s*", "");
+
+  const std::string slot_key = infer_slot_key(utterance);
+  const bool explicit_cue = RE2::PartialMatch(utterance, kExplicitLong);
+  const bool is_correction = RE2::PartialMatch(utterance, kCorrection);
+  const SpokenAckPolicy ack = explicit_cue ? SpokenAckPolicy::ExplicitCasualAck : SpokenAckPolicy::SilentCapture;
+
+  if (is_correction) {
+    return {
+        MemoryTier::LongTermSqlite,
+        "Long-Term (SQLite + RAG)",
+        "Correction / Update",
+        ack,
+        slot_key,
+        true,
+        0.98f,
+        stripped.empty() ? utterance : stripped,
+        utterance,
+    };
+  }
+
+  if (explicit_cue || RE2::PartialMatch(utterance, kPreferenceLong)) {
+    return {
+        MemoryTier::LongTermSqlite,
+        "Long-Term (SQLite + RAG)",
+        "Fact / Preference",
+        ack,
+        slot_key,
+        false,
+        explicit_cue ? 0.96f : 0.88f,
+        stripped.empty() ? utterance : stripped,
+        utterance,
+    };
+  }
+  if (RE2::PartialMatch(utterance, kEpisodic)) {
+    return {
+        MemoryTier::HippocampusZstd,
+        "Hippocampus (zstd)",
+        "Episodic / Inside Joke",
+        SpokenAckPolicy::SilentCapture,
+        slot_key,
+        false,
+        0.72f,
+        stripped.empty() ? utterance : stripped,
+        utterance,
+    };
+  }
+  return {
+      MemoryTier::ShortTermRam,
+      "Short-Term RAM",
+      "Transient",
+      SpokenAckPolicy::SilentCapture,
+      "general",
+      false,
+      0.34f,
+      stripped.empty() ? utterance : stripped,
+      utterance,
+  };
+}
+
+std::vector<MemoryRouteResult> MemoryRouter::extract_and_strip_model_tags(std::string& raw_reply) const {
+  std::vector<MemoryRouteResult> extracted;
+  static const RE2 kMemTag("\\[MEM:(SHORT|HIPPOCAMPUS|LONG)\\](.*?)\\[/MEM\\]");
+  std::string tier_str;
+  std::string fact;
+  re2::StringPiece input(raw_reply);
+  while (RE2::FindAndConsume(&input, kMemTag, &tier_str, &fact)) {
+    MemoryTier tier = MemoryTier::ShortTermRam;
+    std::string label = "Short-Term RAM";
+    float sal = 0.40f;
+    if (tier_str == "LONG") {
+      tier = MemoryTier::LongTermSqlite;
+      label = "Long-Term (SQLite + RAG)";
+      sal = 0.95f;
+    } else if (tier_str == "HIPPOCAMPUS") {
+      tier = MemoryTier::HippocampusZstd;
+      label = "Hippocampus (zstd)";
+      sal = 0.74f;
+    }
+    extracted.push_back({tier, label, "Model Extracted", SpokenAckPolicy::SilentCapture, infer_slot_key(fact), false, sal, fact, ""});
+  }
+  RE2::GlobalReplace(&raw_reply, "\\[MEM:(SHORT|HIPPOCAMPUS|LONG)\\].*?\\[/MEM\\]", "");
+  return extracted;
+}
+
+void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::string& sqlite_path) const {
+  if (route.tier == MemoryTier::ShortTermRam || route.extractedFact.empty()) return;
+
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (!db) return;
+
+  int64_t inserted_id = 0;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob) VALUES (?, ?, ?, ?, ?, ?);",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(stmt, 1, route.tierLabel.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, route.category.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(stmt, 4, route.salience);
+    sqlite3_bind_text(stmt, 5, route.extractedFact.c_str(), -1, SQLITE_TRANSIENT);
+    if (route.tier == MemoryTier::HippocampusZstd) {
+      HippocampusCompressor comp;
+      auto blob = comp.compress_episode(route.extractedFact);
+      sqlite3_bind_blob(stmt, 6, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+    } else {
+      sqlite3_bind_null(stmt, 6);
+    }
+    if (sqlite3_step(stmt) == SQLITE_DONE) {
+      inserted_id = sqlite3_last_insert_rowid(db);
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  // Supersede contradicting memories on matching slot_key (archived = 1) so stale facts never resurface
+  if (inserted_id > 0 && (route.isCorrection || (route.slotKey != "general" && route.tier == MemoryTier::LongTermSqlite))) {
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET archived = 1, superseded_by = ? "
+            "WHERE id != ? AND archived = 0 AND slot_key = ? AND slot_key != 'general';",
+            -1,
+            &upd,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(upd, 1, inserted_id);
+      sqlite3_bind_int64(upd, 2, inserted_id);
+      sqlite3_bind_text(upd, 3, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_step(upd);
+      sqlite3_finalize(upd);
+    }
+  }
+}
+
+SleepConsolidationStats SleepConsolidator::run_idle_pass(
+    const std::string& sqlite_path,
+    const std::function<bool()>& should_abort,
+    size_t max_batch) const {
+  SleepConsolidationStats stats;
+  if (should_abort() || !std::filesystem::exists(sqlite_path)) return stats;
+
+  // Lightweight SQLite WAL pass (<4 MB RSS): never maps GGUF or MiniLM weights during background idle
+  std::unique_lock<std::mutex> lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  if (!db) return stats;
+
+  std::vector<int64_t> promote_ids;
+  sqlite3_stmt* sel = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT id FROM memories "
+          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 AND salience >= 0.70 "
+          "ORDER BY id ASC LIMIT ?;",
+          -1,
+          &sel,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_int(sel, 1, static_cast<int>(max_batch));
+    while (sqlite3_step(sel) == SQLITE_ROW) {
+      if (should_abort()) {
+        stats.abortedEarly = true;
+        break;
+      }
+      promote_ids.push_back(sqlite3_column_int64(sel, 0));
+    }
+    sqlite3_finalize(sel);
+  }
+
+  if (!stats.abortedEarly && !promote_ids.empty()) {
+    sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
+            "consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
+            -1,
+            &upd,
+            nullptr) == SQLITE_OK) {
+      for (int64_t id : promote_ids) {
+        if (should_abort()) {
+          stats.abortedEarly = true;
+          break;
+        }
+        sqlite3_bind_int64(upd, 1, id);
+        if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
+        sqlite3_reset(upd);
+      }
+      sqlite3_finalize(upd);
+    }
+    if (stats.abortedEarly) {
+      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+      stats.promotedCount = 0;
+    } else {
+      sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+    }
+  }
+
+  if (!stats.abortedEarly) {
+    sqlite3_exec(
+        db,
+        "DELETE FROM memories WHERE archived = 1 AND created_at < datetime('now', '-14 days');",
+        nullptr,
+        nullptr,
+        nullptr);
+    stats.prunedCount = static_cast<size_t>(sqlite3_changes(db));
+    sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
+    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  }
+
+  return stats;
+}
+
+}  // namespace lilith::memory

@@ -228,6 +228,22 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     );
   };
 
+  const handleVoicePrewarm = () => {
+    appendPacket('outbound', {
+      type: 'VOICE_PREWARM',
+      botName: activeBotName,
+      modelId,
+      thermalThrottled,
+    });
+    const t = window.setTimeout(() => {
+      emitInbound({
+        type: 'TASK_HEARTBEAT',
+        detail: `Pre-warmed Big cores 4-7 + resident 0.5B/3B KV + LMDB/SQLite WAL for ${activeBotName}`,
+      });
+    }, 80);
+    timersRef.current.push(t);
+  };
+
   const handleRunInference = () => {
     clearTimers();
     const reqId = `req-${Date.now().toString(36)}`;
@@ -498,6 +514,14 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
             }`}
           >
             Build Lock: {harnessBuildingSignal ? 'Building' : 'Idle'}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleVoicePrewarm}
+            className="px-3 py-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            Mic Pre-Warm
           </button>
 
           <button

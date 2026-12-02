@@ -10,6 +10,7 @@ const VALID_OUTBOUND_TYPES = new Set([
   'INFER_REQUEST',
   'VAULT_SECRET_RESPONSE',
   'HARNESS_ACTIVITY',
+  'VOICE_PREWARM',
   'CANCEL_TASK',
 ]);
 
@@ -67,6 +68,12 @@ export function validateNdjsonPacket(
     if (parsed.type === 'HARNESS_ACTIVITY') {
       if (typeof parsed.building !== 'boolean') {
         return { valid: false, note: 'HARNESS_ACTIVITY requires boolean building flag' };
+      }
+    }
+
+    if (parsed.type === 'VOICE_PREWARM') {
+      if (typeof parsed.botName !== 'string' || !parsed.botName.length) {
+        return { valid: false, note: 'VOICE_PREWARM requires botName' };
       }
     }
 

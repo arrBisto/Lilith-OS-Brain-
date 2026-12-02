@@ -1,0 +1,283 @@
+#include "uds_server.hpp"
+#include "brain_subsystems.hpp"
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <chrono>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <thread>
+#include <vector>
+#include <spdlog/spdlog.h>
+
+namespace lilith::uds {
+
+UdsServer::UdsServer(std::string fallback_dir) : fallback_dir_(std::move(fallback_dir)) {
+  sleep_thread_ = std::thread([this]() { sleep_consolidation_loop(); });
+}
+
+UdsServer::~UdsServer() {
+  request_stop();
+  if (sleep_thread_.joinable()) sleep_thread_.join();
+  if (abstract_fd_ >= 0) ::close(abstract_fd_);
+  if (fs_fd_ >= 0) ::close(fs_fd_);
+}
+
+bool UdsServer::bind_and_listen() {
+  // 1. Bind Android Abstract Namespace: @lilith_brain_uds (sun_path[0] == '\0')
+  abstract_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (abstract_fd_ >= 0) {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    const std::string abstract_name = "lilith_brain_uds";
+    std::memcpy(addr.sun_path + 1, abstract_name.data(), abstract_name.size());
+    socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + abstract_name.size());
+    if (::bind(abstract_fd_, reinterpret_cast<sockaddr*>(&addr), addr_len) == 0 && ::listen(abstract_fd_, 8) == 0) {
+      spdlog::info("UDS listening on abstract namespace @{}", abstract_name);
+    } else {
+      ::close(abstract_fd_);
+      abstract_fd_ = -1;
+    }
+  }
+
+  // 2. Simultaneously bind <app_files_dir>/lilith_brain.sock fallback for SELinux resilience
+  fs_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fs_fd_ >= 0) {
+    std::string fs_path = fallback_dir_ + "/" + kFallbackSocketName;
+    ::unlink(fs_path.c_str());
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", fs_path.c_str());
+    if (::bind(fs_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(fs_fd_, 8) == 0) {
+      spdlog::info("UDS listening on filesystem fallback {}", fs_path);
+    } else {
+      ::close(fs_fd_);
+      fs_fd_ = -1;
+    }
+  }
+
+  return abstract_fd_ >= 0 || fs_fd_ >= 0;
+}
+
+void UdsServer::run_accept_loop() {
+  running_.store(true, std::memory_order_relaxed);
+  std::vector<pollfd> fds;
+  if (abstract_fd_ >= 0) fds.push_back({abstract_fd_, POLLIN, 0});
+  if (fs_fd_ >= 0) fds.push_back({fs_fd_, POLLIN, 0});
+
+  while (running_.load(std::memory_order_relaxed) && !fds.empty()) {
+    for (auto& pfd : fds) pfd.revents = 0;
+    int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 500);
+    if (ready <= 0) continue;
+
+    for (const auto& pfd : fds) {
+      if ((pfd.revents & POLLIN) == 0) continue;
+      int client_fd = ::accept(pfd.fd, nullptr, nullptr);
+      if (client_fd < 0) continue;
+      std::thread([this, client_fd]() {
+        serve_client(client_fd);
+        ::close(client_fd);
+      }).detach();
+    }
+  }
+}
+
+void UdsServer::request_stop() {
+  stop_requested_.store(true, std::memory_order_relaxed);
+  running_.store(false, std::memory_order_relaxed);
+  sleep_cv_.notify_all();
+  if (abstract_fd_ >= 0) ::shutdown(abstract_fd_, SHUT_RDWR);
+  if (fs_fd_ >= 0) ::shutdown(fs_fd_, SHUT_RDWR);
+}
+
+uint64_t UdsServer::read_mem_available_mb() {
+  std::ifstream meminfo("/proc/meminfo");
+  if (!meminfo.is_open()) return 2048;
+  std::string key;
+  uint64_t kb = 0;
+  std::string unit;
+  while (meminfo >> key >> kb >> unit) {
+    if (key == "MemAvailable:") return kb / 1024;
+  }
+  return 2048;
+}
+
+void UdsServer::sleep_consolidation_loop() {
+  constexpr uint64_t kMinMemAvailableMb = 600;
+  while (!stop_requested_.load(std::memory_order_relaxed)) {
+    std::unique_lock<std::mutex> lock(activity_mu_);
+    sleep_cv_.wait_for(lock, std::chrono::seconds(15), [this]() {
+      return stop_requested_.load(std::memory_order_relaxed);
+    });
+    if (stop_requested_.load(std::memory_order_relaxed)) break;
+
+    const auto idle_sec =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - last_activity_tp_).count();
+    lock.unlock();
+
+    // Strict Android LMK-safe gate: only run when Harness is NOT building, Brain is idle >=30s, and MemAvailable >= 600 MB
+    if (harness_building_.load(std::memory_order_relaxed) ||
+        active_infer_tasks_.load(std::memory_order_relaxed) > 0 ||
+        idle_sec < 30 ||
+        read_mem_available_mb() < kMinMemAvailableMb) {
+      continue;
+    }
+
+    core::pin_thread_cluster(core::CoreCluster::LittleCores, false);
+    memory::SleepConsolidator consolidator;
+    auto stats = consolidator.run_idle_pass(
+        fallback_dir_ + "/memory.db",
+        [this]() {
+          return stop_requested_.load(std::memory_order_relaxed) ||
+                 harness_building_.load(std::memory_order_relaxed) ||
+                 active_infer_tasks_.load(std::memory_order_relaxed) > 0 ||
+                 read_mem_available_mb() < kMinMemAvailableMb;
+        },
+        10);
+
+    if (stats.promotedCount > 0 || stats.prunedCount > 0) {
+      spdlog::info("SleepConsolidator (LITTLE cores): promoted={} pruned={} aborted={}",
+                   stats.promotedCount, stats.prunedCount, stats.abortedEarly);
+    }
+  }
+}
+
+void UdsServer::send_line(int client_fd, const std::string& ndjson_line) {
+  std::lock_guard<std::mutex> lock(write_mu_);
+  size_t sent = 0;
+  while (sent < ndjson_line.size()) {
+    ssize_t n = ::send(client_fd, ndjson_line.data() + sent, ndjson_line.size() - sent, MSG_NOSIGNAL);
+    if (n <= 0) break;
+    sent += static_cast<size_t>(n);
+  }
+}
+
+VaultSecretResponse UdsServer::request_vault_secret(int client_fd, const std::string& requestId, const std::string& alias) {
+  const std::string scoped_key = requestId.empty() ? alias : (requestId + ":" + alias);
+  std::promise<VaultSecretResponse> promise;
+  auto future = promise.get_future();
+  {
+    std::lock_guard<std::mutex> lock(vault_mu_);
+    pending_vault_[scoped_key] = std::move(promise);
+  }
+  send_line(client_fd, encode_vault_request(alias, requestId));
+  if (future.wait_for(std::chrono::seconds(30)) == std::future_status::timeout) {
+    std::lock_guard<std::mutex> lock(vault_mu_);
+    pending_vault_.erase(scoped_key);
+    return VaultSecretResponse{requestId, alias, "", false};
+  }
+  return future.get();
+}
+
+void UdsServer::serve_client(int client_fd) {
+  std::string buffer;
+  char chunk[4096];
+  while (running_.load(std::memory_order_relaxed)) {
+    ssize_t n = ::recv(client_fd, chunk, sizeof(chunk), 0);
+    if (n <= 0) break;
+    buffer.append(chunk, static_cast<size_t>(n));
+    size_t pos = 0;
+    while ((pos = buffer.find('\n')) != std::string::npos) {
+      std::string line = buffer.substr(0, pos);
+      buffer.erase(0, pos + 1);
+      if (!line.empty()) handle_inbound_line(client_fd, line);
+    }
+  }
+}
+
+void UdsServer::handle_inbound_line(int client_fd, const std::string& line) {
+  auto msg = nlohmann::json::parse(line, nullptr, false);
+  if (msg.is_discarded() || !msg.contains("type")) {
+    send_line(client_fd, encode_task_failed("Malformed NDJSON frame"));
+    return;
+  }
+
+  const std::string type = msg.at("type").get<std::string>();
+  if (type == "PING") {
+    send_line(client_fd, encode_pong());
+  } else if (type == "VOICE_PREWARM") {
+    const std::string bot_name = safe_val<std::string>(msg, "botName", "Lilith");
+    const std::string model_id = safe_val<std::string>(msg, "modelId", "Qwen2.5-3B-Instruct-Q4_K_M");
+    const bool throttled = safe_val<bool>(msg, "thermalThrottled", false);
+    {
+      std::lock_guard<std::mutex> lock(activity_mu_);
+      last_activity_tp_ = std::chrono::steady_clock::now();
+    }
+    std::thread([this, client_fd, bot_name, model_id, throttled]() {
+      core::prewarm_voice_turn(bot_name, model_id, throttled);
+      send_line(
+          client_fd,
+          encode_task_event(
+              "TASK_HEARTBEAT",
+              "VOICE_PREWARM ready -> Big cores, resident Soul LMDB & SQLite WAL warm for " + bot_name));
+    }).detach();
+  } else if (type == "HARNESS_ACTIVITY") {
+    const bool building = safe_val<bool>(msg, "building", false);
+    const bool charging = safe_val<bool>(msg, "charging", false);
+    harness_building_.store(building, std::memory_order_relaxed);
+    device_charging_.store(charging, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(activity_mu_);
+      last_activity_tp_ = std::chrono::steady_clock::now();
+    }
+    spdlog::info("HARNESS_ACTIVITY updated: building={} charging={}", building, charging);
+  } else if (type == "INFER_REQUEST") {
+    InferRequest req = parse_infer_request(msg);
+    active_infer_tasks_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(activity_mu_);
+      last_activity_tp_ = std::chrono::steady_clock::now();
+    }
+    auto cancel_flag = std::make_shared<std::atomic_bool>(false);
+    {
+      std::lock_guard<std::mutex> lock(cancel_mu_);
+      cancel_flags_[req.requestId] = cancel_flag;
+    }
+    const std::string req_id = req.requestId;
+    std::thread([this, client_fd, req = std::move(req), req_id, cancel_flag]() {
+      core::execute_infer_task(
+          req,
+          cancel_flag,
+          [this, client_fd](const std::string& frame) { send_line(client_fd, frame); },
+          [this, client_fd, req_id](const std::string& alias) { return request_vault_secret(client_fd, req_id, alias); });
+      {
+        std::lock_guard<std::mutex> lock(cancel_mu_);
+        cancel_flags_.erase(req_id);
+      }
+      {
+        std::lock_guard<std::mutex> lock(activity_mu_);
+        last_activity_tp_ = std::chrono::steady_clock::now();
+      }
+      active_infer_tasks_.fetch_sub(1, std::memory_order_relaxed);
+    }).detach();
+  } else if (type == "VAULT_SECRET_RESPONSE") {
+    VaultSecretResponse resp{
+        safe_val<std::string>(msg, "requestId", ""),
+        safe_val<std::string>(msg, "alias", ""),
+        safe_val<std::string>(msg, "secret", ""),
+        safe_val<bool>(msg, "found", false),
+    };
+    const std::string scoped_key = resp.requestId.empty() ? resp.alias : (resp.requestId + ":" + resp.alias);
+    std::lock_guard<std::mutex> lock(vault_mu_);
+    if (auto it = pending_vault_.find(scoped_key); it != pending_vault_.end()) {
+      it->second.set_value(std::move(resp));
+      pending_vault_.erase(it);
+    } else if (auto fallback_it = pending_vault_.find(resp.alias); fallback_it != pending_vault_.end()) {
+      fallback_it->second.set_value(std::move(resp));
+      pending_vault_.erase(fallback_it);
+    }
+  } else if (type == "CANCEL_TASK") {
+    const auto req_id = safe_val<std::string>(msg, "requestId", "");
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    if (auto it = cancel_flags_.find(req_id); it != cancel_flags_.end()) {
+      it->second->store(true, std::memory_order_relaxed);
+    }
+  }
+}
+
+}  // namespace lilith::uds

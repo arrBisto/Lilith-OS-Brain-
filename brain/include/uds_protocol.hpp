@@ -1,0 +1,157 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <nlohmann/json.hpp>
+
+namespace lilith::uds {
+
+inline constexpr const char* kAbstractNamespace = "@lilith_brain_uds";
+inline constexpr const char* kFallbackSocketName = "lilith_brain.sock";
+inline constexpr const char* kEngineName = "lilith-cpp-brain";
+inline constexpr const char* kEngineVersion = "1.0";
+
+struct ActiveSkill {
+  std::string name;
+  std::string triggerCommand;
+  std::string category;
+};
+
+struct GotchaContext {
+  int64_t id = 0;
+  std::string title;
+  std::string errorSignature;
+  std::string mitigationRule;
+};
+
+struct Attachment {
+  std::string displayName;
+  bool isImage = false;
+  uint64_t sizeBytes = 0;
+  std::string textSnippet;
+};
+
+struct InferRequest {
+  std::string requestId;
+  std::string prompt;
+  std::string mode = "Standard";          // Standard | REA | Craft
+  std::string reasoningMode = "Fast";     // Fast | Deep Think | Agentic
+  std::string modelId;
+  std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
+  bool soulBanterEnabled = false;
+  bool thermalThrottled = false;
+  int loopBreakerMaxAttempts = 3;
+  std::string activeBotName;
+  std::string activeBotPrompt;
+  std::vector<std::string> activeDirectives;
+  std::vector<ActiveSkill> activeSkills;
+  std::vector<std::string> ragSnippets;
+  std::vector<GotchaContext> gotchas;
+  std::vector<Attachment> attachments;
+  std::string scratchpad;
+};
+
+struct VaultSecretResponse {
+  std::string requestId;
+  std::string alias;
+  std::string secret;
+  bool found = false;
+};
+
+template <typename T>
+inline T safe_val(const nlohmann::json& j, const char* key, T fallback) {
+  auto it = j.find(key);
+  if (it == j.end() || it->is_null()) return fallback;
+  return it->get<T>();
+}
+
+inline void from_json(const nlohmann::json& j, ActiveSkill& s) {
+  s.name = safe_val<std::string>(j, "name", "");
+  s.triggerCommand = safe_val<std::string>(j, "triggerCommand", "");
+  s.category = safe_val<std::string>(j, "category", "");
+}
+
+inline void from_json(const nlohmann::json& j, GotchaContext& g) {
+  g.id = safe_val<int64_t>(j, "id", 0);
+  g.title = safe_val<std::string>(j, "title", "");
+  g.errorSignature = safe_val<std::string>(j, "errorSignature", "");
+  g.mitigationRule = safe_val<std::string>(j, "mitigationRule", "");
+}
+
+inline void from_json(const nlohmann::json& j, Attachment& a) {
+  a.displayName = safe_val<std::string>(j, "displayName", "");
+  a.isImage = safe_val<bool>(j, "isImage", false);
+  a.sizeBytes = safe_val<uint64_t>(j, "sizeBytes", 0);
+  a.textSnippet = safe_val<std::string>(j, "textSnippet", "");
+}
+
+inline InferRequest parse_infer_request(const nlohmann::json& j) {
+  InferRequest req;
+  req.requestId = safe_val<std::string>(j, "requestId", "");
+  req.prompt = safe_val<std::string>(j, "prompt", "");
+  req.mode = safe_val<std::string>(j, "mode", "Standard");
+  req.reasoningMode = safe_val<std::string>(j, "reasoningMode", "Fast");
+  req.modelId = safe_val<std::string>(j, "modelId", "");
+  req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
+  req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
+  req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
+  req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
+  req.activeBotName = safe_val<std::string>(j, "activeBotName", "Lilith");
+  req.activeBotPrompt = safe_val<std::string>(j, "activeBotPrompt", "");
+  req.activeDirectives = safe_val<std::vector<std::string>>(j, "activeDirectives", {});
+  req.activeSkills = safe_val<std::vector<ActiveSkill>>(j, "activeSkills", {});
+  req.ragSnippets = safe_val<std::vector<std::string>>(j, "ragSnippets", {});
+  req.gotchas = safe_val<std::vector<GotchaContext>>(j, "gotchas", {});
+  req.attachments = safe_val<std::vector<Attachment>>(j, "attachments", {});
+  req.scratchpad = safe_val<std::string>(j, "scratchpad", "");
+  return req;
+}
+
+inline std::string encode_pong() {
+  return nlohmann::json{{"type", "PONG"}, {"engine", kEngineName}, {"version", kEngineVersion}}.dump() + "\n";
+}
+
+inline std::string encode_task_event(const std::string& type, const std::string& detail) {
+  return nlohmann::json{{"type", type}, {"detail", detail}}.dump() + "\n";
+}
+
+inline std::string encode_token_delta(const std::string& delta) {
+  return nlohmann::json{{"type", "TOKEN_DELTA"}, {"delta", delta}}.dump() + "\n";
+}
+
+inline std::string encode_vault_request(const std::string& alias, const std::string& requestId = "") {
+  nlohmann::json j{{"type", "VAULT_SECRET_REQUEST"}, {"alias", alias}};
+  if (!requestId.empty()) j["requestId"] = requestId;
+  return j.dump() + "\n";
+}
+
+inline std::string encode_dynamic_tab(const std::string& title, const std::string& schemaJson) {
+  return nlohmann::json{{"type", "DYNAMIC_TAB_SCHEMA"}, {"title", title}, {"schemaJson", schemaJson}}.dump() + "\n";
+}
+
+inline std::string encode_scratchpad_update(const std::string& text) {
+  return nlohmann::json{{"type", "SCRATCHPAD_UPDATE"}, {"text", text}}.dump() + "\n";
+}
+
+inline std::string encode_gotcha_record(
+    const std::string& title,
+    const std::string& errorSignature,
+    const std::string& rootCause,
+    const std::string& mitigationRule,
+    const std::string& severity) {
+  return nlohmann::json{
+      {"type", "GOTCHA_RECORD"},
+      {"title", title},
+      {"errorSignature", errorSignature},
+      {"rootCause", rootCause},
+      {"mitigationRule", mitigationRule},
+      {"severity", severity},
+  }.dump() + "\n";
+}
+
+inline std::string encode_task_failed(const std::string& error) {
+  return nlohmann::json{{"type", "TASK_FAILED"}, {"error", error}}.dump() + "\n";
+}
+
+}  // namespace lilith::uds
