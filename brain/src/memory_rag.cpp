@@ -5,10 +5,12 @@
 #include <re2/re2.h>
 #include <zstd.h>
 #include <Eigen/Dense>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -484,6 +486,78 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
 
   sqlite3_db_release_memory(db);
   return stats;
+}
+
+std::vector<std::string> query_tool_rag(
+    const std::string& prompt,
+    const std::string& jsonl_path,
+    size_t limit) {
+  std::vector<std::string> out;
+  if (limit == 0 || prompt.empty()) return out;
+
+  std::string low = prompt;
+  std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+
+  const bool relevant =
+      low.find("godot") != std::string::npos || low.find("gdscript") != std::string::npos ||
+      low.find("blender") != std::string::npos || low.find("bpy") != std::string::npos ||
+      low.find("vrm") != std::string::npos || low.find("glb") != std::string::npos ||
+      low.find("gltf") != std::string::npos || low.find("rig") != std::string::npos ||
+      low.find("skeleton") != std::string::npos || low.find("armature") != std::string::npos ||
+      low.find("doctool") != std::string::npos;
+  if (!relevant || !std::filesystem::exists(jsonl_path)) return out;
+
+  std::vector<std::string> terms;
+  std::string cur;
+  for (unsigned char ch : low) {
+    if (std::isalnum(ch) || ch == '_') {
+      cur.push_back(static_cast<char>(ch));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 3) terms.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 3) terms.push_back(cur);
+
+  struct ScoredDoc {
+    int score;
+    std::string line;
+  };
+  std::vector<ScoredDoc> hits;
+  std::ifstream ifs(jsonl_path);
+  std::string raw_line;
+  while (std::getline(ifs, raw_line)) {
+    if (raw_line.empty()) continue;
+    auto j = nlohmann::json::parse(raw_line, nullptr, false);
+    if (j.is_discarded()) continue;
+    const std::string tool = j.value("tool", "");
+    const std::string topic = j.value("topic", "");
+    const std::string text = j.value("text", "");
+    if (text.empty()) continue;
+
+    std::string hay = tool + " " + topic + " " + text;
+    std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+
+    int score = 0;
+    for (const auto& t : terms) {
+      if (hay.find(t) != std::string::npos) score += 2;
+    }
+    if (score > 0) {
+      hits.push_back({score, "[Tool RAG · " + topic + "] " + text});
+    }
+  }
+
+  const size_t n = std::min(limit, hits.size());
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
+                    [](const ScoredDoc& a, const ScoredDoc& b) { return a.score > b.score; });
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back(std::move(hits[i].line));
+  }
+  return out;
 }
 
 }  // namespace lilith::memory

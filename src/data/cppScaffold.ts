@@ -43,7 +43,8 @@ This repository contains **only the Lilith-OS Brain** runtime, designed to pair 
 - **Plugin & Extension VM (LuaJIT)**: Cordis-style \`ctx\` lifecycle fibers, \`ctx.tab\` dynamic UI schema emitter, \`ctx.command\` registry, and \`libseccomp\`-guarded ARM64 \`.so\` Native Extension Bridge.
 - **Memory & Knowledge**: Short-Term KV Cache, Hippocampus \`zstd\` summarizer, SQLite Long-Term Memory, LMDB KV (Gotcha & Soul Matrix), \`all-MiniLM-L6-v2\` (Q8_0) hybrid RAG, and Shared Scratchpad.
 - **Maths, Audio & Soul**: \`ExprTK\` + \`mmap\` Formula Grimoire + SymPy Proot bridge + SVG output; \`mmap\` Soul Matrix, Humanization Pre-Processor, punctuation-chunked \`kokoro-82m\` TTS + \`Rubber Band\`, and Whisper STT.
-- **Sandboxed External Tools**: \`morluto/rea\` (Node.js/TS) and \`storytold/craft-anything\` (Rust \`linux-aarch64\` release binary) run **exclusively** inside Proot Kali Linux via LuaJIT CLI wrapper plugins and are never compiled into the C++/Kotlin APK.
+- **Sandboxed External Tools**: \`morluto/rea\` (Node.js/TS), \`storytold/craft-anything\` (Rust \`linux-aarch64\`), \`blender\` headless (VRM/GLB/ZIP bone retarget & humanoid auto-rig), and \`godot\` 4 \`linux.arm64\` headless CLI run **exclusively** inside Proot Kali Linux via LuaJIT CLI wrapper plugins and are never compiled into the C++/Kotlin APK.
+- **Offline Tool API RAG**: \`scripts/build_tool_rag.py\` extracts Godot \`--doctool\` ClassDB XML and Blender \`bpy\` docstrings directly into \`/opt/lilith/rag/godot_blender_rag.jsonl\` for automatic retrieval before LLM generation.
 
 ## Harness <-> Brain UDS Contract
 - **Abstract Namespace**: \`@lilith_brain_uds\` (checked first)
@@ -606,6 +607,11 @@ class SleepConsolidator {
       const std::function<bool()>& should_abort,
       size_t max_batch = 10) const;
 };
+
+std::vector<std::string> query_tool_rag(
+    const std::string& prompt,
+    const std::string& jsonl_path = "/opt/lilith/rag/godot_blender_rag.jsonl",
+    size_t limit = 4);
 
 }  // namespace lilith::memory
 
@@ -1697,6 +1703,31 @@ class ResidentRuntime {
     return {};
   }
 
+  static std::string resolve_avatar_model_path(const std::string& prompt) {
+    namespace fs = std::filesystem;
+    const std::string lower = to_lower_copy(prompt);
+    static const std::vector<std::string> kAvatarDirs = {
+        "/storage/emulated/0/Download/vrm models/",
+        "/opt/lilith/models/avatars/",
+        "/workspace/avatars/",
+    };
+    std::error_code ec;
+    for (const auto& dir : kAvatarDirs) {
+      if (!fs::exists(dir, ec)) continue;
+      for (const auto& entry : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string ext = to_lower_copy(entry.path().extension().string());
+        if (ext != ".vrm" && ext != ".glb" && ext != ".gltf" && ext != ".zip" && ext != ".fbx") continue;
+        const std::string fname = to_lower_copy(entry.path().filename().string());
+        const std::string stem = to_lower_copy(entry.path().stem().string());
+        if (lower.find(fname) != std::string::npos || (!stem.empty() && stem.size() >= 4 && lower.find(stem) != std::string::npos)) {
+          return entry.path().string();
+        }
+      }
+    }
+    return {};
+  }
+
  private:
   ResidentRuntime() = default;
   std::mutex mu_;
@@ -1746,6 +1777,31 @@ std::string clean_sd_prompt(const std::string& raw) {
     }
   }
   return out.empty() ? raw : out;
+}
+
+bool is_blender_rig_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  const bool mentions_avatar =
+      lp.find(".vrm") != std::string::npos || lp.find(".glb") != std::string::npos ||
+      lp.find(".gltf") != std::string::npos || lp.find(".zip") != std::string::npos ||
+      lp.find("avatar") != std::string::npos || lp.find("blender") != std::string::npos;
+  const bool action_verb =
+      lp.find("auto-rig") != std::string::npos || lp.find("autorig") != std::string::npos ||
+      lp.find("retarget") != std::string::npos || lp.find("rig ") != std::string::npos ||
+      lp.find("rigging") != std::string::npos || lp.find("convert to glb") != std::string::npos ||
+      lp.find("run blender") != std::string::npos;
+  return mentions_avatar && action_verb;
+}
+
+bool is_godot_cli_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  return lp.find("run godot") != std::string::npos ||
+         lp.find("godot cli") != std::string::npos ||
+         lp.find("godot --headless") != std::string::npos ||
+         lp.find("--check-only") != std::string::npos ||
+         lp.find("--export-pack") != std::string::npos ||
+         lp.find("--doctool") != std::string::npos ||
+         lp.find("export godot") != std::string::npos;
 }
 
 }  // namespace
@@ -2023,6 +2079,9 @@ void execute_infer_task(
   for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
     enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
   }
+  for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
+    enriched_req.ragSnippets.push_back(tool_doc);
+  }
 
   // Optional Internet read via cpr + user-gated Android Screen / WebView actions via Harness Accessibility bridge
   const std::string lower_prompt = to_lower_copy(req.prompt);
@@ -2215,6 +2274,66 @@ void execute_infer_task(
     return;
   }
 
+  // Headless Blender CLI (.vrm/.glb/.zip bone retarget + humanoid auto-rig) inside Proot Kali
+  if (is_blender_rig_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    std::string avatar_path = ResidentRuntime::resolve_avatar_model_path(req.prompt);
+    if (avatar_path.empty()) avatar_path = "/storage/emulated/0/Download/vrm models/crimson_empress.glb";
+    const std::string out_glb = "/tmp/lilith_os/avatars/rigged_avatar.glb";
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Blender CLI: unloaded LLM for LMK safety · inspecting & rigging " + avatar_path));
+
+    if (avatar_path.size() >= 4 &&
+        (to_lower_copy(avatar_path).ends_with(".glb") || to_lower_copy(avatar_path).ends_with(".gltf"))) {
+      auto budget = maths::MathsEngine::instance().inspect_gltf_budget(avatar_path);
+      if (budget.ok) {
+        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "tinygltf pre-check -> " + budget.latexOrSummary));
+      }
+    }
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.hot_swap_plugin("plugins/blender_avatar_wrapper.lua");
+    const std::string out = lua_vm.invoke_command("blender.autorig", avatar_path, out_glb);
+    coalescer.push("[Blender Avatar Rig] " + avatar_path + " -> " + out_glb + "\\n" + out + "\\n");
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed Blender Auto-Rig " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // Headless Godot 4 linux.arm64 CLI inside Proot Kali
+  if (is_godot_cli_request(req)) {
+    std::string mode_flag = "--check-only";
+    if (lower_prompt.find("--doctool") != std::string::npos) mode_flag = "--doctool";
+    else if (lower_prompt.find("export") != std::string::npos) mode_flag = "--export-pack";
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.hot_swap_plugin("plugins/godot_cli_wrapper.lua");
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Godot 4 Headless CLI -> " + mode_flag));
+    const std::string out = lua_vm.invoke_command("godot.run", "/workspace/godot_avatar_stage", mode_flag);
+    coalescer.push("[Godot 4 CLI " + mode_flag + "]\\n" + out + "\\n");
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed Godot CLI " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
   // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.
   if (req.mode == "REA" || req.mode == "Craft") {
     std::unique_lock<std::mutex> lua_lock;
@@ -2373,10 +2492,12 @@ void execute_infer_task(
 #include <re2/re2.h>
 #include <zstd.h>
 #include <Eigen/Dense>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -2854,6 +2975,78 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
   return stats;
 }
 
+std::vector<std::string> query_tool_rag(
+    const std::string& prompt,
+    const std::string& jsonl_path,
+    size_t limit) {
+  std::vector<std::string> out;
+  if (limit == 0 || prompt.empty()) return out;
+
+  std::string low = prompt;
+  std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+
+  const bool relevant =
+      low.find("godot") != std::string::npos || low.find("gdscript") != std::string::npos ||
+      low.find("blender") != std::string::npos || low.find("bpy") != std::string::npos ||
+      low.find("vrm") != std::string::npos || low.find("glb") != std::string::npos ||
+      low.find("gltf") != std::string::npos || low.find("rig") != std::string::npos ||
+      low.find("skeleton") != std::string::npos || low.find("armature") != std::string::npos ||
+      low.find("doctool") != std::string::npos;
+  if (!relevant || !std::filesystem::exists(jsonl_path)) return out;
+
+  std::vector<std::string> terms;
+  std::string cur;
+  for (unsigned char ch : low) {
+    if (std::isalnum(ch) || ch == '_') {
+      cur.push_back(static_cast<char>(ch));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 3) terms.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 3) terms.push_back(cur);
+
+  struct ScoredDoc {
+    int score;
+    std::string line;
+  };
+  std::vector<ScoredDoc> hits;
+  std::ifstream ifs(jsonl_path);
+  std::string raw_line;
+  while (std::getline(ifs, raw_line)) {
+    if (raw_line.empty()) continue;
+    auto j = nlohmann::json::parse(raw_line, nullptr, false);
+    if (j.is_discarded()) continue;
+    const std::string tool = j.value("tool", "");
+    const std::string topic = j.value("topic", "");
+    const std::string text = j.value("text", "");
+    if (text.empty()) continue;
+
+    std::string hay = tool + " " + topic + " " + text;
+    std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+
+    int score = 0;
+    for (const auto& t : terms) {
+      if (hay.find(t) != std::string::npos) score += 2;
+    }
+    if (score > 0) {
+      hits.push_back({score, "[Tool RAG · " + topic + "] " + text});
+    }
+  }
+
+  const size_t n = std::min(limit, hits.size());
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
+                    [](const ScoredDoc& a, const ScoredDoc& b) { return a.score > b.score; });
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back(std::move(hits[i].line));
+  }
+  return out;
+}
+
 }  // namespace lilith::memory
 `,
   },
@@ -3160,10 +3353,136 @@ return plugin
 `,
   },
   {
+    path: 'plugins/blender_avatar_wrapper.lua',
+    language: 'lua',
+    subsystem: '03 · External Tool Wrapper (Blender Headless Avatar Rigger)',
+    summary: 'Cordis-style LuaJIT wrapper driving headless Blender CLI inside Proot Kali to inspect, bone-retarget, or auto-rig .vrm/.glb/.zip avatars.',
+    content: `-- Cordis-style LuaJIT wrapper for Headless Blender CLI in Proot Kali
+-- Handles .zip unpacking, VRM/Humanoid bone retargeting, and mesh ARMATURE_AUTO rigging.
+
+local plugin = {
+  name = "blender-avatar-rig",
+  inject = { "proot", "tab" },
+}
+
+local TAB_SCHEMA = [[
+{
+  "pluginId": "blender-avatar-rig",
+  "title": "Blender Avatar Auto-Rigger",
+  "layout": "form",
+  "fields": [
+    { "id": "avatarPath", "type": "text", "label": "Input VRM / GLB / ZIP", "value": "/storage/emulated/0/Download/vrm models/crimson_empress.glb" },
+    { "id": "rigMode", "type": "select", "label": "Pipeline Pass", "value": "auto-detect", "options": ["auto-detect", "retarget-bones", "autorig-humanoid", "inspect-only"] },
+    { "id": "outputGlb", "type": "text", "label": "Output Rigged GLB", "value": "/tmp/lilith_os/avatars/rigged_avatar.glb" },
+    { "id": "runBlender", "type": "action", "label": "Run Headless Blender" }
+  ]
+}
+]]
+
+function plugin.apply(ctx)
+  ctx.tab("Blender Avatar Auto-Rigger", TAB_SCHEMA)
+
+  ctx.command("blender.autorig", function(input_path, out_glb)
+    local out_target = (out_glb and out_glb ~= "") and out_glb or "/tmp/lilith_os/avatars/rigged_avatar.glb"
+    local cmd = string.format(
+      "blender --background --factory-startup --python /opt/lilith/scripts/blender_avatar_rig.py -- %q %q",
+      input_path,
+      out_target
+    )
+    local sock = io.popen(string.format("printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null", cmd))
+    local out = sock and sock:read("*a") or ""
+    if sock then sock:close() end
+    if out ~= "" then
+      return { ok = true, exitCode = 0, stdout = out }
+    end
+
+    local handle = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
+    if not handle then
+      return { ok = false, stderr = "Proot Blender invocation failure" }
+    end
+    local stdout = handle:read("*a")
+    local ok, _, code = handle:close()
+    return { ok = ok == true, exitCode = code or 0, stdout = stdout }
+  end)
+end
+
+return plugin
+`,
+  },
+  {
+    path: 'plugins/godot_cli_wrapper.lua',
+    language: 'lua',
+    subsystem: '03 · External Tool Wrapper (Godot 4 Headless CLI)',
+    summary: 'Cordis-style LuaJIT wrapper driving Godot 4 linux.arm64 headless CLI inside Proot Kali for scene/GDScript validation, doctool extraction, and APK/PCK exports.',
+    content: `-- Cordis-style LuaJIT wrapper for Godot 4 Headless CLI (linux.arm64) inside Proot Kali
+-- Never compiled into the APK; executes inside Proot worker socket.
+
+local plugin = {
+  name = "godot-headless-cli",
+  inject = { "proot", "tab" },
+}
+
+local TAB_SCHEMA = [[
+{
+  "pluginId": "godot-headless-cli",
+  "title": "Godot 4 Headless CLI",
+  "layout": "form",
+  "fields": [
+    { "id": "projectDir", "type": "text", "label": "Godot Project Path", "value": "/workspace/godot_avatar_stage" },
+    { "id": "cliPass", "type": "select", "label": "Headless Action", "value": "--check-only", "options": ["--check-only", "--doctool", "--export-pack", "--quit"] },
+    { "id": "exportTarget", "type": "text", "label": "Output / Script Arg", "value": "/tmp/lilith_os/godot_build.pck" },
+    { "id": "runGodot", "type": "action", "label": "Invoke Godot Headless" }
+  ]
+}
+]]
+
+local SAFE_FLAGS = {
+  ["--check-only"] = "--check-only --quit",
+  ["--quit"] = "--quit",
+  ["--doctool"] = "--doctool /opt/lilith/rag/godot_xml --no-docbase --quit",
+  ["--export-pack"] = "--export-pack Android",
+}
+
+function plugin.apply(ctx)
+  ctx.tab("Godot 4 Headless CLI", TAB_SCHEMA)
+
+  ctx.command("godot.run", function(project_dir, mode_flag)
+    local proj = (project_dir and project_dir ~= "") and project_dir or "/workspace/godot_avatar_stage"
+    local mapped = SAFE_FLAGS[mode_flag] or "--check-only --quit"
+    local cmd
+    if mode_flag == "--export-pack" then
+      cmd = string.format("/opt/lilith/bin/godot --headless --path %q %s /tmp/lilith_os/godot_build.pck", proj, mapped)
+    elseif mode_flag == "--doctool" then
+      cmd = "/opt/lilith/bin/godot --headless " .. mapped
+    else
+      cmd = string.format("/opt/lilith/bin/godot --headless --path %q %s", proj, mapped)
+    end
+
+    local sock = io.popen(string.format("printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null", cmd))
+    local out = sock and sock:read("*a") or ""
+    if sock then sock:close() end
+    if out ~= "" then
+      return { ok = true, exitCode = 0, stdout = out }
+    end
+
+    local handle = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
+    if not handle then
+      return { ok = false, stderr = "Proot Godot invocation failure" }
+    end
+    local stdout = handle:read("*a")
+    local ok, _, code = handle:close()
+    return { ok = ok == true, exitCode = code or 0, stdout = stdout }
+  end)
+end
+
+return plugin
+`,
+  },
+  {
     path: 'scripts/proot_worker.sh',
     language: 'bash',
     subsystem: '03 / 08 · Persistent Proot Kali Worker',
-    summary: 'Long-lived Proot Kali daemon eliminating ~300-800ms cold-spawn overhead for REA, Craft Anything, SymPy, and QA commands.',
+    summary: 'Long-lived Proot Kali daemon eliminating ~300-800ms cold-spawn overhead for REA, Craft Anything, Blender, Godot, SymPy, and QA commands.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -3180,43 +3499,422 @@ exec socat UNIX-LISTEN:"$SOCK_PATH",fork,reuseaddr EXEC:"/bin/bash -s"
     path: 'scripts/setup_wizard_proot.sh',
     language: 'bash',
     subsystem: '03 / 08 · Proot Kali Setup Wizard',
-    summary: 'Installs REA (git clone + npm), Craft Anything (linux-aarch64 release binary), socat worker, SymPy/SciPy, QA tools, and Wizard C++ libraries.',
+    summary: 'Installs REA, Craft Anything, headless Blender + Godot 4 linux.arm64, socat worker, SymPy/SciPy, QA tools, and builds local Godot/Blender RAG & Grimoire.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
 # Lilith-OS Brain Setup Wizard (Runs strictly inside Proot Kali Linux aarch64)
 LILITH_OPT="/opt/lilith"
-mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts"
+SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire"
 
-echo "[1/5] Installing Proot Kali QA, Maths, Socat & Red-Team packages..."
+echo "[1/6] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  git curl ca-certificates socat nodejs npm python3 python3-pip \\
-  clang-tidy gdb nmap sqlmap semgrep
+  git curl ca-certificates unzip socat nodejs npm python3 python3-pip \\
+  clang-tidy gdb nmap sqlmap semgrep blender
 
 pip3 install --no-cache-dir sympy scipy
 
-echo "[2/5] Installing REA (Node.js/TS) inside Proot sandbox (never compiled into APK)..."
+echo "[2/6] Installing REA (Node.js/TS) inside Proot sandbox (never compiled into APK)..."
 if [ ! -d "$LILITH_OPT/rea/.git" ]; then
   git clone --depth 1 https://github.com/morluto/rea "$LILITH_OPT/rea"
 fi
 (cd "$LILITH_OPT/rea" && npm install --omit=dev && npm run build)
 
-echo "[3/5] Fetching Craft Anything pre-compiled linux-aarch64 release binary..."
+echo "[3/6] Fetching Craft Anything & Godot 4 linux.arm64 headless binaries..."
 CRAFT_URL="https://github.com/storytold/craft-anything/releases/latest/download/craft-anything-linux-aarch64"
 curl -fsSL "$CRAFT_URL" -o "$LILITH_OPT/bin/craft-anything"
 chmod +x "$LILITH_OPT/bin/craft-anything"
 
-echo "[4/5] Fetching Setup Wizard C++ SDKs (llama.cpp, stable-diffusion.cpp, libsodium, Eigen, cpr, re2, zstd, libzip, Oboe, Rubber Band, libseccomp, libgit2, libuv, LMDB)..."
-# Managed manifest download & SHA-256 verification into $LILITH_OPT/wizard_sdk
-echo "[5/5] Setup Wizard provisioning complete."
+GODOT_VER="\${GODOT_VER:-4.3-stable}"
+GODOT_ZIP="/tmp/Godot_v\${GODOT_VER}_linux.arm64.zip"
+GODOT_URL="https://github.com/godotengine/godot/releases/download/\${GODOT_VER}/Godot_v\${GODOT_VER}_linux.arm64.zip"
+if curl -fsSL "$GODOT_URL" -o "$GODOT_ZIP"; then
+  unzip -qo "$GODOT_ZIP" -d "$LILITH_OPT/bin/"
+  mv -f "$LILITH_OPT/bin/Godot_v\${GODOT_VER}_linux.arm64" "$LILITH_OPT/bin/godot"
+  chmod +x "$LILITH_OPT/bin/godot"
+  rm -f "$GODOT_ZIP"
+fi
+
+echo "[4/6] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
+cp -f "$BRAIN_ROOT/scripts/"*.py "$BRAIN_ROOT/scripts/"*.sh "$LILITH_OPT/scripts/" 2>/dev/null || true
+cp -f "$BRAIN_ROOT/plugins/"*.lua "$LILITH_OPT/plugins/" 2>/dev/null || true
+
+echo "[5/6] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
+python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
+python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
+
+echo "[6/6] Setup Wizard C++ SDK sync & provisioning complete."
+`,
+  },
+  {
+    path: 'scripts/blender_avatar_rig.py',
+    language: 'bash',
+    subsystem: '03 / 04 · Blender Headless VRM/GLB Inspector & Auto-Rigger',
+    summary: 'Unpacks .zip character packs safely, checks existing ARMATURE skeletons (normalizing bone names to VRM/Humanoid), or constructs a 19-bone humanoid rig with ARMATURE_AUTO heat weights.',
+    content: `#!/usr/bin/env python3
+"""Headless Blender CLI Avatar Inspector, Bone Retargeter & Humanoid Auto-Rigger.
+Run inside Proot Kali:
+  blender --background --factory-startup --python /opt/lilith/scripts/blender_avatar_rig.py -- <input_model> <out_glb>
+"""
+import json
+import os
+import sys
+import tempfile
+import zipfile
+
+import bpy
+from mathutils import Vector
+
+BONE_REMAP = {
+    "pelvis": "Hips",
+    "hips": "Hips",
+    "mixamorig:hips": "Hips",
+    "bip01_pelvis": "Hips",
+    "spine": "Spine",
+    "spine_01": "Spine",
+    "mixamorig:spine": "Spine",
+    "spine_02": "Chest",
+    "chest": "Chest",
+    "upperchest": "UpperChest",
+    "mixamorig:spine2": "UpperChest",
+    "neck": "Neck",
+    "mixamorig:neck": "Neck",
+    "head": "Head",
+    "mixamorig:head": "Head",
+    "upperarm_l": "LeftUpperArm",
+    "leftupperarm": "LeftUpperArm",
+    "mixamorig:leftarm": "LeftUpperArm",
+    "lowerarm_l": "LeftLowerArm",
+    "leftlowerarm": "LeftLowerArm",
+    "mixamorig:leftforearm": "LeftLowerArm",
+    "hand_l": "LeftHand",
+    "lefthand": "LeftHand",
+    "mixamorig:lefthand": "LeftHand",
+    "upperarm_r": "RightUpperArm",
+    "rightupperarm": "RightUpperArm",
+    "mixamorig:rightarm": "RightUpperArm",
+    "lowerarm_r": "RightLowerArm",
+    "rightlowerarm": "RightLowerArm",
+    "mixamorig:rightforearm": "RightLowerArm",
+    "hand_r": "RightHand",
+    "righthand": "RightHand",
+    "mixamorig:righthand": "RightHand",
+    "thigh_l": "LeftUpperLeg",
+    "leftupperleg": "LeftUpperLeg",
+    "mixamorig:leftupleg": "LeftUpperLeg",
+    "calf_l": "LeftLowerLeg",
+    "leftlowerleg": "LeftLowerLeg",
+    "mixamorig:leftleg": "LeftLowerLeg",
+    "foot_l": "LeftFoot",
+    "leftfoot": "LeftFoot",
+    "mixamorig:leftfoot": "LeftFoot",
+    "thigh_r": "RightUpperLeg",
+    "rightupperleg": "RightUpperLeg",
+    "mixamorig:rightupleg": "RightUpperLeg",
+    "calf_r": "RightLowerLeg",
+    "rightlowerleg": "RightLowerLeg",
+    "mixamorig:rightleg": "RightLowerLeg",
+    "foot_r": "RightFoot",
+    "rightfoot": "RightFoot",
+    "mixamorig:rightfoot": "RightFoot",
+}
+
+
+def safe_extract_zip(zip_path: str, tmp_dir: str) -> str:
+    exts = (".vrm", ".glb", ".gltf", ".fbx", ".obj")
+    found = ""
+    real_root = os.path.realpath(tmp_dir)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            dest = os.path.realpath(os.path.join(tmp_dir, member.filename))
+            if not dest.startswith(real_root + os.sep):
+                raise ValueError(f"Blocked unsafe zip path: {member.filename}")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                dst.write(src.read())
+            if not found and dest.lower().endswith(exts):
+                found = dest
+    return found
+
+
+def import_model(path: str) -> None:
+    low = path.lower()
+    if low.endswith((".glb", ".gltf", ".vrm")):
+        bpy.ops.import_scene.gltf(filepath=path)
+    elif low.endswith(".fbx"):
+        bpy.ops.import_scene.fbx(filepath=path)
+    elif low.endswith(".obj"):
+        bpy.ops.wm.obj_import(filepath=path)
+    else:
+        raise ValueError(f"Unsupported 3D format: {path}")
+
+
+def normalize_existing_armature(arm_obj) -> int:
+    renamed = 0
+    for bone in arm_obj.data.bones:
+        norm = BONE_REMAP.get(bone.name.strip().lower())
+        if norm and bone.name != norm:
+            bone.name = norm
+            renamed += 1
+    return renamed
+
+
+def build_humanoid_armature(meshes) -> object:
+    min_pt = Vector((1e9, 1e9, 1e9))
+    max_pt = Vector((-1e9, -1e9, -1e9))
+    for obj in meshes:
+        for corner in obj.bound_box:
+            w = obj.matrix_world @ Vector(corner)
+            min_pt.x = min(min_pt.x, w.x)
+            min_pt.y = min(min_pt.y, w.y)
+            min_pt.z = min(min_pt.z, w.z)
+            max_pt.x = max(max_pt.x, w.x)
+            max_pt.y = max(max_pt.y, w.y)
+            max_pt.z = max(max_pt.z, w.z)
+
+    h = max(0.5, max_pt.z - min_pt.z)
+    cx = 0.5 * (min_pt.x + max_pt.x)
+    cy = 0.5 * (min_pt.y + max_pt.y)
+    base_z = min_pt.z
+
+    def pt(dx_frac: float, dy_frac: float, dz_frac: float) -> Vector:
+        return Vector((cx + dx_frac * h, cy + dy_frac * h, base_z + dz_frac * h))
+
+    arm_data = bpy.data.armatures.new("LilithHumanoidRig")
+    arm_obj = bpy.data.objects.new("Armature", arm_data)
+    bpy.context.collection.objects.link(arm_obj)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    eb = arm_data.edit_bones
+    specs = [
+        ("Hips", None, pt(0.0, 0.0, 0.52), pt(0.0, 0.0, 0.60)),
+        ("Spine", "Hips", pt(0.0, 0.0, 0.60), pt(0.0, 0.0, 0.72)),
+        ("Chest", "Spine", pt(0.0, 0.0, 0.72), pt(0.0, 0.0, 0.82)),
+        ("Neck", "Chest", pt(0.0, 0.0, 0.82), pt(0.0, 0.0, 0.88)),
+        ("Head", "Neck", pt(0.0, 0.0, 0.88), pt(0.0, 0.0, 0.99)),
+        ("LeftShoulder", "Chest", pt(0.03, 0.0, 0.80), pt(0.10, 0.0, 0.81)),
+        ("LeftUpperArm", "LeftShoulder", pt(0.10, 0.0, 0.81), pt(0.24, 0.0, 0.79)),
+        ("LeftLowerArm", "LeftUpperArm", pt(0.24, 0.0, 0.79), pt(0.38, 0.0, 0.77)),
+        ("LeftHand", "LeftLowerArm", pt(0.38, 0.0, 0.77), pt(0.45, 0.0, 0.76)),
+        ("RightShoulder", "Chest", pt(-0.03, 0.0, 0.80), pt(-0.10, 0.0, 0.81)),
+        ("RightUpperArm", "RightShoulder", pt(-0.10, 0.0, 0.81), pt(-0.24, 0.0, 0.79)),
+        ("RightLowerArm", "RightUpperArm", pt(-0.24, 0.0, 0.79), pt(-0.38, 0.0, 0.77)),
+        ("RightHand", "RightLowerArm", pt(-0.38, 0.0, 0.77), pt(-0.45, 0.0, 0.76)),
+        ("LeftUpperLeg", "Hips", pt(0.06, 0.0, 0.51), pt(0.06, 0.0, 0.28)),
+        ("LeftLowerLeg", "LeftUpperLeg", pt(0.06, 0.0, 0.28), pt(0.06, 0.0, 0.06)),
+        ("LeftFoot", "LeftLowerLeg", pt(0.06, 0.0, 0.06), pt(0.06, -0.09, 0.01)),
+        ("RightUpperLeg", "Hips", pt(-0.06, 0.0, 0.51), pt(-0.06, 0.0, 0.28)),
+        ("RightLowerLeg", "RightUpperLeg", pt(-0.06, 0.0, 0.28), pt(-0.06, 0.0, 0.06)),
+        ("RightFoot", "RightLowerLeg", pt(-0.06, 0.0, 0.06), pt(-0.06, -0.09, 0.01)),
+    ]
+    created = {}
+    for name, parent_name, head, tail in specs:
+        b = eb.new(name)
+        b.head = head
+        b.tail = tail
+        if parent_name:
+            b.parent = created[parent_name]
+        created[name] = b
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="DESELECT")
+    for m in meshes:
+        m.select_set(True)
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+    return arm_obj
+
+
+def main() -> None:
+    argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+    if len(argv) < 2:
+        print(json.dumps({"status": "error", "error": "Usage: blender_avatar_rig.py -- <input> <out_glb>"}))
+        sys.exit(2)
+
+    input_path, out_glb = argv[0], argv[1]
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    with tempfile.TemporaryDirectory(prefix="lilith_rig_") as tmp_dir:
+        resolved = safe_extract_zip(input_path, tmp_dir) if input_path.lower().endswith(".zip") else input_path
+        if not resolved or not os.path.exists(resolved):
+            print(json.dumps({"status": "error", "error": f"No 3D avatar file found inside {input_path}"}))
+            sys.exit(1)
+
+        import_model(resolved)
+        meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+        armatures = [o for o in bpy.data.objects if o.type == "ARMATURE"]
+
+        if armatures:
+            renamed = sum(normalize_existing_armature(a) for a in armatures)
+            bone_count = sum(len(a.data.bones) for a in armatures)
+            mode = "retargeted"
+        else:
+            if not meshes:
+                print(json.dumps({"status": "error", "error": "Imported scene has no meshes"}))
+                sys.exit(1)
+            arm_obj = build_humanoid_armature(meshes)
+            renamed = len(arm_obj.data.bones)
+            bone_count = renamed
+            mode = "autorigged"
+
+        os.makedirs(os.path.dirname(os.path.abspath(out_glb)), exist_ok=True)
+        bpy.ops.export_scene.gltf(filepath=out_glb, export_format="GLB", export_skins=True)
+        print(json.dumps({
+            "status": "ok",
+            "mode": mode,
+            "input": resolved,
+            "output": out_glb,
+            "meshes": len(meshes),
+            "bones": bone_count,
+            "normalizedBones": renamed,
+        }))
+
+
+if __name__ == "__main__":
+    main()
+`,
+  },
+  {
+    path: 'scripts/build_tool_rag.py',
+    language: 'bash',
+    subsystem: '02 / 03 · Offline Godot & Blender CLI RAG Corpus Compiler',
+    summary: 'Extracts Godot 4 ClassDB API via `godot --headless --doctool` and live Blender `bpy` operator docstrings into JSONL RAG chunks for the Brain.',
+    content: `#!/usr/bin/env python3
+"""Builds /opt/lilith/rag/godot_blender_rag.jsonl from curated CLI docs + live Godot --doctool XML + Blender bpy reflection."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+CURATED_CHUNKS = [
+    {
+        "id": "godot_cli_flags",
+        "tool": "godot",
+        "topic": "Godot 4 Headless CLI Flags",
+        "text": "Run Godot 4 headless in Proot: /opt/lilith/bin/godot --headless --path <proj_dir> [--check-only] [--quit] [--script res://tool.gd] [--export-release <Preset> <out.apk>] [--export-pack <Preset> <out.pck>] [--doctool <xml_dir>].",
+    },
+    {
+        "id": "godot_avatar_skeleton3d",
+        "tool": "godot",
+        "topic": "Godot 4 Skeleton3D & GLTFDocument Runtime",
+        "text": "Godot 4 loads GLB/VRM dynamically via GLTFDocument.new().append_from_file(path, state) + generate_scene(state). Drive humanoid bones via Skeleton3D.find_bone('Head') and set_bone_pose_rotation(idx, Quaternion.from_euler(rot)). Blend animations via AnimationPlayer and AnimationTree.",
+    },
+    {
+        "id": "godot_characterbody3d",
+        "tool": "godot",
+        "topic": "Godot 4 CharacterBody3D & Physics",
+        "text": "In GDScript 4, CharacterBody3D uses velocity: Vector3 and move_and_slide() inside _physics_process(delta); check is_on_floor(), get_slide_collision_count(), and Input.get_vector('move_left','move_right','move_up','move_down').",
+    },
+    {
+        "id": "blender_cli_flags",
+        "tool": "blender",
+        "topic": "Blender 4 Headless CLI Flags",
+        "text": "Run Blender headless without GUI: blender --background --factory-startup --python <script.py> -- <arg1> <arg2>, or inline via blender -b --python-expr 'import bpy; ...'. Arguments after '--' arrive in sys.argv.",
+    },
+    {
+        "id": "blender_gltf_autorig",
+        "tool": "blender",
+        "topic": "Blender bpy Avatar Import, ARMATURE_AUTO & GLB Export",
+        "text": "Use bpy.ops.wm.read_factory_settings(use_empty=True), bpy.ops.import_scene.gltf(filepath=p), construct Armature edit_bones in EDIT mode, return to OBJECT mode, select meshes + active armature, call bpy.ops.object.parent_set(type='ARMATURE_AUTO'), and export with bpy.ops.export_scene.gltf(filepath=out, export_format='GLB', export_skins=True).",
+    },
+]
+
+GODOT_KEY_CLASSES = {
+    "Node3D", "CharacterBody3D", "RigidBody3D", "Skeleton3D",
+    "AnimationPlayer", "AnimationTree", "MeshInstance3D", "GLTFDocument",
+    "Camera3D", "Area3D", "ResourceLoader",
+}
+
+
+def extract_godot_doctool(godot_bin: str) -> list:
+    if not os.path.exists(godot_bin):
+        return []
+    out = []
+    with tempfile.TemporaryDirectory(prefix="lilith_gdoc_") as tmp:
+        subprocess.run([godot_bin, "--headless", "--doctool", tmp, "--no-docbase", "--quit"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+        for root_dir, _, files in os.walk(tmp):
+            for fn in sorted(files):
+                if not fn.endswith(".xml"):
+                    continue
+                cls = fn[:-4]
+                if cls not in GODOT_KEY_CLASSES:
+                    continue
+                try:
+                    tree = ET.parse(os.path.join(root_dir, fn))
+                    root = tree.getroot()
+                    brief = (root.findtext("brief_description") or "").strip().replace("\\n", " ")
+                    methods = [m.attrib.get("name", "") for m in root.findall("./methods/method")[:14]]
+                    signals = [s.attrib.get("name", "") for s in root.findall("./signals/signal")[:8]]
+                    summary = f"Godot 4 Class {cls}: {brief} Methods: {', '.join(methods)}."
+                    if signals:
+                        summary += f" Signals: {', '.join(signals)}."
+                    out.append({"id": f"godot_doc_{cls.lower()}", "tool": "godot", "topic": f"Godot API {cls}", "text": summary[:700]})
+                except Exception:
+                    continue
+    return out
+
+
+def extract_blender_bpy(blender_bin: str) -> list:
+    if not blender_bin:
+        return []
+    expr = (
+        "import bpy, json; "
+        "items = ["
+        "('import_gltf', str(bpy.ops.import_scene.gltf.__doc__)), "
+        "('export_gltf', str(bpy.ops.export_scene.gltf.__doc__)), "
+        "('parent_set', str(bpy.ops.object.parent_set.__doc__)), "
+        "('armature', str(bpy.types.Armature.__doc__))"
+        "]; "
+        "print(json.dumps(items))"
+    )
+    try:
+        res = subprocess.run([blender_bin, "--background", "--factory-startup", "--python-expr", expr],
+                             capture_output=True, text=True, timeout=30)
+        for line in res.stdout.splitlines():
+            if line.startswith("[["):
+                pairs = json.loads(line)
+                return [
+                    {"id": f"blender_bpy_{k}", "tool": "blender", "topic": f"Blender bpy.{k}", "text": v.replace("\\n", " ")[:680]}
+                    for k, v in pairs
+                ]
+    except Exception:
+        pass
+    return []
+
+
+def main(out_path: str = "/opt/lilith/rag/godot_blender_rag.jsonl") -> None:
+    chunks = list(CURATED_CHUNKS)
+    chunks.extend(extract_godot_doctool("/opt/lilith/bin/godot"))
+    blender_bin = shutil.which("blender") or ""
+    chunks.extend(extract_blender_bpy(blender_bin))
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        for row in chunks:
+            f.write(json.dumps(row, ensure_ascii=False) + "\\n")
+    print(f"Wrote {len(chunks)} Godot/Blender RAG chunks to {out_path}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "/opt/lilith/rag/godot_blender_rag.jsonl")
 `,
   },
   {
     path: 'scripts/build_grimoire.py',
     language: 'bash',
     subsystem: '04 · Zero-Copy Grimoire Binary Compiler',
-    summary: 'Packs Maths, Physics, Reverse Engineering, and App Engineering cheat sheets into a sorted FNV-1a mmap binary table (grimoire.bin).',
+    summary: 'Packs Maths, Physics, Reverse Engineering, App Engineering, Blender CLI, and Godot 4 CLI cheat sheets into a sorted FNV-1a mmap binary table (grimoire.bin).',
     content: `#!/usr/bin/env python3
 import struct
 import sys
@@ -3239,6 +3937,10 @@ DEFAULT_ENTRIES = {
     "app_dp_px": "px = dp * (dpi / 160); mdpi=1x, hdpi=1.5x, xhdpi=2x, xxhdpi=3x, xxxhdpi=4x",
     "app_frame_budget": "60Hz=16.67ms | 90Hz=11.11ms | 120Hz=8.33ms per frame (UI+draw+GPU)",
     "app_gguf_ram": "Weights_MB ~ params_B * 1000 * bpw / 8; Q8_0 KV_MB ~ 2 * layers * kv_heads * head_dim * ctx * 1.06 / 1e6",
+    "blender_cli": "blender --background --factory-startup --python script.py -- <arg1> <arg2>; bpy.ops.import_scene.gltf / export_scene.gltf",
+    "blender_rig": "edit_bones Hips->Spine->Chest->Neck->Head + L/R UpperArm/LowerArm/Hand/UpperLeg/LowerLeg/Foot; parent_set(type='ARMATURE_AUTO')",
+    "godot_cli": "godot --headless --path <dir> [--check-only] [--script res://s.gd] [--doctool xml_dir] [--export-pack Preset out.pck]",
+    "godot_avatar": "GLTFDocument.append_from_file() -> Skeleton3D.set_bone_pose_rotation(idx, quat) + AnimationTree + CharacterBody3D.move_and_slide()",
 }
 
 def main(out_path: str = "grimoire.bin") -> None:
@@ -3316,7 +4018,7 @@ struct CheatSheetEntry {
   const char* formula;
 };
 
-constexpr std::array<CheatSheetEntry, 16> kBuiltinGrimoire = {{
+constexpr std::array<CheatSheetEntry, 20> kBuiltinGrimoire = {{
     {"calculus", "Maths", "d/dx(x^n)=n*x^(n-1); Taylor e^x=sum(x^n/n!); Euler: e^(i*pi)+1=0"},
     {"trig", "Maths", "sin^2+cos^2=1; sin(a+b)=sin a cos b + cos a sin b; cos(2a)=1-2sin^2(a)"},
     {"euler_rk4", "Game Physics", "RK4: k1=f(t,y), k2=f(t+h/2,y+h*k1/2), k3=f(t+h/2,y+h*k2/2), k4=f(t+h,y+h*k3); y+=h/6*(k1+2k2+2k3+k4)"},
@@ -3333,6 +4035,10 @@ constexpr std::array<CheatSheetEntry, 16> kBuiltinGrimoire = {{
     {"android_dp", "App Eng", "px = dp * (dpi/160); mdpi=1x(160), hdpi=1.5x(240), xhdpi=2x(320), xxhdpi=3x(480), xxxhdpi=4x(640)"},
     {"frame_budget", "App Eng", "Frame time budgets: 60Hz=16.67ms | 90Hz=11.11ms | 120Hz=8.33ms | 144Hz=6.94ms"},
     {"gguf_ram", "App Eng", "Weights_MB ~ params_B * 1000 * bpw / 8; Q8_0 KV_MB ~ 2 * layers * kv_heads * head_dim * ctx * 1.06 / 1e6"},
+    {"blender_cli", "Blender CLI", "blender --background --factory-startup --python script.py -- <in> <out>; bpy.ops.import_scene.gltf / export_scene.gltf"},
+    {"blender_rig", "Blender CLI", "Armature edit_bones Hips->Spine->Chest->Neck->Head + L/R UpperArm/LowerArm/Hand/UpperLeg/LowerLeg/Foot; parent_set(type='ARMATURE_AUTO')"},
+    {"godot_cli", "Godot 4 CLI", "godot --headless --path <dir> [--check-only] [--script res://s.gd] [--doctool xml_dir] [--export-pack Preset out.pck]"},
+    {"godot_avatar", "Godot 4 CLI", "GLTFDocument.append_from_file() -> Skeleton3D.set_bone_pose_rotation(idx, quat) + AnimationTree + CharacterBody3D.move_and_slide()"},
 }};
 
 struct CompiledExpr {
@@ -3475,7 +4181,11 @@ std::vector<std::string> MathsEngine::search_grimoire_domain(const std::string& 
         (std::string_view(entry.key) == "page_align" && lower.find("align") != std::string::npos) ||
         (std::string_view(entry.key) == "crypto_magic" && (lower.find("crypto") != std::string::npos || lower.find("magic") != std::string::npos)) ||
         (std::string_view(entry.key) == "frame_budget" && (lower.find("120hz") != std::string::npos || lower.find("fps") != std::string::npos)) ||
-        (std::string_view(entry.key) == "gguf_ram" && lower.find("gguf") != std::string::npos)) {
+        (std::string_view(entry.key) == "gguf_ram" && lower.find("gguf") != std::string::npos) ||
+        (std::string_view(entry.key) == "blender_cli" && (lower.find("blender") != std::string::npos || lower.find("bpy") != std::string::npos)) ||
+        (std::string_view(entry.key) == "blender_rig" && (lower.find("rig") != std::string::npos || lower.find("armature") != std::string::npos || lower.find("vrm") != std::string::npos)) ||
+        (std::string_view(entry.key) == "godot_cli" && (lower.find("godot") != std::string::npos || lower.find("doctool") != std::string::npos || lower.find("gdscript") != std::string::npos)) ||
+        (std::string_view(entry.key) == "godot_avatar" && (lower.find("skeleton3d") != std::string::npos || lower.find("vrm") != std::string::npos || lower.find("godot") != std::string::npos))) {
       hits.push_back(std::string("[") + entry.domain + "/" + entry.key + "] " + entry.formula);
       if (hits.size() >= max_hits) break;
     }

@@ -47,7 +47,7 @@ struct CheatSheetEntry {
   const char* formula;
 };
 
-constexpr std::array<CheatSheetEntry, 16> kBuiltinGrimoire = {{
+constexpr std::array<CheatSheetEntry, 20> kBuiltinGrimoire = {{
     {"calculus", "Maths", "d/dx(x^n)=n*x^(n-1); Taylor e^x=sum(x^n/n!); Euler: e^(i*pi)+1=0"},
     {"trig", "Maths", "sin^2+cos^2=1; sin(a+b)=sin a cos b + cos a sin b; cos(2a)=1-2sin^2(a)"},
     {"euler_rk4", "Game Physics", "RK4: k1=f(t,y), k2=f(t+h/2,y+h*k1/2), k3=f(t+h/2,y+h*k2/2), k4=f(t+h,y+h*k3); y+=h/6*(k1+2k2+2k3+k4)"},
@@ -64,6 +64,10 @@ constexpr std::array<CheatSheetEntry, 16> kBuiltinGrimoire = {{
     {"android_dp", "App Eng", "px = dp * (dpi/160); mdpi=1x(160), hdpi=1.5x(240), xhdpi=2x(320), xxhdpi=3x(480), xxxhdpi=4x(640)"},
     {"frame_budget", "App Eng", "Frame time budgets: 60Hz=16.67ms | 90Hz=11.11ms | 120Hz=8.33ms | 144Hz=6.94ms"},
     {"gguf_ram", "App Eng", "Weights_MB ~ params_B * 1000 * bpw / 8; Q8_0 KV_MB ~ 2 * layers * kv_heads * head_dim * ctx * 1.06 / 1e6"},
+    {"blender_cli", "Blender CLI", "blender --background --factory-startup --python script.py -- <in> <out>; bpy.ops.import_scene.gltf / export_scene.gltf"},
+    {"blender_rig", "Blender CLI", "Armature edit_bones Hips->Spine->Chest->Neck->Head + L/R UpperArm/LowerArm/Hand/UpperLeg/LowerLeg/Foot; parent_set(type='ARMATURE_AUTO')"},
+    {"godot_cli", "Godot 4 CLI", "godot --headless --path <dir> [--check-only] [--script res://s.gd] [--doctool xml_dir] [--export-pack Preset out.pck]"},
+    {"godot_avatar", "Godot 4 CLI", "GLTFDocument.append_from_file() -> Skeleton3D.set_bone_pose_rotation(idx, quat) + AnimationTree + CharacterBody3D.move_and_slide()"},
 }};
 
 struct CompiledExpr {
@@ -206,7 +210,11 @@ std::vector<std::string> MathsEngine::search_grimoire_domain(const std::string& 
         (std::string_view(entry.key) == "page_align" && lower.find("align") != std::string::npos) ||
         (std::string_view(entry.key) == "crypto_magic" && (lower.find("crypto") != std::string::npos || lower.find("magic") != std::string::npos)) ||
         (std::string_view(entry.key) == "frame_budget" && (lower.find("120hz") != std::string::npos || lower.find("fps") != std::string::npos)) ||
-        (std::string_view(entry.key) == "gguf_ram" && lower.find("gguf") != std::string::npos)) {
+        (std::string_view(entry.key) == "gguf_ram" && lower.find("gguf") != std::string::npos) ||
+        (std::string_view(entry.key) == "blender_cli" && (lower.find("blender") != std::string::npos || lower.find("bpy") != std::string::npos)) ||
+        (std::string_view(entry.key) == "blender_rig" && (lower.find("rig") != std::string::npos || lower.find("armature") != std::string::npos || lower.find("vrm") != std::string::npos)) ||
+        (std::string_view(entry.key) == "godot_cli" && (lower.find("godot") != std::string::npos || lower.find("doctool") != std::string::npos || lower.find("gdscript") != std::string::npos)) ||
+        (std::string_view(entry.key) == "godot_avatar" && (lower.find("skeleton3d") != std::string::npos || lower.find("vrm") != std::string::npos || lower.find("godot") != std::string::npos))) {
       hits.push_back(std::string("[") + entry.domain + "/" + entry.key + "] " + entry.formula);
       if (hits.size() >= max_hits) break;
     }

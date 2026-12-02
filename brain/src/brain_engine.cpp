@@ -307,6 +307,31 @@ class ResidentRuntime {
     return {};
   }
 
+  static std::string resolve_avatar_model_path(const std::string& prompt) {
+    namespace fs = std::filesystem;
+    const std::string lower = to_lower_copy(prompt);
+    static const std::vector<std::string> kAvatarDirs = {
+        "/storage/emulated/0/Download/vrm models/",
+        "/opt/lilith/models/avatars/",
+        "/workspace/avatars/",
+    };
+    std::error_code ec;
+    for (const auto& dir : kAvatarDirs) {
+      if (!fs::exists(dir, ec)) continue;
+      for (const auto& entry : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string ext = to_lower_copy(entry.path().extension().string());
+        if (ext != ".vrm" && ext != ".glb" && ext != ".gltf" && ext != ".zip" && ext != ".fbx") continue;
+        const std::string fname = to_lower_copy(entry.path().filename().string());
+        const std::string stem = to_lower_copy(entry.path().stem().string());
+        if (lower.find(fname) != std::string::npos || (!stem.empty() && stem.size() >= 4 && lower.find(stem) != std::string::npos)) {
+          return entry.path().string();
+        }
+      }
+    }
+    return {};
+  }
+
  private:
   ResidentRuntime() = default;
   std::mutex mu_;
@@ -356,6 +381,31 @@ std::string clean_sd_prompt(const std::string& raw) {
     }
   }
   return out.empty() ? raw : out;
+}
+
+bool is_blender_rig_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  const bool mentions_avatar =
+      lp.find(".vrm") != std::string::npos || lp.find(".glb") != std::string::npos ||
+      lp.find(".gltf") != std::string::npos || lp.find(".zip") != std::string::npos ||
+      lp.find("avatar") != std::string::npos || lp.find("blender") != std::string::npos;
+  const bool action_verb =
+      lp.find("auto-rig") != std::string::npos || lp.find("autorig") != std::string::npos ||
+      lp.find("retarget") != std::string::npos || lp.find("rig ") != std::string::npos ||
+      lp.find("rigging") != std::string::npos || lp.find("convert to glb") != std::string::npos ||
+      lp.find("run blender") != std::string::npos;
+  return mentions_avatar && action_verb;
+}
+
+bool is_godot_cli_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  return lp.find("run godot") != std::string::npos ||
+         lp.find("godot cli") != std::string::npos ||
+         lp.find("godot --headless") != std::string::npos ||
+         lp.find("--check-only") != std::string::npos ||
+         lp.find("--export-pack") != std::string::npos ||
+         lp.find("--doctool") != std::string::npos ||
+         lp.find("export godot") != std::string::npos;
 }
 
 }  // namespace
@@ -633,6 +683,9 @@ void execute_infer_task(
   for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
     enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
   }
+  for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
+    enriched_req.ragSnippets.push_back(tool_doc);
+  }
 
   // Optional Internet read via cpr + user-gated Android Screen / WebView actions via Harness Accessibility bridge
   const std::string lower_prompt = to_lower_copy(req.prompt);
@@ -821,6 +874,66 @@ void execute_infer_task(
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
     emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed ImageGen " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // Headless Blender CLI (.vrm/.glb/.zip bone retarget + humanoid auto-rig) inside Proot Kali
+  if (is_blender_rig_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    std::string avatar_path = ResidentRuntime::resolve_avatar_model_path(req.prompt);
+    if (avatar_path.empty()) avatar_path = "/storage/emulated/0/Download/vrm models/crimson_empress.glb";
+    const std::string out_glb = "/tmp/lilith_os/avatars/rigged_avatar.glb";
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Blender CLI: unloaded LLM for LMK safety · inspecting & rigging " + avatar_path));
+
+    if (avatar_path.size() >= 4 &&
+        (to_lower_copy(avatar_path).ends_with(".glb") || to_lower_copy(avatar_path).ends_with(".gltf"))) {
+      auto budget = maths::MathsEngine::instance().inspect_gltf_budget(avatar_path);
+      if (budget.ok) {
+        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "tinygltf pre-check -> " + budget.latexOrSummary));
+      }
+    }
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.hot_swap_plugin("plugins/blender_avatar_wrapper.lua");
+    const std::string out = lua_vm.invoke_command("blender.autorig", avatar_path, out_glb);
+    coalescer.push("[Blender Avatar Rig] " + avatar_path + " -> " + out_glb + "\n" + out + "\n");
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Blender Auto-Rig " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // Headless Godot 4 linux.arm64 CLI inside Proot Kali
+  if (is_godot_cli_request(req)) {
+    std::string mode_flag = "--check-only";
+    if (lower_prompt.find("--doctool") != std::string::npos) mode_flag = "--doctool";
+    else if (lower_prompt.find("export") != std::string::npos) mode_flag = "--export-pack";
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.hot_swap_plugin("plugins/godot_cli_wrapper.lua");
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Godot 4 Headless CLI -> " + mode_flag));
+    const std::string out = lua_vm.invoke_command("godot.run", "/workspace/godot_avatar_stage", mode_flag);
+    coalescer.push("[Godot 4 CLI " + mode_flag + "]\n" + out + "\n");
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Godot CLI " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }

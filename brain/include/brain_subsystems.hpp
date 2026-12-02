@@ -81,6 +81,11 @@ class SleepConsolidator {
       size_t max_batch = 10) const;
 };
 
+std::vector<std::string> query_tool_rag(
+    const std::string& prompt,
+    const std::string& jsonl_path = "/opt/lilith/rag/godot_blender_rag.jsonl",
+    size_t limit = 4);
+
 }  // namespace lilith::memory
 
 namespace lilith::plugins {

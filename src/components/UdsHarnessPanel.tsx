@@ -23,7 +23,7 @@ interface UdsHarnessPanelProps {
   onRecordGotcha: (entry: Omit<GotchaEntry, 'id' | 'hits'>) => void;
 }
 
-type PresetId = 'standard' | 'image-gen' | 'rea' | 'craft-vault' | 'loop-breaker' | 'screen-web';
+type PresetId = 'standard' | 'image-gen' | 'blender-rig' | 'godot-cli' | 'rea' | 'craft-vault' | 'loop-breaker' | 'screen-web';
 
 const LOCAL_MODEL_OPTIONS = [
   'Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf',
@@ -177,6 +177,22 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setSoulBanterEnabled(false);
       setAllowDeviceActions(false);
       setPrompt('Generate image: cyberpunk neon Tokyo alley in rain, cinematic volumetric lighting');
+    } else if (preset === 'blender-rig') {
+      setMode('Standard');
+      setReasoningMode('Agentic');
+      setSwarmMode('Relay');
+      setModelId('Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf');
+      setThermalThrottled(false);
+      setAllowDeviceActions(false);
+      setPrompt('Inspect and auto-rig /storage/emulated/0/Download/vrm models/crimson_empress.glb in headless Blender for AI Avatar tab.');
+    } else if (preset === 'godot-cli') {
+      setMode('Standard');
+      setReasoningMode('Agentic');
+      setSwarmMode('Relay');
+      setModelId('Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf');
+      setThermalThrottled(false);
+      setAllowDeviceActions(false);
+      setPrompt('Run Godot CLI --check-only on /workspace/godot_avatar_stage and refresh --doctool RAG docs.');
     } else if (preset === 'screen-web') {
       setMode('Standard');
       setReasoningMode('Agentic');
@@ -496,6 +512,115 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       return;
     }
 
+    const isBlenderRig =
+      (lowerPrompt.includes('.vrm') ||
+        lowerPrompt.includes('.glb') ||
+        lowerPrompt.includes('.gltf') ||
+        lowerPrompt.includes('.zip') ||
+        lowerPrompt.includes('avatar') ||
+        lowerPrompt.includes('blender')) &&
+      (lowerPrompt.includes('auto-rig') ||
+        lowerPrompt.includes('autorig') ||
+        lowerPrompt.includes('retarget') ||
+        lowerPrompt.includes('rig ') ||
+        lowerPrompt.includes('rigging') ||
+        lowerPrompt.includes('run blender'));
+
+    if (isBlenderRig) {
+      const avatarPath = '/storage/emulated/0/Download/vrm models/crimson_empress.glb';
+      const outGlb = '/tmp/lilith_os/avatars/rigged_avatar.glb';
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Blender CLI: unloaded LLM for LMK safety · inspecting & rigging ${avatarPath}`,
+        });
+      });
+      schedule(680, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: 'tinygltf pre-check -> meshes=3, skins=0 (unrigged) · running 19-bone humanoid ARMATURE_AUTO in Proot',
+        });
+      });
+      schedule(1060, () => {
+        emitInbound({
+          type: 'DYNAMIC_TAB_SCHEMA',
+          title: 'Blender Avatar Auto-Rigger',
+          schemaJson: JSON.stringify({
+            pluginId: 'blender-avatar-rig',
+            title: 'Blender Avatar Auto-Rigger',
+            layout: 'form',
+            fields: [
+              { id: 'avatarPath', type: 'text', label: 'Input VRM / GLB / ZIP', value: avatarPath },
+              { id: 'mode', type: 'metric', label: 'Pipeline Result', value: 'autorigged · 19 humanoid bones' },
+              { id: 'outputGlb', type: 'text', label: 'Output Rigged GLB', value: outGlb },
+            ],
+          }),
+        });
+        emitInbound({
+          type: 'TOKEN_DELTA',
+          delta: `[Blender Avatar Rig] ${avatarPath} -> ${outGlb}\n{"status":"ok","mode":"autorigged","meshes":3,"bones":19}\n`,
+        });
+      });
+      schedule(1340, () => {
+        emitInbound({
+          type: 'SCRATCHPAD_UPDATE',
+          text: `${scratchpad}\n- Completed Blender Auto-Rig ${reqId} -> ${outGlb}`,
+        });
+        emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Blender headless rig complete` });
+      });
+      return;
+    }
+
+    const isGodotCli =
+      lowerPrompt.includes('run godot') ||
+      lowerPrompt.includes('godot cli') ||
+      lowerPrompt.includes('godot --headless') ||
+      lowerPrompt.includes('--check-only') ||
+      lowerPrompt.includes('--export-pack') ||
+      lowerPrompt.includes('--doctool');
+
+    if (isGodotCli) {
+      const modeFlag = lowerPrompt.includes('--doctool')
+        ? '--doctool'
+        : lowerPrompt.includes('export')
+        ? '--export-pack'
+        : '--check-only';
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Godot 4 Headless CLI (${modeFlag}) · godot_blender_rag.jsonl active in Proot Kali`,
+        });
+      });
+      schedule(820, () => {
+        emitInbound({
+          type: 'DYNAMIC_TAB_SCHEMA',
+          title: 'Godot 4 Headless CLI',
+          schemaJson: JSON.stringify({
+            pluginId: 'godot-headless-cli',
+            title: 'Godot 4 Headless CLI',
+            layout: 'form',
+            fields: [
+              { id: 'projectDir', type: 'text', label: 'Godot Project Path', value: '/workspace/godot_avatar_stage' },
+              { id: 'cliPass', type: 'metric', label: 'Headless Flag', value: modeFlag },
+              { id: 'ragChunks', type: 'metric', label: 'Doctool RAG Corpus', value: '/opt/lilith/rag/godot_blender_rag.jsonl' },
+            ],
+          }),
+        });
+        emitInbound({
+          type: 'TOKEN_DELTA',
+          delta: `[Godot 4 CLI ${modeFlag}] GDScript & Skeleton3D scene validation passed (0 errors); RAG index ready.\n`,
+        });
+      });
+      schedule(1140, () => {
+        emitInbound({
+          type: 'SCRATCHPAD_UPDATE',
+          text: `${scratchpad}\n- Completed Godot CLI ${reqId} (${modeFlag})`,
+        });
+        emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Godot 4 headless CLI complete` });
+      });
+      return;
+    }
+
     if (mode === 'Craft' || prompt.includes('GITHUB_PAT')) {
       schedule(420, () => {
         emitInbound({ type: 'TASK_HEARTBEAT', detail: 'Requesting GITHUB_PAT blindly from Harness Keystore' });
@@ -744,6 +869,8 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                 [
                   ['standard', 'Speculative'],
                   ['image-gen', 'Image Gen'],
+                  ['blender-rig', 'Avatar Rig'],
+                  ['godot-cli', 'Godot CLI'],
                   ['screen-web', 'Screen & Web Click'],
                   ['rea', 'REA Proot'],
                   ['craft-vault', 'Craft + Vault'],

@@ -20,6 +20,10 @@ DEFAULT_ENTRIES = {
     "app_dp_px": "px = dp * (dpi / 160); mdpi=1x, hdpi=1.5x, xhdpi=2x, xxhdpi=3x, xxxhdpi=4x",
     "app_frame_budget": "60Hz=16.67ms | 90Hz=11.11ms | 120Hz=8.33ms per frame (UI+draw+GPU)",
     "app_gguf_ram": "Weights_MB ~ params_B * 1000 * bpw / 8; Q8_0 KV_MB ~ 2 * layers * kv_heads * head_dim * ctx * 1.06 / 1e6",
+    "blender_cli": "blender --background --factory-startup --python script.py -- <arg1> <arg2>; bpy.ops.import_scene.gltf / export_scene.gltf",
+    "blender_rig": "edit_bones Hips->Spine->Chest->Neck->Head + L/R UpperArm/LowerArm/Hand/UpperLeg/LowerLeg/Foot; parent_set(type='ARMATURE_AUTO')",
+    "godot_cli": "godot --headless --path <dir> [--check-only] [--script res://s.gd] [--doctool xml_dir] [--export-pack Preset out.pck]",
+    "godot_avatar": "GLTFDocument.append_from_file() -> Skeleton3D.set_bone_pose_rotation(idx, quat) + AnimationTree + CharacterBody3D.move_and_slide()",
 }
 
 def main(out_path: str = "grimoire.bin") -> None:

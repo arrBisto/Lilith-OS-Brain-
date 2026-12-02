@@ -171,7 +171,7 @@ export interface LockedLibrary {
 
 export interface RagSnippet {
   id: string;
-  domain: 'Core Engine' | 'Game Physics' | 'Astrophysics' | 'Calculus' | 'Security QA';
+  domain: 'Core Engine' | 'Game Physics' | 'Astrophysics' | 'Calculus' | 'Security QA' | 'Blender & Godot CLI';
   source: string;
   score: number;
   text: string;

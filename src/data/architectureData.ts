@@ -217,6 +217,20 @@ export const INITIAL_RAG_SNIPPETS: RagSnippet[] = [
     score: 0.84,
     text: 'Route closed-form symbolic integrals and Jacobian derivations to Proot Python SymPy while keeping scalar telemetry checks in ExprTK.',
   },
+  {
+    id: 'rag-06',
+    domain: 'Blender & Godot CLI',
+    source: 'godot_blender_rag.jsonl',
+    score: 0.92,
+    text: 'Godot 4 headless CLI: godot --headless --path <dir> [--check-only] [--doctool xml_dir] [--export-pack Android out.pck]. Load GLB/VRM with GLTFDocument + Skeleton3D.set_bone_pose_rotation().',
+  },
+  {
+    id: 'rag-07',
+    domain: 'Blender & Godot CLI',
+    source: 'godot_blender_rag.jsonl',
+    score: 0.90,
+    text: 'Blender headless CLI: blender --background --python blender_avatar_rig.py -- <in.vrm|glb|zip> <out.glb> unpacks ZIP, normalizes game bones to VRM Humanoid, or runs ARMATURE_AUTO heat weights.',
+  },
 ];
 
 export const INITIAL_SCRATCHPAD = `[Blackboard · Swarm Shared State]

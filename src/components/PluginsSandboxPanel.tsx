@@ -54,6 +54,36 @@ const PRESET_PLUGIN_SCHEMAS: Record<string, { description: string; command: stri
       ],
     },
   },
+  'blender-avatar-rig': {
+    description: 'Headless Blender CLI inside Proot Kali that unpacks .zip packs, retargets game-ripped skeletons, or runs 19-bone humanoid ARMATURE_AUTO rigging.',
+    command: 'proot-distro login kali -- blender --background --factory-startup --python /opt/lilith/scripts/blender_avatar_rig.py -- "/storage/emulated/0/Download/vrm models/crimson_empress.glb" /tmp/lilith_os/avatars/rigged_avatar.glb',
+    schema: {
+      pluginId: 'blender-avatar-rig',
+      title: 'Blender Avatar Auto-Rigger',
+      layout: 'form',
+      fields: [
+        { id: 'avatarPath', type: 'text', label: 'Input VRM / GLB / ZIP', value: '/storage/emulated/0/Download/vrm models/crimson_empress.glb' },
+        { id: 'rigMode', type: 'select', label: 'Pipeline Pass', value: 'auto-detect', options: ['auto-detect', 'retarget-bones', 'autorig-humanoid', 'inspect-only'] },
+        { id: 'outputGlb', type: 'text', label: 'Output Rigged GLB', value: '/tmp/lilith_os/avatars/rigged_avatar.glb' },
+        { id: 'runBlender', type: 'action', label: 'Run Headless Blender' },
+      ],
+    },
+  },
+  'godot-headless-cli': {
+    description: 'Godot 4 linux.arm64 headless CLI in Proot Kali for GDScript/scene checks, --doctool RAG extraction, and .pck export.',
+    command: 'proot-distro login kali -- /opt/lilith/bin/godot --headless --path /workspace/godot_avatar_stage --check-only --quit',
+    schema: {
+      pluginId: 'godot-headless-cli',
+      title: 'Godot 4 Headless CLI',
+      layout: 'form',
+      fields: [
+        { id: 'projectDir', type: 'text', label: 'Godot Project Path', value: '/workspace/godot_avatar_stage' },
+        { id: 'cliPass', type: 'select', label: 'Headless Action', value: '--check-only', options: ['--check-only', '--doctool', '--export-pack', '--quit'] },
+        { id: 'exportTarget', type: 'text', label: 'Output / Script Arg', value: '/tmp/lilith_os/godot_build.pck' },
+        { id: 'runGodot', type: 'action', label: 'Invoke Godot Headless' },
+      ],
+    },
+  },
 };
 
 export const PluginsSandboxPanel: React.FC = () => {
