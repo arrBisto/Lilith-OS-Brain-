@@ -17,12 +17,19 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
 
 using NdjsonEmitter = std::function<void(const std::string&)>;
 using VaultLookupFn = std::function<uds::VaultSecretResponse(const std::string& alias)>;
+using ActionDispatchFn = std::function<uds::DeviceActionResponse(
+    const std::string& actionType,
+    const std::string& target,
+    const std::string& textOrUrl,
+    int x,
+    int y)>;
 
 void execute_infer_task(
     const uds::InferRequest& req,
     const std::shared_ptr<std::atomic_bool>& cancel_flag,
     const NdjsonEmitter& emit_ndjson,
-    const VaultLookupFn& lookup_vault);
+    const VaultLookupFn& lookup_vault,
+    const ActionDispatchFn& dispatch_action = {});
 
 }  // namespace lilith::core
 

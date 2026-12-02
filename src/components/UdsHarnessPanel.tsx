@@ -13,7 +13,7 @@ import {
 } from '../types/lilith';
 import { serializePacket, validateNdjsonPacket } from '../utils/udsSimulator';
 import { DynamicTabRenderer } from './DynamicTabRenderer';
-import { Play, Square, Send, KeyRound, Trash2, Radio } from 'lucide-react';
+import { Play, Square, Send, KeyRound, Trash2, Radio, MousePointerClick } from 'lucide-react';
 
 interface UdsHarnessPanelProps {
   gotchas: GotchaEntry[];
@@ -23,7 +23,17 @@ interface UdsHarnessPanelProps {
   onRecordGotcha: (entry: Omit<GotchaEntry, 'id' | 'hits'>) => void;
 }
 
-type PresetId = 'standard' | 'rea' | 'craft-vault' | 'loop-breaker';
+type PresetId = 'standard' | 'rea' | 'craft-vault' | 'loop-breaker' | 'screen-web';
+
+const LOCAL_MODEL_OPTIONS = [
+  'Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf',
+  'qwen2.5-0.5b-Q8_0.gguf',
+  'Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+  'Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+  'Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf',
+  'Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+  'dolphin-2.6-mistral-7b.Q4_K_M.gguf',
+];
 
 export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   gotchas,
@@ -49,6 +59,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   );
   const [soulBanterEnabled, setSoulBanterEnabled] = useState(false);
   const [thermalThrottled, setThermalThrottled] = useState(false);
+  const [allowDeviceActions, setAllowDeviceActions] = useState(false);
   const [loopBreakerMaxAttempts, setLoopBreakerMaxAttempts] = useState(3);
 
   const [isRunning, setIsRunning] = useState(false);
@@ -58,6 +69,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   const [packetLogs, setPacketLogs] = useState<UdsPacketLog[]>([]);
   const [logFilter, setLogFilter] = useState<'all' | 'outbound' | 'inbound'>('all');
   const [pendingVaultAlias, setPendingVaultAlias] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<Extract<InboundMessage, { type: 'ACTION_REQUEST' }> | null>(null);
   const [vaultSecretInput, setVaultSecretInput] = useState('ghp_lilith_demo_ephemeral_token');
   const [dynamicTab, setDynamicTab] = useState<DynamicTabSchema | null>(null);
   const [harnessBuildingSignal, setHarnessBuildingSignal] = useState(false);
@@ -65,6 +77,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
 
   const timersRef = useRef<number[]>([]);
   const vaultResolveRef = useRef<((found: boolean, secret: string) => void) | null>(null);
+  const actionResolveRef = useRef<((approved: boolean) => void) | null>(null);
 
   const clearTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -112,6 +125,9 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     } else if (msg.type === 'VAULT_SECRET_REQUEST') {
       setPendingVaultAlias(msg.alias);
       setLifecycleState(`Waiting for Blind Vault · ${msg.alias}`);
+    } else if (msg.type === 'ACTION_REQUEST') {
+      setPendingAction(msg);
+      setLifecycleState(`Waiting for User Action Consent · ${msg.actionType}`);
     } else if (msg.type === 'DYNAMIC_TAB_SCHEMA') {
       try {
         const parsed = JSON.parse(msg.schemaJson) as DynamicTabSchema;
@@ -143,13 +159,23 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setMode('Standard');
       setReasoningMode('Fast');
       setSwarmMode('Relay');
+      setModelId('Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf');
       setThermalThrottled(false);
       setSoulBanterEnabled(false);
+      setAllowDeviceActions(false);
       setPrompt('Benchmark 0.5B draft + 3B verifier speculative decoding with mmap KV prefix reuse.');
+    } else if (preset === 'screen-web') {
+      setMode('Standard');
+      setReasoningMode('Agentic');
+      setSwarmMode('Relay');
+      setModelId('Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf');
+      setAllowDeviceActions(true);
+      setPrompt('Check https://example.com and tap the "More information" button on my phone screen.');
     } else if (preset === 'rea') {
       setMode('REA');
       setReasoningMode('Agentic');
       setSwarmMode('Hybrid');
+      setModelId('Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf');
       setPrompt('Run morluto/rea inside Proot Kali Linux on /workspace/samples/libtarget.so and inspect JNI exports.');
     } else if (preset === 'craft-vault') {
       setMode('Craft');
@@ -175,6 +201,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     swarmMode,
     soulBanterEnabled,
     thermalThrottled,
+    allowDeviceActions,
     loopBreakerMaxAttempts,
     activeBotName,
     activeBotPrompt,
@@ -251,6 +278,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     setIsRunning(true);
     setStreamedOutput('');
     setPendingVaultAlias(null);
+    setPendingAction(null);
     const payload = buildInferPayload(reqId);
     appendPacket('outbound', payload);
 
@@ -299,6 +327,82 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
           error: `Loop Breaker triggered after ${loopBreakerMaxAttempts} consecutive identical failures; Gotcha persisted.`,
         });
       });
+      return;
+    }
+
+    const lowerPrompt = prompt.toLowerCase();
+    const wantsClickOrScreen =
+      lowerPrompt.includes('tap ') ||
+      lowerPrompt.includes('click ') ||
+      lowerPrompt.includes('press ') ||
+      lowerPrompt.includes('swipe ') ||
+      lowerPrompt.includes('phone screen') ||
+      lowerPrompt.includes('on screen');
+
+    if (wantsClickOrScreen) {
+      if (!allowDeviceActions) {
+        schedule(320, () => {
+          emitInbound({
+            type: 'TASK_HEARTBEAT',
+            detail: 'DeviceAction Gate: blocked screen/web click (enable Allow Screen/Web to grant explicit user consent)',
+          });
+        });
+        schedule(650, () => {
+          emitInbound({
+            type: 'TOKEN_DELTA',
+            delta: '[Action Gate] Blocked screen or webpage click because Allow Screen/Web is OFF.\n',
+          });
+        });
+        schedule(980, () => {
+          emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Action safely blocked without user consent` });
+        });
+        return;
+      }
+
+      const urlMatch = prompt.match(/https?:\/\/[^\s)"']+/);
+      const actType = urlMatch ? 'web_click' : 'screen_tap';
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Requesting explicit Harness Accessibility/WebView approval for ${actType}`,
+        });
+        emitInbound({
+          type: 'ACTION_REQUEST',
+          requestId: reqId,
+          actionId: `act-${Date.now().toString(36)}`,
+          actionType: actType,
+          target: prompt,
+          textOrUrl: urlMatch?.[0] ?? '',
+          x: 540,
+          y: 1240,
+        });
+      });
+
+      actionResolveRef.current = (approved) => {
+        const resp: OutboundMessage = {
+          type: 'ACTION_RESPONSE',
+          requestId: reqId,
+          actionId: `act-${reqId}`,
+          actionType: actType,
+          approved,
+          ok: approved,
+          observation: approved
+            ? urlMatch
+              ? `WebView / Accessibility tapped target on ${urlMatch[0]} (mmproj vision + UI tree verified)`
+              : 'AccessibilityService dispatchGesture tapped (540, 1240) on active phone screen'
+            : 'User declined screen/web action in Harness',
+          screenshotPath: approved ? '/tmp/lilith_os/screen_capture.png' : undefined,
+        };
+        appendPacket('outbound', resp);
+        setPendingAction(null);
+
+        const msg = approved
+          ? `[${activeBotName}] Screen/Web action executed: ${resp.observation}\n`
+          : `[${activeBotName}] Action cancelled cleanly by user confirmation gate.\n`;
+
+        schedule(240, () => emitInbound({ type: 'TOKEN_DELTA', delta: msg }));
+        schedule(560, () => emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · ${approved ? 'Action completed' : 'Action declined'}` }));
+      };
       return;
     }
 
@@ -430,7 +534,9 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     if (!activeRequestId) return;
     clearTimers();
     setPendingVaultAlias(null);
+    setPendingAction(null);
     vaultResolveRef.current = null;
+    actionResolveRef.current = null;
     appendPacket('outbound', { type: 'CANCEL_TASK', requestId: activeRequestId });
     emitInbound({ type: 'TASK_FAILED', error: `Task ${activeRequestId} cancelled by Harness` });
   };
@@ -448,7 +554,9 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       } else if (parsed.type === 'CANCEL_TASK' && isRunning) {
         clearTimers();
         setPendingVaultAlias(null);
+        setPendingAction(null);
         vaultResolveRef.current = null;
+        actionResolveRef.current = null;
         emitInbound({
           type: 'TASK_FAILED',
           error: `Task ${parsed.requestId || activeRequestId || 'unknown'} cancelled by Harness`,
@@ -545,6 +653,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               {(
                 [
                   ['standard', 'Speculative'],
+                  ['screen-web', 'Screen & Web Click'],
                   ['rea', 'REA Proot'],
                   ['craft-vault', 'Craft + Vault'],
                   ['loop-breaker', 'Loop Breaker'],
@@ -619,10 +728,16 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">GGUF Model ID</span>
               <input
                 type="text"
+                list="lilith-local-models"
                 value={modelId}
                 onChange={(e) => setModelId(e.target.value)}
                 className="w-full px-2.5 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
               />
+              <datalist id="lilith-local-models">
+                {LOCAL_MODEL_OPTIONS.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
             </label>
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Active Bot Name</span>
@@ -657,7 +772,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
             />
           </label>
 
-          <div className="grid grid-cols-3 gap-3 pt-1">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
             <button
               type="button"
               onClick={() => setSoulBanterEnabled((v) => !v)}
@@ -680,6 +795,18 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               }`}
             >
               Thermal: {thermalThrottled ? 'LITTLE' : 'Big'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAllowDeviceActions((v) => !v)}
+              className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                allowDeviceActions
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Screen/Web: {allowDeviceActions ? 'Armed' : 'Off'}
             </button>
 
             <label className="flex items-center justify-between px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs">
@@ -749,6 +876,39 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                   className="px-3 py-1.5 text-xs font-medium rounded bg-rose-600 hover:bg-rose-700 text-white whitespace-nowrap shrink-0"
                 >
                   Deny (found=false)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Screen / Web Action Approval Prompt if triggered */}
+          {pendingAction && (
+            <div className="border border-sky-300 dark:border-sky-700 rounded-lg bg-sky-50 dark:bg-sky-950/30 p-4 space-y-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-sky-900 dark:text-sky-200">
+                <MousePointerClick className="w-4 h-4" />
+                <span>Inbound ACTION_REQUEST · {pendingAction.actionType}</span>
+              </div>
+              <p className="text-xs text-sky-800 dark:text-sky-300 font-mono break-all">
+                Target: {pendingAction.target}
+                {pendingAction.textOrUrl ? ` · URL: ${pendingAction.textOrUrl}` : ''}
+                {typeof pendingAction.x === 'number' && pendingAction.x >= 0
+                  ? ` · Coords: (${pendingAction.x}, ${pendingAction.y})`
+                  : ''}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => actionResolveRef.current?.(true)}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white whitespace-nowrap shrink-0"
+                >
+                  Approve Tap / Web Action
+                </button>
+                <button
+                  type="button"
+                  onClick={() => actionResolveRef.current?.(false)}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-rose-600 hover:bg-rose-700 text-white whitespace-nowrap shrink-0"
+                >
+                  Decline Action
                 </button>
               </div>
             </div>

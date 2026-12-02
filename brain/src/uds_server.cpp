@@ -189,6 +189,33 @@ VaultSecretResponse UdsServer::request_vault_secret(
   return future.get();
 }
 
+DeviceActionResponse UdsServer::request_device_action(
+    const std::shared_ptr<ClientSession>& session,
+    const std::string& requestId,
+    const std::string& actionType,
+    const std::string& target,
+    const std::string& textOrUrl,
+    int x,
+    int y) {
+  static std::atomic<uint64_t> seq{1};
+  const std::string actionId = "act-" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+  const std::string scoped_key = requestId.empty() ? actionId : (requestId + ":" + actionId);
+
+  std::promise<DeviceActionResponse> promise;
+  auto future = promise.get_future();
+  {
+    std::lock_guard<std::mutex> lock(action_mu_);
+    pending_actions_[scoped_key] = std::move(promise);
+  }
+  send_line(session, encode_action_request(requestId, actionId, actionType, target, textOrUrl, x, y));
+  if (future.wait_for(std::chrono::seconds(45)) == std::future_status::timeout) {
+    std::lock_guard<std::mutex> lock(action_mu_);
+    pending_actions_.erase(scoped_key);
+    return DeviceActionResponse{requestId, actionId, actionType, false, false, "Timed out waiting for Harness approval", ""};
+  }
+  return future.get();
+}
+
 void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
   std::string buffer;
   char chunk[4096];
@@ -261,7 +288,10 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
           req,
           cancel_flag,
           [this, session](const std::string& frame) { send_line(session, frame); },
-          [this, session, req_id](const std::string& alias) { return request_vault_secret(session, req_id, alias); });
+          [this, session, req_id](const std::string& alias) { return request_vault_secret(session, req_id, alias); },
+          [this, session, req_id](const std::string& actionType, const std::string& target, const std::string& textOrUrl, int x, int y) {
+            return request_device_action(session, req_id, actionType, target, textOrUrl, x, y);
+          });
       {
         std::lock_guard<std::mutex> lock(cancel_mu_);
         cancel_flags_.erase(req_id);
@@ -287,6 +317,25 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
     } else if (auto fallback_it = pending_vault_.find(resp.alias); fallback_it != pending_vault_.end()) {
       fallback_it->second.set_value(std::move(resp));
       pending_vault_.erase(fallback_it);
+    }
+  } else if (type == "ACTION_RESPONSE") {
+    DeviceActionResponse resp{
+        safe_val<std::string>(msg, "requestId", ""),
+        safe_val<std::string>(msg, "actionId", ""),
+        safe_val<std::string>(msg, "actionType", ""),
+        safe_val<bool>(msg, "approved", false),
+        safe_val<bool>(msg, "ok", false),
+        safe_val<std::string>(msg, "observation", ""),
+        safe_val<std::string>(msg, "screenshotPath", ""),
+    };
+    const std::string scoped_key = resp.requestId.empty() ? resp.actionId : (resp.requestId + ":" + resp.actionId);
+    std::lock_guard<std::mutex> lock(action_mu_);
+    if (auto it = pending_actions_.find(scoped_key); it != pending_actions_.end()) {
+      it->second.set_value(std::move(resp));
+      pending_actions_.erase(it);
+    } else if (auto fallback_it = pending_actions_.find(resp.actionId); fallback_it != pending_actions_.end()) {
+      fallback_it->second.set_value(std::move(resp));
+      pending_actions_.erase(fallback_it);
     }
   } else if (type == "CANCEL_TASK") {
     const auto req_id = safe_val<std::string>(msg, "requestId", "");

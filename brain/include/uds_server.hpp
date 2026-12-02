@@ -35,6 +35,14 @@ class UdsServer {
       const std::shared_ptr<ClientSession>& session,
       const std::string& requestId,
       const std::string& alias);
+  DeviceActionResponse request_device_action(
+      const std::shared_ptr<ClientSession>& session,
+      const std::string& requestId,
+      const std::string& actionType,
+      const std::string& target,
+      const std::string& textOrUrl = "",
+      int x = -1,
+      int y = -1);
 
   static uint64_t read_mem_available_mb();
 
@@ -52,11 +60,13 @@ class UdsServer {
   std::atomic_bool harness_building_{false};
   std::atomic_bool device_charging_{false};
   std::mutex vault_mu_;
+  std::mutex action_mu_;
   std::mutex cancel_mu_;
   std::mutex activity_mu_;
   std::condition_variable sleep_cv_;
   std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
   std::unordered_map<std::string, std::promise<VaultSecretResponse>> pending_vault_;
+  std::unordered_map<std::string, std::promise<DeviceActionResponse>> pending_actions_;
   std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>> cancel_flags_;
   std::thread sleep_thread_;
 };

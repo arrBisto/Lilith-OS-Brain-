@@ -264,6 +264,7 @@ struct InferRequest {
   std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
   bool soulBanterEnabled = false;
   bool thermalThrottled = false;
+  bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
   int loopBreakerMaxAttempts = 3;
   std::string activeBotName;
   std::string activeBotPrompt;
@@ -280,6 +281,16 @@ struct VaultSecretResponse {
   std::string alias;
   std::string secret;
   bool found = false;
+};
+
+struct DeviceActionResponse {
+  std::string requestId;
+  std::string actionId;
+  std::string actionType;
+  bool approved = false;
+  bool ok = false;
+  std::string observation;
+  std::string screenshotPath;
 };
 
 template <typename T>
@@ -319,6 +330,7 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
+  req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
   req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
   req.activeBotName = safe_val<std::string>(j, "activeBotName", "Lilith");
   req.activeBotPrompt = safe_val<std::string>(j, "activeBotPrompt", "");
@@ -346,6 +358,27 @@ inline std::string encode_token_delta(const std::string& delta) {
 inline std::string encode_vault_request(const std::string& alias, const std::string& requestId = "") {
   nlohmann::json j{{"type", "VAULT_SECRET_REQUEST"}, {"alias", alias}};
   if (!requestId.empty()) j["requestId"] = requestId;
+  return j.dump() + "\\n";
+}
+
+inline std::string encode_action_request(
+    const std::string& requestId,
+    const std::string& actionId,
+    const std::string& actionType,
+    const std::string& target,
+    const std::string& textOrUrl = "",
+    int x = -1,
+    int y = -1) {
+  nlohmann::json j{
+      {"type", "ACTION_REQUEST"},
+      {"requestId", requestId},
+      {"actionId", actionId},
+      {"actionType", actionType},
+      {"target", target},
+      {"textOrUrl", textOrUrl},
+      {"x", x},
+      {"y", y},
+  };
   return j.dump() + "\\n";
 }
 
@@ -422,6 +455,14 @@ class UdsServer {
       const std::shared_ptr<ClientSession>& session,
       const std::string& requestId,
       const std::string& alias);
+  DeviceActionResponse request_device_action(
+      const std::shared_ptr<ClientSession>& session,
+      const std::string& requestId,
+      const std::string& actionType,
+      const std::string& target,
+      const std::string& textOrUrl = "",
+      int x = -1,
+      int y = -1);
 
   static uint64_t read_mem_available_mb();
 
@@ -439,11 +480,13 @@ class UdsServer {
   std::atomic_bool harness_building_{false};
   std::atomic_bool device_charging_{false};
   std::mutex vault_mu_;
+  std::mutex action_mu_;
   std::mutex cancel_mu_;
   std::mutex activity_mu_;
   std::condition_variable sleep_cv_;
   std::chrono::steady_clock::time_point last_activity_tp_{std::chrono::steady_clock::now()};
   std::unordered_map<std::string, std::promise<VaultSecretResponse>> pending_vault_;
+  std::unordered_map<std::string, std::promise<DeviceActionResponse>> pending_actions_;
   std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>> cancel_flags_;
   std::thread sleep_thread_;
 };
@@ -475,12 +518,19 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
 
 using NdjsonEmitter = std::function<void(const std::string&)>;
 using VaultLookupFn = std::function<uds::VaultSecretResponse(const std::string& alias)>;
+using ActionDispatchFn = std::function<uds::DeviceActionResponse(
+    const std::string& actionType,
+    const std::string& target,
+    const std::string& textOrUrl,
+    int x,
+    int y)>;
 
 void execute_infer_task(
     const uds::InferRequest& req,
     const std::shared_ptr<std::atomic_bool>& cancel_flag,
     const NdjsonEmitter& emit_ndjson,
-    const VaultLookupFn& lookup_vault);
+    const VaultLookupFn& lookup_vault,
+    const ActionDispatchFn& dispatch_action = {});
 
 }  // namespace lilith::core
 
@@ -1148,6 +1198,33 @@ VaultSecretResponse UdsServer::request_vault_secret(
   return future.get();
 }
 
+DeviceActionResponse UdsServer::request_device_action(
+    const std::shared_ptr<ClientSession>& session,
+    const std::string& requestId,
+    const std::string& actionType,
+    const std::string& target,
+    const std::string& textOrUrl,
+    int x,
+    int y) {
+  static std::atomic<uint64_t> seq{1};
+  const std::string actionId = "act-" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+  const std::string scoped_key = requestId.empty() ? actionId : (requestId + ":" + actionId);
+
+  std::promise<DeviceActionResponse> promise;
+  auto future = promise.get_future();
+  {
+    std::lock_guard<std::mutex> lock(action_mu_);
+    pending_actions_[scoped_key] = std::move(promise);
+  }
+  send_line(session, encode_action_request(requestId, actionId, actionType, target, textOrUrl, x, y));
+  if (future.wait_for(std::chrono::seconds(45)) == std::future_status::timeout) {
+    std::lock_guard<std::mutex> lock(action_mu_);
+    pending_actions_.erase(scoped_key);
+    return DeviceActionResponse{requestId, actionId, actionType, false, false, "Timed out waiting for Harness approval", ""};
+  }
+  return future.get();
+}
+
 void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
   std::string buffer;
   char chunk[4096];
@@ -1220,7 +1297,10 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
           req,
           cancel_flag,
           [this, session](const std::string& frame) { send_line(session, frame); },
-          [this, session, req_id](const std::string& alias) { return request_vault_secret(session, req_id, alias); });
+          [this, session, req_id](const std::string& alias) { return request_vault_secret(session, req_id, alias); },
+          [this, session, req_id](const std::string& actionType, const std::string& target, const std::string& textOrUrl, int x, int y) {
+            return request_device_action(session, req_id, actionType, target, textOrUrl, x, y);
+          });
       {
         std::lock_guard<std::mutex> lock(cancel_mu_);
         cancel_flags_.erase(req_id);
@@ -1247,6 +1327,25 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
       fallback_it->second.set_value(std::move(resp));
       pending_vault_.erase(fallback_it);
     }
+  } else if (type == "ACTION_RESPONSE") {
+    DeviceActionResponse resp{
+        safe_val<std::string>(msg, "requestId", ""),
+        safe_val<std::string>(msg, "actionId", ""),
+        safe_val<std::string>(msg, "actionType", ""),
+        safe_val<bool>(msg, "approved", false),
+        safe_val<bool>(msg, "ok", false),
+        safe_val<std::string>(msg, "observation", ""),
+        safe_val<std::string>(msg, "screenshotPath", ""),
+    };
+    const std::string scoped_key = resp.requestId.empty() ? resp.actionId : (resp.requestId + ":" + resp.actionId);
+    std::lock_guard<std::mutex> lock(action_mu_);
+    if (auto it = pending_actions_.find(scoped_key); it != pending_actions_.end()) {
+      it->second.set_value(std::move(resp));
+      pending_actions_.erase(it);
+    } else if (auto fallback_it = pending_actions_.find(resp.actionId); fallback_it != pending_actions_.end()) {
+      fallback_it->second.set_value(std::move(resp));
+      pending_actions_.erase(fallback_it);
+    }
   } else if (type == "CANCEL_TASK") {
     const auto req_id = safe_val<std::string>(msg, "requestId", "");
     std::lock_guard<std::mutex> lock(cancel_mu_);
@@ -1271,10 +1370,12 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
 #include <sys/mman.h>
 #include <llama.h>
 #include <miniz.h>
+#include <cpr/cpr.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -1290,7 +1391,72 @@ namespace lilith::core {
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 
-// Keeps active llama_model/llama_context, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
+namespace {
+
+std::string to_lower_copy(std::string s) {
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+std::string extract_first_url(const std::string& prompt) {
+  size_t pos = prompt.find("https://");
+  if (pos == std::string::npos) pos = prompt.find("http://");
+  if (pos == std::string::npos) return {};
+  size_t end = pos;
+  while (end < prompt.size() && !std::isspace(static_cast<unsigned char>(prompt[end])) &&
+         prompt[end] != ')' && prompt[end] != '"' && prompt[end] != '\'') {
+    ++end;
+  }
+  return prompt.substr(pos, end - pos);
+}
+
+std::string strip_html_compact(const std::string& html, size_t max_chars = 1800) {
+  std::string out;
+  out.reserve(std::min(html.size(), max_chars));
+  bool in_tag = false;
+  bool last_space = true;
+  for (char ch : html) {
+    if (ch == '<') {
+      in_tag = true;
+      continue;
+    }
+    if (ch == '>') {
+      in_tag = false;
+      if (!last_space) {
+        out.push_back(' ');
+        last_space = true;
+      }
+      continue;
+    }
+    if (in_tag) continue;
+    if (std::isspace(static_cast<unsigned char>(ch))) {
+      if (!last_space) {
+        out.push_back(' ');
+        last_space = true;
+      }
+    } else {
+      out.push_back(ch);
+      last_space = false;
+    }
+    if (out.size() >= max_chars) break;
+  }
+  return out;
+}
+
+std::string fetch_webpage_cpr(const std::string& url) {
+  auto r = cpr::Get(
+      cpr::Url{url},
+      cpr::Timeout{5000},
+      cpr::Header{{"User-Agent", "Lilith-OS-Brain/1.0"}});
+  if (r.error || r.status_code < 200 || r.status_code >= 400 || r.text.empty()) {
+    return {};
+  }
+  return strip_html_compact(r.text, 1800);
+}
+
+}  // namespace
+
+// Keeps active llama_model/llama_context, mmproj vision projector path, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
 class ResidentRuntime {
  public:
   static ResidentRuntime& instance() {
@@ -1353,16 +1519,50 @@ class ResidentRuntime {
     return *lua_vm_;
   }
 
+  static const std::vector<std::string>& model_search_dirs() {
+    static const std::vector<std::string> kDirs = {
+        "/storage/emulated/0/Download/Ai offline models/",
+        "/data/local/tmp/models/",
+        "/opt/lilith/models/",
+        "models/",
+    };
+    return kDirs;
+  }
+
   static std::string resolve_gguf_path(const std::string& model_id) {
     namespace fs = std::filesystem;
     if (fs::exists(model_id)) return model_id;
-    const std::string candidates[] = {
-        "/data/local/tmp/models/" + model_id + ".gguf",
-        "/opt/lilith/models/" + model_id + ".gguf",
-        "models/" + model_id + ".gguf",
-    };
-    for (const auto& path : candidates) {
-      if (fs::exists(path)) return path;
+    const bool has_ext = model_id.size() >= 5 && model_id.compare(model_id.size() - 5, 5, ".gguf") == 0;
+    for (const auto& dir : model_search_dirs()) {
+      const std::string direct = dir + model_id;
+      if (fs::exists(direct)) return direct;
+      if (!has_ext) {
+        const std::string with_ext = direct + ".gguf";
+        if (fs::exists(with_ext)) return with_ext;
+      }
+    }
+    return {};
+  }
+
+  static std::string resolve_mmproj_path(const std::string& model_id) {
+    namespace fs = std::filesystem;
+    const std::string lower = to_lower_copy(model_id);
+    std::vector<std::string> hints;
+    if (lower.find("qwen3.5-4b") != std::string::npos) {
+      hints.push_back("mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf");
+    } else if (lower.find("qwen3.5-9b") != std::string::npos) {
+      hints.push_back("mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf");
+    } else if (lower.find("gemma-4-e4b") != std::string::npos) {
+      hints.push_back("mmproj-Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-f16.gguf");
+    }
+    const std::string stem = fs::path(model_id).filename().string();
+    if (!stem.empty()) hints.push_back("mmproj-" + stem);
+
+    for (const auto& dir : model_search_dirs()) {
+      for (const auto& hint : hints) {
+        const std::string candidate = dir + hint;
+        if (fs::exists(candidate)) return candidate;
+      }
     }
     return {};
   }
@@ -1373,8 +1573,10 @@ class ResidentRuntime {
       const llama_context_params& cparams,
       llama_model*& out_model,
       llama_context*& out_ctx,
+      std::string& out_mmproj_path,
       std::unique_lock<std::mutex>& out_lock) {
     out_lock = std::unique_lock<std::mutex>(llama_mu_);
+    out_mmproj_path = resolve_mmproj_path(model_id);
     const std::string path = resolve_gguf_path(model_id);
     if (path.empty()) return false;
 
@@ -1396,7 +1598,9 @@ class ResidentRuntime {
         return false;
       }
       loaded_model_path_ = path;
-      spdlog::info("Resident llama.cpp weights mmap'd: {}", loaded_model_path_);
+      loaded_mmproj_path_ = out_mmproj_path;
+      spdlog::info("Resident llama.cpp weights mmap'd: {} (mmproj={})",
+                   loaded_model_path_, loaded_mmproj_path_.empty() ? "none" : loaded_mmproj_path_);
     }
 
     out_model = llama_model_;
@@ -1419,6 +1623,7 @@ class ResidentRuntime {
   llama_model* llama_model_ = nullptr;
   llama_context* llama_ctx_ = nullptr;
   std::string loaded_model_path_;
+  std::string loaded_mmproj_path_;
 };
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
@@ -1640,7 +1845,8 @@ void execute_infer_task(
     const uds::InferRequest& req,
     const std::shared_ptr<std::atomic_bool>& cancel_flag,
     const NdjsonEmitter& emit_ndjson,
-    const VaultLookupFn& lookup_vault) {
+    const VaultLookupFn& lookup_vault,
+    const ActionDispatchFn& dispatch_action) {
   pin_thread_cluster(CoreCluster::BigCores, req.thermalThrottled);
 
   // Reuse resident SoulMatrixEngine + open LMDB env instead of reopening per turn
@@ -1692,6 +1898,57 @@ void execute_infer_task(
   }
   for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
     enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
+  }
+
+  // Optional Internet read via cpr + user-gated Android Screen / WebView actions via Harness Accessibility bridge
+  const std::string lower_prompt = to_lower_copy(req.prompt);
+  const std::string target_url = extract_first_url(req.prompt);
+  const bool wants_screen_or_click =
+      lower_prompt.find("tap ") != std::string::npos ||
+      lower_prompt.find("click ") != std::string::npos ||
+      lower_prompt.find("press ") != std::string::npos ||
+      lower_prompt.find("swipe ") != std::string::npos ||
+      lower_prompt.find("phone screen") != std::string::npos ||
+      lower_prompt.find("on screen") != std::string::npos;
+
+  if (!target_url.empty() && !wants_screen_or_click) {
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "WebReader (cpr) fetching " + target_url));
+    const std::string web_text = fetch_webpage_cpr(target_url);
+    if (!web_text.empty()) {
+      enriched_req.ragSnippets.push_back("Live Webpage (" + target_url + "): " + web_text);
+    }
+  } else if (wants_screen_or_click) {
+    if (!req.allowDeviceActions) {
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "DeviceAction Gate: blocked screen/web click (allowDeviceActions=false until user explicitly approves)"));
+      enriched_req.ragSnippets.push_back(
+          "Action Policy: Screen tapping or live web clicking requires allowDeviceActions=true from the user.");
+    } else if (dispatch_action) {
+      const std::string action_kind = !target_url.empty() ? "web_click" : "screen_tap";
+      const auto dump_res = dispatch_action("screen_dump", "active_window", target_url, -1, -1);
+      if (dump_res.approved && dump_res.ok && !dump_res.observation.empty()) {
+        enriched_req.ragSnippets.push_back("Screen Observation: " + dump_res.observation);
+      }
+      if (!dump_res.screenshotPath.empty()) {
+        const std::string mmproj = ResidentRuntime::resolve_mmproj_path(req.modelId);
+        enriched_req.ragSnippets.push_back(
+            "Screen Screenshot: " + dump_res.screenshotPath +
+            (mmproj.empty() ? "" : (" (mmproj ready: " + mmproj + ")")));
+      }
+      if (dump_res.approved) {
+        const auto act_res = dispatch_action(action_kind, req.prompt, target_url, -1, -1);
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "DeviceAction [" + action_kind + "] approved=" + (act_res.approved ? "true" : "false") +
+                " ok=" + (act_res.ok ? "true" : "false") + " -> " + act_res.observation));
+        if (!act_res.observation.empty()) {
+          enriched_req.ragSnippets.push_back("Action Execution Result: " + act_res.observation);
+        }
+      } else {
+        enriched_req.ragSnippets.push_back("Action Cancelled: user declined screen/web action in Harness.");
+      }
+    }
   }
 
   DirectiveEngine directives;
@@ -1786,8 +2043,12 @@ void execute_infer_task(
 
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
+    std::string mmproj_path;
     std::unique_lock<std::mutex> llama_lock;
-    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, llama_lock)) {
+    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
+      if (!mmproj_path.empty()) {
+        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+      }
       const llama_vocab* vocab = llama_model_get_vocab(model);
       const std::string formatted_prompt =
           system_prompt + "\\nUser: " + req.prompt + "\\nAssistant:";
@@ -1834,7 +2095,8 @@ void execute_infer_task(
       }
     } else {
       model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId +
-                    " (mount .gguf weights under models/ to stream live tokens).";
+                    " (scanning /Download/Ai offline models & models/" +
+                    (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
       if (voice_avatar_mode) {
         clause_tts.push_token(model_reply);
         clause_tts.flush_clause();

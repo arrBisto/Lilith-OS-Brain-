@@ -43,6 +43,7 @@ export interface InferRequestPayload {
   swarmMode: SwarmMode;
   soulBanterEnabled: boolean;
   thermalThrottled: boolean;
+  allowDeviceActions: boolean;
   loopBreakerMaxAttempts: number;
   activeBotName: string;
   activeBotPrompt: string;
@@ -69,6 +70,16 @@ export type OutboundMessage =
       secret: string;
       found: boolean;
     }
+  | {
+      type: 'ACTION_RESPONSE';
+      requestId: string;
+      actionId: string;
+      actionType: 'screen_dump' | 'screen_tap' | 'web_click' | 'web_fetch';
+      approved: boolean;
+      ok: boolean;
+      observation: string;
+      screenshotPath?: string;
+    }
   | { type: 'HARNESS_ACTIVITY'; building: boolean; taskLabel?: string; charging?: boolean }
   | { type: 'VOICE_PREWARM'; botName: string; modelId?: string; thermalThrottled?: boolean }
   | { type: 'CANCEL_TASK'; requestId: string };
@@ -79,6 +90,16 @@ export type InboundMessage =
   | { type: 'TASK_HEARTBEAT'; detail: string }
   | { type: 'TOKEN_DELTA'; delta: string }
   | { type: 'VAULT_SECRET_REQUEST'; alias: string }
+  | {
+      type: 'ACTION_REQUEST';
+      requestId: string;
+      actionId: string;
+      actionType: 'screen_dump' | 'screen_tap' | 'web_click' | 'web_fetch';
+      target: string;
+      textOrUrl?: string;
+      x?: number;
+      y?: number;
+    }
   | { type: 'DYNAMIC_TAB_SCHEMA'; title: string; schemaJson: string }
   | { type: 'SCRATCHPAD_UPDATE'; text: string }
   | {

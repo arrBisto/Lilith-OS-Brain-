@@ -41,6 +41,7 @@ struct InferRequest {
   std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
   bool soulBanterEnabled = false;
   bool thermalThrottled = false;
+  bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
   int loopBreakerMaxAttempts = 3;
   std::string activeBotName;
   std::string activeBotPrompt;
@@ -57,6 +58,16 @@ struct VaultSecretResponse {
   std::string alias;
   std::string secret;
   bool found = false;
+};
+
+struct DeviceActionResponse {
+  std::string requestId;
+  std::string actionId;
+  std::string actionType;
+  bool approved = false;
+  bool ok = false;
+  std::string observation;
+  std::string screenshotPath;
 };
 
 template <typename T>
@@ -96,6 +107,7 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
+  req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
   req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
   req.activeBotName = safe_val<std::string>(j, "activeBotName", "Lilith");
   req.activeBotPrompt = safe_val<std::string>(j, "activeBotPrompt", "");
@@ -123,6 +135,27 @@ inline std::string encode_token_delta(const std::string& delta) {
 inline std::string encode_vault_request(const std::string& alias, const std::string& requestId = "") {
   nlohmann::json j{{"type", "VAULT_SECRET_REQUEST"}, {"alias", alias}};
   if (!requestId.empty()) j["requestId"] = requestId;
+  return j.dump() + "\n";
+}
+
+inline std::string encode_action_request(
+    const std::string& requestId,
+    const std::string& actionId,
+    const std::string& actionType,
+    const std::string& target,
+    const std::string& textOrUrl = "",
+    int x = -1,
+    int y = -1) {
+  nlohmann::json j{
+      {"type", "ACTION_REQUEST"},
+      {"requestId", requestId},
+      {"actionId", actionId},
+      {"actionType", actionType},
+      {"target", target},
+      {"textOrUrl", textOrUrl},
+      {"x", x},
+      {"y", y},
+  };
   return j.dump() + "\n";
 }
 

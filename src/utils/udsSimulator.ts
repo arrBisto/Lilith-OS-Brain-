@@ -9,6 +9,7 @@ const VALID_OUTBOUND_TYPES = new Set([
   'PING',
   'INFER_REQUEST',
   'VAULT_SECRET_RESPONSE',
+  'ACTION_RESPONSE',
   'HARNESS_ACTIVITY',
   'VOICE_PREWARM',
   'CANCEL_TASK',
@@ -20,6 +21,7 @@ const VALID_INBOUND_TYPES = new Set([
   'TASK_HEARTBEAT',
   'TOKEN_DELTA',
   'VAULT_SECRET_REQUEST',
+  'ACTION_REQUEST',
   'DYNAMIC_TAB_SCHEMA',
   'SCRATCHPAD_UPDATE',
   'GOTCHA_RECORD',
@@ -62,6 +64,18 @@ export function validateNdjsonPacket(
     if (parsed.type === 'VAULT_SECRET_RESPONSE') {
       if (typeof parsed.alias !== 'string' || typeof parsed.found !== 'boolean') {
         return { valid: false, note: 'VAULT_SECRET_RESPONSE requires alias and boolean found' };
+      }
+    }
+
+    if (parsed.type === 'ACTION_REQUEST') {
+      if (typeof parsed.actionId !== 'string' || typeof parsed.actionType !== 'string') {
+        return { valid: false, note: 'ACTION_REQUEST requires actionId and actionType' };
+      }
+    }
+
+    if (parsed.type === 'ACTION_RESPONSE') {
+      if (typeof parsed.actionId !== 'string' || typeof parsed.approved !== 'boolean') {
+        return { valid: false, note: 'ACTION_RESPONSE requires actionId and boolean approved' };
       }
     }
 

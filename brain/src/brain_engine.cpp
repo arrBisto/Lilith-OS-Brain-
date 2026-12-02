@@ -5,10 +5,12 @@
 #include <sys/mman.h>
 #include <llama.h>
 #include <miniz.h>
+#include <cpr/cpr.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -24,7 +26,72 @@ namespace lilith::core {
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 
-// Keeps active llama_model/llama_context, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
+namespace {
+
+std::string to_lower_copy(std::string s) {
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+std::string extract_first_url(const std::string& prompt) {
+  size_t pos = prompt.find("https://");
+  if (pos == std::string::npos) pos = prompt.find("http://");
+  if (pos == std::string::npos) return {};
+  size_t end = pos;
+  while (end < prompt.size() && !std::isspace(static_cast<unsigned char>(prompt[end])) &&
+         prompt[end] != ')' && prompt[end] != '"' && prompt[end] != ''') {
+    ++end;
+  }
+  return prompt.substr(pos, end - pos);
+}
+
+std::string strip_html_compact(const std::string& html, size_t max_chars = 1800) {
+  std::string out;
+  out.reserve(std::min(html.size(), max_chars));
+  bool in_tag = false;
+  bool last_space = true;
+  for (char ch : html) {
+    if (ch == '<') {
+      in_tag = true;
+      continue;
+    }
+    if (ch == '>') {
+      in_tag = false;
+      if (!last_space) {
+        out.push_back(' ');
+        last_space = true;
+      }
+      continue;
+    }
+    if (in_tag) continue;
+    if (std::isspace(static_cast<unsigned char>(ch))) {
+      if (!last_space) {
+        out.push_back(' ');
+        last_space = true;
+      }
+    } else {
+      out.push_back(ch);
+      last_space = false;
+    }
+    if (out.size() >= max_chars) break;
+  }
+  return out;
+}
+
+std::string fetch_webpage_cpr(const std::string& url) {
+  auto r = cpr::Get(
+      cpr::Url{url},
+      cpr::Timeout{5000},
+      cpr::Header{{"User-Agent", "Lilith-OS-Brain/1.0"}});
+  if (r.error || r.status_code < 200 || r.status_code >= 400 || r.text.empty()) {
+    return {};
+  }
+  return strip_html_compact(r.text, 1800);
+}
+
+}  // namespace
+
+// Keeps active llama_model/llama_context, mmproj vision projector path, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
 class ResidentRuntime {
  public:
   static ResidentRuntime& instance() {
@@ -87,16 +154,50 @@ class ResidentRuntime {
     return *lua_vm_;
   }
 
+  static const std::vector<std::string>& model_search_dirs() {
+    static const std::vector<std::string> kDirs = {
+        "/storage/emulated/0/Download/Ai offline models/",
+        "/data/local/tmp/models/",
+        "/opt/lilith/models/",
+        "models/",
+    };
+    return kDirs;
+  }
+
   static std::string resolve_gguf_path(const std::string& model_id) {
     namespace fs = std::filesystem;
     if (fs::exists(model_id)) return model_id;
-    const std::string candidates[] = {
-        "/data/local/tmp/models/" + model_id + ".gguf",
-        "/opt/lilith/models/" + model_id + ".gguf",
-        "models/" + model_id + ".gguf",
-    };
-    for (const auto& path : candidates) {
-      if (fs::exists(path)) return path;
+    const bool has_ext = model_id.size() >= 5 && model_id.compare(model_id.size() - 5, 5, ".gguf") == 0;
+    for (const auto& dir : model_search_dirs()) {
+      const std::string direct = dir + model_id;
+      if (fs::exists(direct)) return direct;
+      if (!has_ext) {
+        const std::string with_ext = direct + ".gguf";
+        if (fs::exists(with_ext)) return with_ext;
+      }
+    }
+    return {};
+  }
+
+  static std::string resolve_mmproj_path(const std::string& model_id) {
+    namespace fs = std::filesystem;
+    const std::string lower = to_lower_copy(model_id);
+    std::vector<std::string> hints;
+    if (lower.find("qwen3.5-4b") != std::string::npos) {
+      hints.push_back("mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf");
+    } else if (lower.find("qwen3.5-9b") != std::string::npos) {
+      hints.push_back("mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf");
+    } else if (lower.find("gemma-4-e4b") != std::string::npos) {
+      hints.push_back("mmproj-Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-f16.gguf");
+    }
+    const std::string stem = fs::path(model_id).filename().string();
+    if (!stem.empty()) hints.push_back("mmproj-" + stem);
+
+    for (const auto& dir : model_search_dirs()) {
+      for (const auto& hint : hints) {
+        const std::string candidate = dir + hint;
+        if (fs::exists(candidate)) return candidate;
+      }
     }
     return {};
   }
@@ -107,8 +208,10 @@ class ResidentRuntime {
       const llama_context_params& cparams,
       llama_model*& out_model,
       llama_context*& out_ctx,
+      std::string& out_mmproj_path,
       std::unique_lock<std::mutex>& out_lock) {
     out_lock = std::unique_lock<std::mutex>(llama_mu_);
+    out_mmproj_path = resolve_mmproj_path(model_id);
     const std::string path = resolve_gguf_path(model_id);
     if (path.empty()) return false;
 
@@ -130,7 +233,9 @@ class ResidentRuntime {
         return false;
       }
       loaded_model_path_ = path;
-      spdlog::info("Resident llama.cpp weights mmap'd: {}", loaded_model_path_);
+      loaded_mmproj_path_ = out_mmproj_path;
+      spdlog::info("Resident llama.cpp weights mmap'd: {} (mmproj={})",
+                   loaded_model_path_, loaded_mmproj_path_.empty() ? "none" : loaded_mmproj_path_);
     }
 
     out_model = llama_model_;
@@ -153,6 +258,7 @@ class ResidentRuntime {
   llama_model* llama_model_ = nullptr;
   llama_context* llama_ctx_ = nullptr;
   std::string loaded_model_path_;
+  std::string loaded_mmproj_path_;
 };
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
@@ -374,7 +480,8 @@ void execute_infer_task(
     const uds::InferRequest& req,
     const std::shared_ptr<std::atomic_bool>& cancel_flag,
     const NdjsonEmitter& emit_ndjson,
-    const VaultLookupFn& lookup_vault) {
+    const VaultLookupFn& lookup_vault,
+    const ActionDispatchFn& dispatch_action) {
   pin_thread_cluster(CoreCluster::BigCores, req.thermalThrottled);
 
   // Reuse resident SoulMatrixEngine + open LMDB env instead of reopening per turn
@@ -426,6 +533,57 @@ void execute_infer_task(
   }
   for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
     enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
+  }
+
+  // Optional Internet read via cpr + user-gated Android Screen / WebView actions via Harness Accessibility bridge
+  const std::string lower_prompt = to_lower_copy(req.prompt);
+  const std::string target_url = extract_first_url(req.prompt);
+  const bool wants_screen_or_click =
+      lower_prompt.find("tap ") != std::string::npos ||
+      lower_prompt.find("click ") != std::string::npos ||
+      lower_prompt.find("press ") != std::string::npos ||
+      lower_prompt.find("swipe ") != std::string::npos ||
+      lower_prompt.find("phone screen") != std::string::npos ||
+      lower_prompt.find("on screen") != std::string::npos;
+
+  if (!target_url.empty() && !wants_screen_or_click) {
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "WebReader (cpr) fetching " + target_url));
+    const std::string web_text = fetch_webpage_cpr(target_url);
+    if (!web_text.empty()) {
+      enriched_req.ragSnippets.push_back("Live Webpage (" + target_url + "): " + web_text);
+    }
+  } else if (wants_screen_or_click) {
+    if (!req.allowDeviceActions) {
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "DeviceAction Gate: blocked screen/web click (allowDeviceActions=false until user explicitly approves)"));
+      enriched_req.ragSnippets.push_back(
+          "Action Policy: Screen tapping or live web clicking requires allowDeviceActions=true from the user.");
+    } else if (dispatch_action) {
+      const std::string action_kind = !target_url.empty() ? "web_click" : "screen_tap";
+      const auto dump_res = dispatch_action("screen_dump", "active_window", target_url, -1, -1);
+      if (dump_res.approved && dump_res.ok && !dump_res.observation.empty()) {
+        enriched_req.ragSnippets.push_back("Screen Observation: " + dump_res.observation);
+      }
+      if (!dump_res.screenshotPath.empty()) {
+        const std::string mmproj = ResidentRuntime::resolve_mmproj_path(req.modelId);
+        enriched_req.ragSnippets.push_back(
+            "Screen Screenshot: " + dump_res.screenshotPath +
+            (mmproj.empty() ? "" : (" (mmproj ready: " + mmproj + ")")));
+      }
+      if (dump_res.approved) {
+        const auto act_res = dispatch_action(action_kind, req.prompt, target_url, -1, -1);
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "DeviceAction [" + action_kind + "] approved=" + (act_res.approved ? "true" : "false") +
+                " ok=" + (act_res.ok ? "true" : "false") + " -> " + act_res.observation));
+        if (!act_res.observation.empty()) {
+          enriched_req.ragSnippets.push_back("Action Execution Result: " + act_res.observation);
+        }
+      } else {
+        enriched_req.ragSnippets.push_back("Action Cancelled: user declined screen/web action in Harness.");
+      }
+    }
   }
 
   DirectiveEngine directives;
@@ -520,8 +678,12 @@ void execute_infer_task(
 
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
+    std::string mmproj_path;
     std::unique_lock<std::mutex> llama_lock;
-    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, llama_lock)) {
+    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
+      if (!mmproj_path.empty()) {
+        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+      }
       const llama_vocab* vocab = llama_model_get_vocab(model);
       const std::string formatted_prompt =
           system_prompt + "\nUser: " + req.prompt + "\nAssistant:";
@@ -568,7 +730,8 @@ void execute_infer_task(
       }
     } else {
       model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId +
-                    " (mount .gguf weights under models/ to stream live tokens).";
+                    " (scanning /Download/Ai offline models & models/" +
+                    (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
       if (voice_avatar_mode) {
         clause_tts.push_token(model_reply);
         clause_tts.flush_clause();
