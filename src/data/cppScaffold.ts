@@ -559,6 +559,7 @@ class MathsEngine {
 
   bool load_grimoire(const char* mmap_path);
   std::string_view lookup_formula(std::string_view key) const noexcept;
+  std::vector<std::string> search_grimoire_domain(const std::string& prompt, size_t max_hits = 2) const;
 
   EvalResult evaluate_scalar_with_svg(
       const std::string& expression,
@@ -574,6 +575,26 @@ class MathsEngine {
   std::string kinematics_projectile(double speed_mps, double angle_deg, double g = 9.80665) const;
   EvalResult convert_units(double val, const std::string& from_unit, const std::string& to_unit) const;
 
+  // Reverse Engineering (REA) binary, ARM64 & crypto toolkit
+  EvalResult inspect_binary_value(uint64_t val) const;
+  EvalResult decode_arm64_offset(uint64_t pc, int64_t imm, bool is_adrp) const;
+  double shannon_entropy(const std::vector<uint8_t>& bytes) const;
+  std::string identify_crypto_magic(uint32_t magic) const;
+
+  // Games & Game Physics solvers (GLM + tinygltf)
+  EvalResult inspect_gltf_budget(const std::string& gltf_or_glb_path) const;
+  EvalResult ray_aabb_test(
+      float ox, float oy, float oz,
+      float dx, float dy, float dz,
+      float minx, float miny, float minz,
+      float maxx, float maxy, float maxz) const;
+  EvalResult damped_spring_with_svg(double stiffness, double damping, double mass = 1.0) const;
+
+  // App Engineering & Memory budgeters
+  EvalResult estimate_gguf_ram_mb(double params_b, int bits_per_weight, int ctx_len = 4096, int layers = 36) const;
+  EvalResult android_dp_to_px(double dp, const std::string& density_bucket = "xxhdpi") const;
+  EvalResult parse_cidr_subnet(const std::string& cidr) const;
+
   std::string evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op = "simplify") const;
   EvalResult try_pre_llm_solve(const std::string& prompt) const;
 
@@ -581,6 +602,9 @@ class MathsEngine {
   MathsEngine() = default;
   struct GrimoireState;
   std::unique_ptr<GrimoireState> grimoire_state_;
+  mutable std::mutex cache_mu_;
+  mutable std::string last_prompt_;
+  mutable EvalResult last_result_;
 };
 
 }  // namespace lilith::maths
@@ -1522,7 +1546,7 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
 
-  // Deterministic C++ Maths & Physics verification before LLM generation (prevents arithmetic hallucination)
+  // Deterministic C++ Maths, RE, Physics & App verification + zero-copy Grimoire RAG injection
   auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
   uds::InferRequest enriched_req = req;
   if (math_res.ok) {
@@ -1531,6 +1555,9 @@ void execute_infer_task(
     if (!math_res.dynamicTabJson.empty()) {
       emit_ndjson(uds::encode_dynamic_tab("Maths Graph & Solver", math_res.dynamicTabJson));
     }
+  }
+  for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
+    enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
   }
 
   DirectiveEngine directives;
@@ -2389,17 +2416,74 @@ echo "[5/5] Setup Wizard provisioning complete."
 `,
   },
   {
+    path: 'scripts/build_grimoire.py',
+    language: 'bash',
+    subsystem: '04 · Zero-Copy Grimoire Binary Compiler',
+    summary: 'Packs Maths, Physics, Reverse Engineering, and App Engineering cheat sheets into a sorted FNV-1a mmap binary table (grimoire.bin).',
+    content: `#!/usr/bin/env python3
+import struct
+import sys
+
+def fnv1a_64(s: str) -> int:
+    h = 14695981039346656037
+    for b in s.encode("utf-8"):
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+DEFAULT_ENTRIES = {
+    "calculus_deriv": "d/dx(x^n)=n*x^(n-1); product:(fg)'=f'g+fg'; chain:d/dx f(g(x))=f'(g(x))g'(x)",
+    "game_verlet": "x_{n+1} = 2*x_n - x_{n-1} + a*dt^2; velocity ~ (x_{n+1} - x_{n-1}) / (2*dt)",
+    "game_spring": "F = -k*(x - x_rest) - c*v; omega_n = sqrt(k/m), damping ratio zeta = c / (2*sqrt(k*m))",
+    "game_pbr": "Cook-Torrance: f_spec = (D * F * G) / (4 * max(NdotL * NdotV, 1e-4)); F_schlick = F0 + (1-F0)*(1-HdotV)^5",
+    "re_arm64_abi": "AAPCS64: args X0-X7 (V0-V7 FP), return X0, link reg X30 (LR), frame X29 (FP), 16B stack align",
+    "re_page_align": "align_up(x, p) = (x + p - 1) & ~(p - 1); Android ELF pages: 4KB (0x1000) & 16KB (0x4000)",
+    "re_crypto_magic": "0x9E3779B9=TEA/GoldenRatio | 0xEDB88320=CRC32 | 0x67452301=MD5/SHA1 | 0x6A09E667=SHA256",
+    "app_dp_px": "px = dp * (dpi / 160); mdpi=1x, hdpi=1.5x, xhdpi=2x, xxhdpi=3x, xxxhdpi=4x",
+    "app_frame_budget": "60Hz=16.67ms | 90Hz=11.11ms | 120Hz=8.33ms per frame (UI+draw+GPU)",
+    "app_gguf_ram": "Weights_MB ~ params_B * 1000 * bpw / 8; Q8_0 KV_MB ~ 2 * layers * kv_heads * head_dim * ctx * 1.06 / 1e6",
+}
+
+def main(out_path: str = "grimoire.bin") -> None:
+    hashed = sorted((fnv1a_64(k), v.encode("utf-8")) for k, v in DEFAULT_ENTRIES.items())
+    header_size = 16  # magic(4) + version(4) + count(8)
+    table_size = len(hashed) * 16  # keyHash(8) + offset(4) + length(4)
+    offset = header_size + table_size
+    entries_bin = bytearray()
+    payload_bin = bytearray()
+    for h, val in hashed:
+        entries_bin += struct.pack("<QII", h, offset, len(val))
+        payload_bin += val
+        offset += len(val)
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<IIQ", 0x4C494C54, 1, len(hashed)))
+        f.write(entries_bin)
+        f.write(payload_bin)
+    print(f"Wrote {len(hashed)} zero-copy entries to {out_path} ({offset} bytes)")
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "grimoire.bin")
+`,
+  },
+  {
     path: 'src/maths_physics.cpp',
     language: 'cpp',
-    subsystem: '04 · Maths & Physics Engine',
-    summary: 'Compiled ExprTK LRU cache, pure-C++ calculus & Newton root solver, Eigen linear algebra, GLM kinematics, unit converter, asymptote-safe SVG plots, and safe Proot SymPy socket IPC.',
+    subsystem: '04 · Maths, RE, Game Physics & App Engine',
+    summary: 'Zero-copy Grimoire cheat sheets, ExprTK LRU cache, C++ calculus, Eigen/GLM/tinygltf game physics & mesh budgeting, RE hex/ARM64/entropy toolkit, App DP/GGUF/CIDR solvers, and pre-LLM fast filter.',
     content: `#include "brain_subsystems.hpp"
 #include "mmap_table.hpp"
+
+#define TINYGLTF_IMPLEMENTATION
+#define TINYGLTF_NO_STB_IMAGE
+#define TINYGLTF_NO_STB_IMAGE_WRITE
+#define TINYGLTF_NO_EXTERNAL_IMAGE
+#include <tiny_gltf.h>
 
 #include <exprtk.hpp>
 #include <Eigen/Dense>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <nlohmann/json.hpp>
 #include <re2/re2.h>
 #include <sys/socket.h>
@@ -2407,9 +2491,13 @@ echo "[5/5] Setup Wizard provisioning complete."
 #include <sys/un.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <list>
@@ -2417,12 +2505,38 @@ echo "[5/5] Setup Wizard provisioning complete."
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace lilith::maths {
 
 namespace {
+
+struct CheatSheetEntry {
+  const char* key;
+  const char* domain;
+  const char* formula;
+};
+
+constexpr std::array<CheatSheetEntry, 16> kBuiltinGrimoire = {{
+    {"calculus", "Maths", "d/dx(x^n)=n*x^(n-1); Taylor e^x=sum(x^n/n!); Euler: e^(i*pi)+1=0"},
+    {"trig", "Maths", "sin^2+cos^2=1; sin(a+b)=sin a cos b + cos a sin b; cos(2a)=1-2sin^2(a)"},
+    {"euler_rk4", "Game Physics", "RK4: k1=f(t,y), k2=f(t+h/2,y+h*k1/2), k3=f(t+h/2,y+h*k2/2), k4=f(t+h,y+h*k3); y+=h/6*(k1+2k2+2k3+k4)"},
+    {"verlet", "Game Physics", "x_{n+1}=2x_n - x_{n-1} + a*dt^2 (time-reversible collision stability)"},
+    {"spring", "Game Physics", "F=-k*(x-x0)-c*v; omega_n=sqrt(k/m); damping ratio zeta=c/(2*sqrt(k*m)) (<1 underdamped, =1 critical)"},
+    {"pbr", "Game Physics", "Cook-Torrance f_spec=(D*F*G)/(4*max(NdotL*NdotV,1e-4)); Schlick F=F0+(1-F0)*(1-HdotV)^5"},
+    {"quaternion", "Game Physics", "Unit quat q=(w,x,y,z), |q|=1; rotate v'=q*v*q^-1; SLERP(q1,q2,t) avoids gimbal lock"},
+    {"ray_aabb", "Game Physics", "Slab test: t0=(bmin-orig)/dir, t1=(bmax-orig)/dir; t_enter=max(min(t0,t1)), t_exit=min(max(t0,t1)); hit iff t_exit>=max(0,t_enter)"},
+    {"arm64_abi", "Reverse Eng", "AAPCS64: args X0-X7 (V0-V7 float), ret X0, X8 indirect struct, X29=FP, X30=LR, 16-byte SP alignment"},
+    {"elf64", "Reverse Eng", "ELF64 magic 0x7F 'ELF' (EI_CLASS=2 64-bit, e_machine=0xB7 AArch64); .text RX, .rodata R, .plt/.got.plt dynamic"},
+    {"page_align", "Reverse Eng", "align_up(x,p)=(x+p-1)&~(p-1); Android 4KB (0x1000) & mandatory Android 15+ 16KB ELF page alignment (0x4000)"},
+    {"ieee754", "Reverse Eng", "f32=[sign:1 | exp:8 bias 127 | frac:23]; f64=[1 | 11 bias 1023 | 52]; 0x3F800000=1.0f, 0x40490FDB=pi"},
+    {"crypto_magic", "Reverse Eng", "0x9E3779B9=TEA/FNV golden | 0xEDB88320=CRC32 | 0x67452301=MD5/SHA1 | 0x6A09E667=SHA256 | 0x61707865='expa' ChaCha20"},
+    {"android_dp", "App Eng", "px = dp * (dpi/160); mdpi=1x(160), hdpi=1.5x(240), xhdpi=2x(320), xxhdpi=3x(480), xxxhdpi=4x(640)"},
+    {"frame_budget", "App Eng", "Frame time budgets: 60Hz=16.67ms | 90Hz=11.11ms | 120Hz=8.33ms | 144Hz=6.94ms"},
+    {"gguf_ram", "App Eng", "Weights_MB ~ params_B * 1000 * bpw / 8; Q8_0 KV_MB ~ 2 * layers * kv_heads * head_dim * ctx * 1.06 / 1e6"},
+}};
 
 struct CompiledExpr {
   std::mutex eval_mu;
@@ -2516,6 +2630,17 @@ std::string fmt_num(double v) {
   return os.str();
 }
 
+// Ultra-fast zero-allocation character guard: keeps normal voice chat at 0.00ms maths overhead
+bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
+  for (unsigned char ch : prompt) {
+    if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '/' || ch == '^' || ch == '=') {
+      return true;
+    }
+  }
+  return prompt.find("glb") != std::string::npos || prompt.find("gltf") != std::string::npos ||
+         prompt.find("hex") != std::string::npos || prompt.find("spring") != std::string::npos;
+}
+
 }  // namespace
 
 struct MathsEngine::GrimoireState {
@@ -2533,8 +2658,32 @@ bool MathsEngine::load_grimoire(const char* mmap_path) {
 }
 
 std::string_view MathsEngine::lookup_formula(std::string_view key) const noexcept {
-  if (!grimoire_state_) return {};
-  return grimoire_state_->table.find(key);
+  if (grimoire_state_) {
+    auto hit = grimoire_state_->table.find(key);
+    if (!hit.empty()) return hit;
+  }
+  for (const auto& entry : kBuiltinGrimoire) {
+    if (key == entry.key) return entry.formula;
+  }
+  return {};
+}
+
+std::vector<std::string> MathsEngine::search_grimoire_domain(const std::string& prompt, size_t max_hits) const {
+  if (max_hits == 0 || prompt.empty()) return {};
+  const std::string lower = to_lower_ascii(prompt);
+  std::vector<std::string> hits;
+  for (const auto& entry : kBuiltinGrimoire) {
+    if (lower.find(entry.key) != std::string::npos ||
+        (std::string_view(entry.key) == "arm64_abi" && (lower.find("arm64") != std::string::npos || lower.find("aapcs") != std::string::npos)) ||
+        (std::string_view(entry.key) == "page_align" && lower.find("align") != std::string::npos) ||
+        (std::string_view(entry.key) == "crypto_magic" && (lower.find("crypto") != std::string::npos || lower.find("magic") != std::string::npos)) ||
+        (std::string_view(entry.key) == "frame_budget" && (lower.find("120hz") != std::string::npos || lower.find("fps") != std::string::npos)) ||
+        (std::string_view(entry.key) == "gguf_ram" && lower.find("gguf") != std::string::npos)) {
+      hits.push_back(std::string("[") + entry.domain + "/" + entry.key + "] " + entry.formula);
+      if (hits.size() >= max_hits) break;
+    }
+  }
+  return hits;
 }
 
 EvalResult MathsEngine::evaluate_scalar_with_svg(
@@ -2592,7 +2741,6 @@ EvalResult MathsEngine::evaluate_scalar_with_svg(
   svg << "<svg viewBox=\\"0 0 600 200\\" xmlns=\\"http://www.w3.org/2000/svg\\">"
       << "<rect width=\\"600\\" height=\\"200\\" fill=\\"#0b1120\\" rx=\\"8\\"/>";
 
-  // Subtle horizontal gridlines & zero axes
   for (int g = 0; g <= 4; ++g) {
     const double gy = 20.0 + g * 40.0;
     svg << "<line x1=\\"40\\" y1=\\"" << gy << "\\" x2=\\"580\\" y2=\\"" << gy
@@ -2609,7 +2757,6 @@ EvalResult MathsEngine::evaluate_scalar_with_svg(
         << "\\" stroke=\\"#475569\\" stroke-width=\\"1.2\\" stroke-dasharray=\\"3,3\\"/>";
   }
 
-  // Discontinuity-safe polyline path (breaks cleanly across poles like 1/x or tan(x))
   std::ostringstream path;
   bool pen_down = false;
   double prev_y = 0.0;
@@ -2766,6 +2913,202 @@ EvalResult MathsEngine::convert_units(double val, const std::string& from_unit, 
   return {true, out, to_unit, fmt_num(val) + " " + from_unit + " = " + fmt_num(out) + " " + to_unit, "", ""};
 }
 
+std::string MathsEngine::identify_crypto_magic(uint32_t magic) const {
+  switch (magic) {
+    case 0x9E3779B9U: return "TEA / Golden Ratio Delta (0x9E3779B9)";
+    case 0xEDB88320U: return "CRC-32 Reflected Polynomial (0xEDB88320)";
+    case 0x67452301U: return "MD5 / SHA-1 Initial Vector H0 (0x67452301)";
+    case 0x6A09E667U: return "SHA-256 Initial Vector H0 (0x6A09E667)";
+    case 0x61707865U: return "ChaCha20 / Salsa20 Constant 'expa' (0x61707865)";
+    case 0x7F454C46U: return "ELF Binary Header Magic (\\\\x7FELF)";
+    default: return "";
+  }
+}
+
+EvalResult MathsEngine::inspect_binary_value(uint64_t val) const {
+  const uint32_t low32 = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+  const uint32_t bswap32 = __builtin_bswap32(low32);
+  float f32 = 0.0f;
+  std::memcpy(&f32, &low32, sizeof(float));
+  const uint64_t align_4k = (val + 4095ULL) & ~4095ULL;
+  const uint64_t align_16k = (val + 16383ULL) & ~16383ULL;
+  const std::string magic = identify_crypto_magic(low32);
+
+  std::ostringstream os;
+  os << "0x" << std::hex << std::uppercase << val << std::dec
+     << " | u64=" << val
+     << " | i32=" << static_cast<int32_t>(low32)
+     << " | bswap32=0x" << std::hex << std::uppercase << bswap32 << std::dec
+     << " | f32=" << fmt_num(f32)
+     << " | align4K=0x" << std::hex << align_4k
+     << " | align16K=0x" << align_16k << std::dec
+     << " | bin=" << std::bitset<32>(low32).to_string();
+  if (!magic.empty()) os << " | Crypto/Header=" << magic;
+
+  return {true, static_cast<double>(val), "binary", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::decode_arm64_offset(uint64_t pc, int64_t imm, bool is_adrp) const {
+  const uint64_t base = is_adrp ? (pc & ~4095ULL) : pc;
+  const int64_t delta = is_adrp ? (imm * 4096LL) : imm;
+  const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(base) + delta);
+  std::ostringstream os;
+  os << (is_adrp ? "ADRP" : "ADR/B") << "(PC=0x" << std::hex << pc
+     << ", imm=" << std::dec << imm << ") -> target=0x" << std::hex << target;
+  return {true, static_cast<double>(target), "addr", os.str(), "", ""};
+}
+
+double MathsEngine::shannon_entropy(const std::vector<uint8_t>& bytes) const {
+  if (bytes.empty()) return 0.0;
+  std::array<size_t, 256> counts{};
+  for (uint8_t b : bytes) ++counts[b];
+  double h = 0.0;
+  const double inv_n = 1.0 / static_cast<double>(bytes.size());
+  for (size_t c : counts) {
+    if (c == 0) continue;
+    const double p = static_cast<double>(c) * inv_n;
+    h -= p * std::log2(p);
+  }
+  return h;
+}
+
+EvalResult MathsEngine::inspect_gltf_budget(const std::string& gltf_or_glb_path) const {
+  tinygltf::Model model;
+  tinygltf::TinyGLTF loader;
+  std::string err;
+  std::string warn;
+  const bool is_glb = gltf_or_glb_path.size() >= 4 &&
+                        to_lower_ascii(gltf_or_glb_path.substr(gltf_or_glb_path.size() - 4)) == ".glb";
+  const bool ok = is_glb ? loader.LoadBinaryFromFile(&model, &err, &warn, gltf_or_glb_path)
+                         : loader.LoadASCIIFromFile(&model, &err, &warn, gltf_or_glb_path);
+  if (!ok) {
+    return {false, 0.0, "gltf", "tinygltf inspect failed: " + err, "", ""};
+  }
+
+  size_t vertices = 0;
+  size_t triangles = 0;
+  for (const auto& mesh : model.meshes) {
+    for (const auto& prim : mesh.primitives) {
+      if (auto pos_it = prim.attributes.find("POSITION"); pos_it != prim.attributes.end()) {
+        vertices += model.accessors[pos_it->second].count;
+      }
+      if (prim.indices >= 0 && static_cast<size_t>(prim.indices) < model.accessors.size()) {
+        triangles += model.accessors[prim.indices].count / 3;
+      }
+    }
+  }
+  std::ostringstream os;
+  os << "glTF Budget (" << gltf_or_glb_path << "): meshes=" << model.meshes.size()
+     << ", vertices=" << vertices << ", triangles=" << triangles
+     << ", animations=" << model.animations.size() << ", skins=" << model.skins.size();
+  return {true, static_cast<double>(triangles), "triangles", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::ray_aabb_test(
+    float ox, float oy, float oz,
+    float dx, float dy, float dz,
+    float minx, float miny, float minz,
+    float maxx, float maxy, float maxz) const {
+  const glm::vec3 orig(ox, oy, oz);
+  const glm::vec3 dir = glm::normalize(glm::vec3(dx, dy, dz));
+  const glm::vec3 inv_dir = 1.0f / glm::vec3(
+      std::abs(dir.x) < 1e-6f ? 1e-6f : dir.x,
+      std::abs(dir.y) < 1e-6f ? 1e-6f : dir.y,
+      std::abs(dir.z) < 1e-6f ? 1e-6f : dir.z);
+  const glm::vec3 t0 = (glm::vec3(minx, miny, minz) - orig) * inv_dir;
+  const glm::vec3 t1 = (glm::vec3(maxx, maxy, maxz) - orig) * inv_dir;
+  const glm::vec3 tsmall = glm::min(t0, t1);
+  const glm::vec3 tbig = glm::max(t0, t1);
+  const float t_enter = std::max({tsmall.x, tsmall.y, tsmall.z});
+  const float t_exit = std::min({tbig.x, tbig.y, tbig.z});
+  const bool hit = t_exit >= std::max(0.0f, t_enter);
+  const float dist = hit ? std::max(0.0f, t_enter) : -1.0f;
+
+  std::ostringstream os;
+  os << (hit ? "HIT" : "MISS") << " Ray-AABB (t_enter=" << fmt_num(t_enter) << ", t_exit=" << fmt_num(t_exit) << ")";
+  return {true, static_cast<double>(dist), hit ? "hit" : "miss", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::damped_spring_with_svg(double stiffness, double damping, double mass) const {
+  const double m = std::max(1e-4, mass);
+  const double omega_n = std::sqrt(std::max(1e-4, stiffness) / m);
+  const double zeta = damping / (2.0 * std::sqrt(std::max(1e-4, stiffness) * m));
+  double x = 1.0;
+  double v = 0.0;
+  constexpr double kDt = 0.025;
+  constexpr int kSteps = 120;  // 3.0 seconds total
+
+  std::ostringstream path;
+  for (int i = 0; i <= kSteps; ++i) {
+    const double px = 30.0 + (static_cast<double>(i) / kSteps) * 540.0;
+    const double py = 100.0 - std::clamp(x, -1.2, 1.2) * 70.0;
+    path << (i == 0 ? "M " : " L ") << px << "," << py;
+    const double a = (-stiffness * x - damping * v) / m;
+    v += a * kDt;
+    x += v * kDt;
+  }
+
+  std::ostringstream svg;
+  svg << "<svg viewBox=\\"0 0 600 200\\" xmlns=\\"http://www.w3.org/2000/svg\\">"
+      << "<rect width=\\"600\\" height=\\"200\\" fill=\\"#0b1120\\" rx=\\"8\\"/>"
+      << "<line x1=\\"30\\" y1=\\"100\\" x2=\\"570\\" y2=\\"100\\" stroke=\\"#475569\\" stroke-dasharray=\\"3,3\\"/>"
+      << "<path d=\\"" << path.str() << "\\" fill=\\"none\\" stroke=\\"#22d3ee\\" stroke-width=\\"2\\"/>"
+      << "</svg>";
+
+  const std::string regime = zeta < 0.98 ? "underdamped" : (zeta <= 1.02 ? "critically damped" : "overdamped");
+  std::ostringstream summary;
+  summary << "Spring(k=" << fmt_num(stiffness) << ", c=" << fmt_num(damping) << ", m=" << fmt_num(m)
+          << "): zeta=" << fmt_num(zeta) << " (" << regime << "), omega_n=" << fmt_num(omega_n) << " rad/s";
+  return {true, zeta, "zeta", summary.str(), svg.str(), ""};
+}
+
+EvalResult MathsEngine::estimate_gguf_ram_mb(double params_b, int bits_per_weight, int ctx_len, int layers) const {
+  const double weights_mb = (params_b * 1000.0 * static_cast<double>(bits_per_weight)) / 8.0;
+  // Q8_0 KV estimate assuming ~8 KV heads * 128 dim * K+V * 1.06 scale factor
+  const double kv_mb = (2.0 * static_cast<double>(layers) * 8.0 * 128.0 * static_cast<double>(ctx_len) * 1.06) / (1024.0 * 1024.0);
+  const double total_mb = weights_mb + kv_mb + 280.0;  // +compute buffer/runtime overhead
+  std::ostringstream os;
+  os << "GGUF Footprint (" << fmt_num(params_b) << "B @ " << bits_per_weight << "-bit, ctx=" << ctx_len
+     << "): weights=" << fmt_num(weights_mb) << " MB + Q8_0 KV=" << fmt_num(kv_mb)
+     << " MB + runtime ~ 280 MB => Total ~ " << fmt_num(total_mb) << " MB";
+  return {true, total_mb, "MB", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::android_dp_to_px(double dp, const std::string& density_bucket) const {
+  const std::string b = to_lower_ascii(density_bucket);
+  double scale = 3.0;
+  if (b == "mdpi") scale = 1.0;
+  else if (b == "hdpi") scale = 1.5;
+  else if (b == "xhdpi") scale = 2.0;
+  else if (b == "xxhdpi") scale = 3.0;
+  else if (b == "xxxhdpi") scale = 4.0;
+  const double px = dp * scale;
+  std::ostringstream os;
+  os << fmt_num(dp) << " dp @ " << b << " (" << fmt_num(scale) << "x) = " << fmt_num(px) << " px";
+  return {true, px, "px", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::parse_cidr_subnet(const std::string& cidr) const {
+  unsigned int a = 0, b = 0, c = 0, d = 0, prefix = 24;
+  if (std::sscanf(cidr.c_str(), "%u.%u.%u.%u/%u", &a, &b, &c, &d, &prefix) != 5 ||
+      a > 255 || b > 255 || c > 255 || d > 255 || prefix > 32) {
+    return {};
+  }
+  const uint32_t ip = (a << 24) | (b << 16) | (c << 8) | d;
+  const uint32_t mask = prefix == 0 ? 0U : (0xFFFFFFFFU << (32U - prefix));
+  const uint32_t net = ip & mask;
+  const uint32_t bcast = net | ~mask;
+  const uint64_t hosts = prefix >= 31 ? (prefix == 32 ? 1ULL : 2ULL) : ((1ULL << (32U - prefix)) - 2ULL);
+  auto fmt_ip = [](uint32_t v) {
+    return std::to_string((v >> 24) & 0xFF) + "." + std::to_string((v >> 16) & 0xFF) + "." +
+           std::to_string((v >> 8) & 0xFF) + "." + std::to_string(v & 0xFF);
+  };
+  std::ostringstream os;
+  os << "CIDR " << cidr << ": net=" << fmt_ip(net) << ", bcast=" << fmt_ip(bcast)
+     << ", mask=" << fmt_ip(mask) << ", usable_hosts=" << hosts;
+  return {true, static_cast<double>(hosts), "hosts", os.str(), "", ""};
+}
+
 std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op) const {
   // Base64-encode expression and transmit directly over persistent AF_UNIX worker socket (zero shell injection)
   const std::string b64_expr = base64_encode(sympy_expr);
@@ -2808,26 +3151,104 @@ std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, con
 }
 
 EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
-  double unit_val = 0.0;
-  std::string from_u;
-  std::string to_u;
-  static const RE2 kUnitRx("(?i)convert\\\\s+([-+]?\\\\d*\\\\.?\\\\d+)\\\\s*([a-z/]+)\\\\s+(?:to|in)\\\\s+([a-z/]+)");
-  if (RE2::PartialMatch(prompt, kUnitRx, &unit_val, &from_u, &to_u)) {
-    auto res = convert_units(unit_val, from_u, to_u);
-    if (res.ok) return res;
-  }
+  if (!needs_math_or_domain_scan(prompt)) return {};
 
-  std::string formula_expr;
-  static const RE2 kCalcRx("(?i)(?:calculate|evaluate|solve|plot|graph|what is)\\\\s+([0-9a-zA-Z_+\\\\-*/^().,\\\\s]{3,80})");
-  if (RE2::PartialMatch(prompt, kCalcRx, &formula_expr)) {
-    while (!formula_expr.empty() && (formula_expr.back() == '?' || formula_expr.back() == ' ')) {
-      formula_expr.pop_back();
+  {
+    std::lock_guard<std::mutex> lock(cache_mu_);
+    if (prompt == last_prompt_ && last_result_.ok) {
+      return last_result_;
     }
-    auto res = evaluate_scalar_with_svg(formula_expr, 1.0, -6.0, 6.0);
-    if (res.ok) return res;
   }
 
-  return {};
+  EvalResult out;
+
+  // 1. Hex / binary / IEEE-754 / page-align reverse engineering check (e.g., 0x9e3779b9)
+  std::string hex_str;
+  static const RE2 kHexRx("0[xX]([0-9a-fA-F]{1,16})");
+  if (RE2::PartialMatch(prompt, kHexRx, &hex_str)) {
+    uint64_t val = std::strtoull(hex_str.c_str(), nullptr, 16);
+    out = inspect_binary_value(val);
+  }
+
+  // 2. glTF / GLB 3D asset budget inspection
+  if (!out.ok) {
+    std::string gltf_path;
+    static const RE2 kGltfRx("([A-Za-z0-9_./\\\\-]+\\\\.(?:glb|gltf))");
+    if (RE2::PartialMatch(prompt, kGltfRx, &gltf_path)) {
+      out = inspect_gltf_budget(gltf_path);
+    }
+  }
+
+  // 3. CIDR subnet calculator
+  if (!out.ok) {
+    std::string cidr_str;
+    static const RE2 kCidrRx("(\\\\d{1,3}\\\\.\\\\d{1,3}\\\\.\\\\d{1,3}\\\\.\\\\d{1,3}/\\\\d{1,2})");
+    if (RE2::PartialMatch(prompt, kCidrRx, &cidr_str)) {
+      out = parse_cidr_subnet(cidr_str);
+    }
+  }
+
+  // 4. Android DP -> PX density conversion
+  if (!out.ok) {
+    double dp_val = 0.0;
+    std::string bucket;
+    static const RE2 kDpRx("(?i)(\\\\d*\\\\.?\\\\d+)\\\\s*dp\\\\s+(?:at|@|in|to)?\\\\s*(mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi)");
+    if (RE2::PartialMatch(prompt, kDpRx, &dp_val, &bucket)) {
+      out = android_dp_to_px(dp_val, bucket);
+    }
+  }
+
+  // 5. GGUF RAM footprint estimator
+  if (!out.ok) {
+    double params_b = 0.0;
+    int q_bits = 4;
+    static const RE2 kGgufRx("(?i)(\\\\d*\\\\.?\\\\d+)\\\\s*[bB]\\\\s+(?:q|@)?([2-8])");
+    if (prompt.find("gguf") != std::string::npos || prompt.find("GGUF") != std::string::npos) {
+      if (RE2::PartialMatch(prompt, kGgufRx, &params_b, &q_bits)) {
+        out = estimate_gguf_ram_mb(params_b, q_bits);
+      }
+    }
+  }
+
+  // 6. Damped spring simulation (game/UI animation physics)
+  if (!out.ok) {
+    double k_val = 0.0;
+    double c_val = 0.0;
+    static const RE2 kSpringRx("(?i)spring\\\\s+k\\\\s*=\\\\s*([-+]?\\\\d*\\\\.?\\\\d+)\\\\s*,?\\\\s*c\\\\s*=\\\\s*([-+]?\\\\d*\\\\.?\\\\d+)");
+    if (RE2::PartialMatch(prompt, kSpringRx, &k_val, &c_val)) {
+      out = damped_spring_with_svg(k_val, c_val);
+    }
+  }
+
+  // 7. Unit conversion
+  if (!out.ok) {
+    double unit_val = 0.0;
+    std::string from_u;
+    std::string to_u;
+    static const RE2 kUnitRx("(?i)convert\\\\s+([-+]?\\\\d*\\\\.?\\\\d+)\\\\s*([a-z/]+)\\\\s+(?:to|in)\\\\s+([a-z/]+)");
+    if (RE2::PartialMatch(prompt, kUnitRx, &unit_val, &from_u, &to_u)) {
+      out = convert_units(unit_val, from_u, to_u);
+    }
+  }
+
+  // 8. ExprTK formula & asymptote-safe SVG graph
+  if (!out.ok) {
+    std::string formula_expr;
+    static const RE2 kCalcRx("(?i)(?:calculate|evaluate|solve|plot|graph|what is)\\\\s+([0-9a-zA-Z_+\\\\-*/^().,\\\\s]{3,80})");
+    if (RE2::PartialMatch(prompt, kCalcRx, &formula_expr)) {
+      while (!formula_expr.empty() && (formula_expr.back() == '?' || formula_expr.back() == ' ')) {
+        formula_expr.pop_back();
+      }
+      out = evaluate_scalar_with_svg(formula_expr, 1.0, -6.0, 6.0);
+    }
+  }
+
+  if (out.ok) {
+    std::lock_guard<std::mutex> lock(cache_mu_);
+    last_prompt_ = prompt;
+    last_result_ = out;
+  }
+  return out;
 }
 
 }  // namespace lilith::maths

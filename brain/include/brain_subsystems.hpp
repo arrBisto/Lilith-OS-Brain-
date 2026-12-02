@@ -109,6 +109,7 @@ class MathsEngine {
 
   bool load_grimoire(const char* mmap_path);
   std::string_view lookup_formula(std::string_view key) const noexcept;
+  std::vector<std::string> search_grimoire_domain(const std::string& prompt, size_t max_hits = 2) const;
 
   EvalResult evaluate_scalar_with_svg(
       const std::string& expression,
@@ -124,6 +125,26 @@ class MathsEngine {
   std::string kinematics_projectile(double speed_mps, double angle_deg, double g = 9.80665) const;
   EvalResult convert_units(double val, const std::string& from_unit, const std::string& to_unit) const;
 
+  // Reverse Engineering (REA) binary, ARM64 & crypto toolkit
+  EvalResult inspect_binary_value(uint64_t val) const;
+  EvalResult decode_arm64_offset(uint64_t pc, int64_t imm, bool is_adrp) const;
+  double shannon_entropy(const std::vector<uint8_t>& bytes) const;
+  std::string identify_crypto_magic(uint32_t magic) const;
+
+  // Games & Game Physics solvers (GLM + tinygltf)
+  EvalResult inspect_gltf_budget(const std::string& gltf_or_glb_path) const;
+  EvalResult ray_aabb_test(
+      float ox, float oy, float oz,
+      float dx, float dy, float dz,
+      float minx, float miny, float minz,
+      float maxx, float maxy, float maxz) const;
+  EvalResult damped_spring_with_svg(double stiffness, double damping, double mass = 1.0) const;
+
+  // App Engineering & Memory budgeters
+  EvalResult estimate_gguf_ram_mb(double params_b, int bits_per_weight, int ctx_len = 4096, int layers = 36) const;
+  EvalResult android_dp_to_px(double dp, const std::string& density_bucket = "xxhdpi") const;
+  EvalResult parse_cidr_subnet(const std::string& cidr) const;
+
   std::string evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op = "simplify") const;
   EvalResult try_pre_llm_solve(const std::string& prompt) const;
 
@@ -131,6 +152,9 @@ class MathsEngine {
   MathsEngine() = default;
   struct GrimoireState;
   std::unique_ptr<GrimoireState> grimoire_state_;
+  mutable std::mutex cache_mu_;
+  mutable std::string last_prompt_;
+  mutable EvalResult last_result_;
 };
 
 }  // namespace lilith::maths

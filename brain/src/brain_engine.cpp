@@ -314,7 +314,7 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
 
-  // Deterministic C++ Maths & Physics verification before LLM generation (prevents arithmetic hallucination)
+  // Deterministic C++ Maths, RE, Physics & App verification + zero-copy Grimoire RAG injection
   auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
   uds::InferRequest enriched_req = req;
   if (math_res.ok) {
@@ -323,6 +323,9 @@ void execute_infer_task(
     if (!math_res.dynamicTabJson.empty()) {
       emit_ndjson(uds::encode_dynamic_tab("Maths Graph & Solver", math_res.dynamicTabJson));
     }
+  }
+  for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
+    enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
   }
 
   DirectiveEngine directives;
