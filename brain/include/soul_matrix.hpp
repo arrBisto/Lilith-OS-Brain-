@@ -197,4 +197,58 @@ inline constexpr std::array<EmotionCentroid, 40> kEmotionSpectrum = {{
     {"fierce", "Fierce", true, {0.10f, 0.90f, 0.95f, 0.42f, 0.48f, 0.82f}, 0.96f, 1.06f, "raw, ride-or-die intensity"},
 }};
 
+struct AudioPipelineStatus {
+  bool whisperReady = false;
+  bool kokoroReady = false;
+  bool sileroVadReady = false;
+  float lastVadSpeechProb = 0.0f;
+};
+
+class WhisperSttEngine {
+ public:
+  bool init(const std::string& whisper_gguf_path);
+  bool is_ready() const noexcept { return ready_; }
+  WhisperProsodyFrame transcribe_and_extract_prosody(
+      const std::vector<float>& pcm16k_mono,
+      std::string& out_transcript);
+  void shutdown();
+  ~WhisperSttEngine() { shutdown(); }
+
+ private:
+  bool ready_ = false;
+  void* ctx_ = nullptr;
+};
+
+class SileroVadDetector {
+ public:
+  bool init(const std::string& silero_onnx_path, float threshold = 0.52f);
+  bool is_ready() const noexcept { return ready_; }
+  bool is_speech_barge_in(const std::vector<float>& pcm16k_frame, float& out_prob);
+  void shutdown();
+  ~SileroVadDetector() { shutdown(); }
+
+ private:
+  bool ready_ = false;
+  float threshold_ = 0.52f;
+  void* vad_ = nullptr;
+};
+
+class KokoroTtsStreamer {
+ public:
+  bool init(const std::string& kokoro_model_dir);
+  bool is_ready() const noexcept { return ready_; }
+  std::vector<float> synthesize_clause_with_prosody(
+      const TtsProsodyChunk& chunk,
+      int speaker_id = 0,
+      int* out_sample_rate = nullptr);
+  void shutdown();
+  ~KokoroTtsStreamer() { shutdown(); }
+
+ private:
+  bool ready_ = false;
+  void* tts_ = nullptr;
+};
+
+AudioPipelineStatus probe_native_audio_pipeline();
+
 }  // namespace lilith::audio

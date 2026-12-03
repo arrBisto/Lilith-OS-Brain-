@@ -32,6 +32,7 @@ interface UdsHarnessPanelProps {
 
 type PresetId =
   | 'standard'
+  | 'online-failover'
   | 'avatar-tts'
   | 'image-gen'
   | 'blender-rig'
@@ -52,6 +53,11 @@ const LOCAL_MODEL_OPTIONS = [
   'dolphin-2.6-mistral-7b.Q4_K_M.gguf',
   'stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf',
   'anything-v5.q4_1.gguf',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gpt-4o',
+  'claude-sonnet-4-5',
+  'openrouter:deepseek-r1',
 ];
 
 export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
@@ -265,6 +271,17 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setSwarmMode('Failover');
       setLoopBreakerMaxAttempts(3);
       setPrompt('Trigger Loop Breaker test: retry failing Proot binary invocation until 3-attempt rule captures Gotcha.');
+    } else if (preset === 'online-failover') {
+      setHarnessTab('agent_chat');
+      setMode('Standard');
+      setReasoningMode('Deep Think');
+      setSwarmMode('Failover');
+      setModelId('gemini-2.5-flash');
+      setThermalThrottled(false);
+      setSoulBanterEnabled(false);
+      setAllowDeviceActions(false);
+      setActiveBotName('Lilith-CloudRouter');
+      setPrompt('Compare ARM64 Vulkan ggml offload latencies and fall back to offline GGUF if cloud API key is unavailable.');
     } else if (preset === 'active-project') {
       setHarnessTab('projects');
       setMode('Craft');
@@ -688,6 +705,105 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       return;
     }
 
+    const isOnlineModel =
+      lowerModelId.startsWith('gemini') ||
+      lowerModelId.startsWith('gpt-') ||
+      lowerModelId.startsWith('o1') ||
+      lowerModelId.startsWith('o3') ||
+      lowerModelId.startsWith('claude') ||
+      lowerModelId.startsWith('openai:') ||
+      lowerModelId.startsWith('anthropic:') ||
+      lowerModelId.startsWith('groq:') ||
+      lowerModelId.startsWith('openrouter:') ||
+      lowerModelId.startsWith('deepseek');
+
+    if (isOnlineModel) {
+      const vaultAlias = lowerModelId.startsWith('gemini')
+        ? 'GEMINI_API_KEY'
+        : lowerModelId.startsWith('claude') || lowerModelId.startsWith('anthropic:')
+        ? 'ANTHROPIC_API_KEY'
+        : lowerModelId.startsWith('groq:')
+        ? 'GROQ_API_KEY'
+        : lowerModelId.startsWith('openrouter:')
+        ? 'OPENROUTER_API_KEY'
+        : lowerModelId.startsWith('deepseek')
+        ? 'DEEPSEEK_API_KEY'
+        : 'OPENAI_API_KEY';
+
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Online Cloud SSE Router (${modelId}) · resolving ${vaultAlias} blindly + Android OpenSSL CA bundle`,
+        });
+        emitInbound({ type: 'VAULT_SECRET_REQUEST', alias: vaultAlias });
+      });
+
+      vaultResolveRef.current = (found, secret) => {
+        const resp: OutboundMessage = {
+          type: 'VAULT_SECRET_RESPONSE',
+          requestId: reqId,
+          alias: vaultAlias,
+          secret,
+          found,
+        };
+        appendPacket('outbound', resp);
+        setPendingVaultAlias(null);
+
+        if (!found) {
+          if (swarmMode === 'Failover' || swarmMode === 'Hybrid') {
+            schedule(220, () => {
+              emitInbound({
+                type: 'TASK_HEARTBEAT',
+                detail: `${vaultAlias} unavailable · Failover router degraded gracefully to local Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf`,
+              });
+            });
+            const fallbackChunks = [
+              `[Failover Router] ${vaultAlias} missing/declined — routing automatically to local Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf.\n`,
+              'Loaded disk KV prefix cache + Vulkan/NEON hybrid context without dropping your session.\n',
+              'Response generated cleanly offline on device.',
+            ];
+            fallbackChunks.forEach((delta, idx) => {
+              schedule(520 + idx * 280, () => emitInbound({ type: 'TOKEN_DELTA', delta }));
+            });
+            schedule(1460, () => {
+              emitInbound({
+                type: 'TASK_COMPLETED',
+                detail: `${reqId} · Cloud->Offline Failover completed`,
+              });
+            });
+          } else {
+            schedule(200, () => {
+              emitInbound({
+                type: 'TASK_FAILED',
+                error: `Online model ${modelId} failed: Blind Vault returned found=false for ${vaultAlias} (enable Failover/Hybrid to fall back locally).`,
+              });
+            });
+          }
+          return;
+        }
+
+        const cloudChunks = [
+          `[Online Cloud SSE · ${modelId}] TLS verified via Android CA bundle; ${vaultAlias} injected strictly in RAM.\n`,
+          'Streaming SSE deltas through TokenCoalescer -> VoiceClauseStreamer + SQLite FTS5 memory persistence.\n',
+          'Task completed with zero local GGUF thermal overhead.',
+        ];
+        cloudChunks.forEach((delta, idx) => {
+          schedule(300 + idx * 280, () => emitInbound({ type: 'TOKEN_DELTA', delta }));
+        });
+        schedule(1220, () => {
+          emitInbound({
+            type: 'SCRATCHPAD_UPDATE',
+            text: `${scratchpad}\n- [${reqId}] Online SSE stream completed (${modelId})`,
+          });
+          emitInbound({
+            type: 'TASK_COMPLETED',
+            detail: `${reqId} · Online Cloud SSE complete (${modelId})`,
+          });
+        });
+      };
+      return;
+    }
+
     if (mode === 'Craft' && workspaceRoot.trim() && !prompt.includes('GITHUB_PAT')) {
       const proj = activeProjectName.trim() || 'active-project';
       schedule(320, () => {
@@ -1026,6 +1142,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               {(
                 [
                   ['standard', 'Speculative'],
+                  ['online-failover', 'Online + Failover'],
                   ['avatar-tts', 'Avatar TTS'],
                   ['image-gen', 'Image Gen'],
                   ['blender-rig', 'Avatar Rig'],
@@ -1155,7 +1272,9 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">GGUF Model ID</span>
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Model ID (Offline GGUF / Online API)
+              </span>
               <input
                 type="text"
                 list="lilith-local-models"

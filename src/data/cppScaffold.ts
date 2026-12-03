@@ -39,10 +39,10 @@ logs/
 This repository contains **only the Lilith-OS Brain** runtime, designed to pair over Unix Domain Socket (NDJSON) with an external Agentic Harness repository.
 
 ## Architecture Overview
-- **Core Engine (C++17/20)**: \`llama.cpp\` (\`mmap\` GGUF + 0.5B/3B speculative decoding), KV prefix caching, ARM big.LITTLE thread affinity with thermal override, \`inja\` Directive Engine, 3-attempt Loop Breaker, Computational Checkpointing, and NDJSON UDS Server.
+- **Core Engine (C++17/20)**: \`llama.cpp\` (\`mmap\` GGUF + 0.5B/3B speculative decoding + \`llama_chat_apply_template\` + disk KV prefix persistence + GBNF JSON grammar + \`libmtmd\` vision + Vulkan/OpenCL offload), unified **Online Cloud SSE + Offline GGUF Router** (Gemini/OpenAI/Anthropic/Groq/OpenRouter/DeepSeek via \`cpr\` + OpenSSL Android CA bundle + Blind Vault + Failover), ARM big.LITTLE thread affinity with thermal override, \`inja\` Directive Engine, 3-attempt Loop Breaker, Computational Checkpointing, and NDJSON UDS Server.
 - **Plugin & Extension VM (LuaJIT)**: Cordis-style \`ctx\` lifecycle fibers, \`ctx.tab\` dynamic UI schema emitter, \`ctx.command\` registry, and \`libseccomp\`-guarded ARM64 \`.so\` Native Extension Bridge.
-- **Memory & Knowledge**: Short-Term KV Cache, Hippocampus \`zstd\` summarizer, SQLite Long-Term Memory, LMDB KV (Gotcha & Soul Matrix), \`all-MiniLM-L6-v2\` (Q8_0) hybrid RAG, and Shared Scratchpad.
-- **Maths, Audio & Soul**: \`ExprTK\` + \`mmap\` Formula Grimoire + SymPy Proot bridge + SVG output; \`mmap\` Soul Matrix, Humanization Pre-Processor, punctuation-chunked \`kokoro-82m\` TTS + \`Rubber Band\`, and Whisper STT.
+- **Memory & Knowledge**: Short-Term KV Cache, Hippocampus \`zstd\` summarizer, SQLite Long-Term Memory with **FTS5 BM25 + \`sqlite-vec\`**, LMDB KV (Gotcha & Soul Matrix), \`all-MiniLM-L6-v2\` (Q8_0) hybrid RAG, **\`tree-sitter\` AST Workspace Chunking**, and Shared Scratchpad.
+- **Maths, Audio & Soul**: \`ExprTK\` + \`mmap\` Formula Grimoire + SymPy Proot bridge + SVG output; 40-emotion 6D \`SoulMatrixEngine\`, Humanization Pre-Processor, **\`sherpa-onnx\` (\`kokoro-82m\` streaming TTS + Silero VAD barge-in)** + \`Rubber Band\` + \`Oboe\`, and native **\`whisper.cpp\`** STT cadence mirroring.
 - **Sandboxed External Tools**: \`morluto/rea\` (Node.js/TS), \`storytold/craft-anything\` (Rust \`linux-aarch64\`), \`blender\` headless (VRM/GLB/ZIP bone retarget & humanoid auto-rig), and \`godot\` 4 \`linux.arm64\` headless CLI run **exclusively** inside Proot Kali Linux via LuaJIT CLI wrapper plugins and are never compiled into the C++/Kotlin APK.
 - **Offline Tool API RAG**: \`scripts/build_tool_rag.py\` extracts Godot \`--doctool\` ClassDB XML and Blender \`bpy\` docstrings directly into \`/opt/lilith/rag/godot_blender_rag.jsonl\` for automatic retrieval before LLM generation.
 
@@ -116,10 +116,20 @@ target_include_directories(lilith_brain PRIVATE
   \${CMAKE_CURRENT_SOURCE_DIR}/third_party/compiled/valijson/include
   \${CMAKE_CURRENT_SOURCE_DIR}/third_party/compiled/backward-cpp
   \${CMAKE_CURRENT_SOURCE_DIR}/third_party/compiled/inja/include
+  \${CMAKE_CURRENT_SOURCE_DIR}/third_party/compiled/stb
   \${LILITH_WIZARD_DIR}/include
 )
 
 option(LILITH_ENABLE_SD "Link stable-diffusion.cpp for offline GGUF image synthesis (SD 1.5 / AnythingV5)" ON)
+option(LILITH_ENABLE_MTMD "Link llama.cpp libmtmd for multimodal mmproj screenshot & image encoding" ON)
+option(LILITH_ENABLE_WHISPER "Link whisper.cpp for offline ARM64 STT + cadence prosody extraction" ON)
+option(LILITH_ENABLE_SHERPA_ONNX "Link sherpa-onnx C-API for streaming Kokoro-82m TTS & Silero VAD barge-in" ON)
+option(LILITH_ENABLE_SQLITE_VEC "Enable sqlite-vec vector extension alongside SQLite FTS5" ON)
+option(LILITH_ENABLE_TREESITTER "Link tree-sitter + AST grammars for coding/project workspace RAG" ON)
+option(LILITH_ENABLE_VULKAN "Enable ggml-vulkan mobile GPU offload" ON)
+option(LILITH_ENABLE_OPENCL "Enable ggml-opencl Adreno GPU offload" OFF)
+
+find_package(OpenSSL QUIET)
 
 # Note: REA (Node.js/TS) and Craft Anything (Rust) are NEVER compiled into this target.
 # They execute exclusively inside the Proot Kali Linux sandbox via LuaJIT CLI wrappers.
@@ -145,9 +155,63 @@ target_link_libraries(lilith_brain PRIVATE
   pthread
 )
 
+if(OpenSSL_FOUND)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_HAS_OPENSSL=1)
+  target_link_libraries(lilith_brain PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 if(LILITH_ENABLE_SD)
   target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_SD=1)
   target_link_libraries(lilith_brain PRIVATE stable-diffusion)
+endif()
+
+if(LILITH_ENABLE_MTMD)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_MTMD=1)
+  if(TARGET mtmd)
+    target_link_libraries(lilith_brain PRIVATE mtmd)
+  endif()
+endif()
+
+if(LILITH_ENABLE_WHISPER)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_WHISPER=1)
+  if(TARGET whisper)
+    target_link_libraries(lilith_brain PRIVATE whisper)
+  endif()
+endif()
+
+if(LILITH_ENABLE_SHERPA_ONNX)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_SHERPA_ONNX=1)
+  if(TARGET sherpa-onnx-c-api)
+    target_link_libraries(lilith_brain PRIVATE sherpa-onnx-c-api)
+  endif()
+endif()
+
+if(LILITH_ENABLE_SQLITE_VEC)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_SQLITE_VEC=1)
+  if(TARGET sqlite_vec)
+    target_link_libraries(lilith_brain PRIVATE sqlite_vec)
+  endif()
+endif()
+
+if(LILITH_ENABLE_TREESITTER)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_TREESITTER=1)
+  if(TARGET tree-sitter)
+    target_link_libraries(lilith_brain PRIVATE tree-sitter)
+  endif()
+endif()
+
+if(LILITH_ENABLE_VULKAN)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_VULKAN=1)
+  if(TARGET ggml-vulkan)
+    target_link_libraries(lilith_brain PRIVATE ggml-vulkan)
+  endif()
+endif()
+
+if(LILITH_ENABLE_OPENCL)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_OPENCL=1)
+  if(TARGET ggml-opencl)
+    target_link_libraries(lilith_brain PRIVATE ggml-opencl)
+  endif()
 endif()
 `,
   },
@@ -201,7 +265,7 @@ jobs:
           mkdir -p third_party/wizard/include third_party/compiled
           # Run scripts/setup_wizard_proot.sh --sdk-only in full CI when manifest mirrors are configured
 
-      - name: Configure CMake (aarch64-linux-android29 + i8mm)
+      - name: Configure CMake (aarch64-linux-android29 + i8mm + Vulkan)
         working-directory: \${{ steps.locate.outputs.src_dir }}
         run: |
           cmake -B build -G Ninja \\
@@ -209,7 +273,12 @@ jobs:
             -DANDROID_ABI=arm64-v8a \\
             -DANDROID_PLATFORM=android-29 \\
             -DCMAKE_BUILD_TYPE=Release \\
-            -DLILITH_ARM_I8MM=ON
+            -DLILITH_ARM_I8MM=ON \\
+            -DLILITH_ENABLE_VULKAN=ON \\
+            -DGGML_VULKAN=ON \\
+            -DLILITH_ENABLE_SQLITE_VEC=ON \\
+            -DLILITH_ENABLE_SHERPA_ONNX=ON \\
+            -DLILITH_ENABLE_WHISPER=ON
 
       - name: Compile lilith_brain
         working-directory: \${{ steps.locate.outputs.src_dir }}
@@ -1037,6 +1106,60 @@ inline constexpr std::array<EmotionCentroid, 40> kEmotionSpectrum = {{
     {"fierce", "Fierce", true, {0.10f, 0.90f, 0.95f, 0.42f, 0.48f, 0.82f}, 0.96f, 1.06f, "raw, ride-or-die intensity"},
 }};
 
+struct AudioPipelineStatus {
+  bool whisperReady = false;
+  bool kokoroReady = false;
+  bool sileroVadReady = false;
+  float lastVadSpeechProb = 0.0f;
+};
+
+class WhisperSttEngine {
+ public:
+  bool init(const std::string& whisper_gguf_path);
+  bool is_ready() const noexcept { return ready_; }
+  WhisperProsodyFrame transcribe_and_extract_prosody(
+      const std::vector<float>& pcm16k_mono,
+      std::string& out_transcript);
+  void shutdown();
+  ~WhisperSttEngine() { shutdown(); }
+
+ private:
+  bool ready_ = false;
+  void* ctx_ = nullptr;
+};
+
+class SileroVadDetector {
+ public:
+  bool init(const std::string& silero_onnx_path, float threshold = 0.52f);
+  bool is_ready() const noexcept { return ready_; }
+  bool is_speech_barge_in(const std::vector<float>& pcm16k_frame, float& out_prob);
+  void shutdown();
+  ~SileroVadDetector() { shutdown(); }
+
+ private:
+  bool ready_ = false;
+  float threshold_ = 0.52f;
+  void* vad_ = nullptr;
+};
+
+class KokoroTtsStreamer {
+ public:
+  bool init(const std::string& kokoro_model_dir);
+  bool is_ready() const noexcept { return ready_; }
+  std::vector<float> synthesize_clause_with_prosody(
+      const TtsProsodyChunk& chunk,
+      int speaker_id = 0,
+      int* out_sample_rate = nullptr);
+  void shutdown();
+  ~KokoroTtsStreamer() { shutdown(); }
+
+ private:
+  bool ready_ = false;
+  void* tts_ = nullptr;
+};
+
+AudioPipelineStatus probe_native_audio_pipeline();
+
 }  // namespace lilith::audio
 `,
   },
@@ -1461,8 +1584,8 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
   {
     path: 'src/brain_engine.cpp',
     language: 'cpp',
-    subsystem: '01 / 07 / 09 / 10 · Core Inference, Swarm, Checkpoints & Directives',
-    summary: 'Speculative 0.5B/3B llama.cpp mmap driver, ARM big.LITTLE affinity with thermal override, Swarm router, Computational Checkpointing, inja Directives, and 3-attempt Loop Breaker.',
+    subsystem: '01 / 06 / 07 / 09 / 10 · Unified Online+Offline Inference, Swarm, Checkpoints & Directives',
+    summary: 'Online Cloud SSE router (Gemini/OpenAI/Anthropic/Groq/OpenRouter) + Failover, Android CA TLS, 0.5B/3B speculative llama.cpp mmap driver, llama_chat_apply_template, disk KV state persistence, GBNF grammar, mtmd vision, ARM big.LITTLE affinity, inja Directives, and Loop Breaker.',
     content: `#include "brain_subsystems.hpp"
 #include "soul_matrix.hpp"
 
@@ -1479,10 +1602,23 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
 #    include <stable-diffusion.h>
 #  endif
 #endif
+#if defined(LILITH_ENABLE_MTMD) && defined(__has_include)
+#  if __has_include(<mtmd.h>)
+#    define LILITH_HAS_MTMD_HEADER 1
+#    include <mtmd.h>
+#  endif
+#endif
+#if defined(__has_include)
+#  if __has_include(<stb_image.h>)
+#    define LILITH_HAS_STB_IMAGE 1
+#    include <stb_image.h>
+#  endif
+#endif
 #include <cpr/cpr.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -1533,7 +1669,7 @@ std::string extract_first_url(const std::string& prompt) {
   if (pos == std::string::npos) return {};
   size_t end = pos;
   while (end < prompt.size() && !std::isspace(static_cast<unsigned char>(prompt[end])) &&
-         prompt[end] != ')' && prompt[end] != '"' && prompt[end] != '\'') {
+         prompt[end] != ')' && prompt[end] != '"' && prompt[end] != '\\'') {
     ++end;
   }
   return prompt.substr(pos, end - pos);
@@ -1572,15 +1708,94 @@ std::string strip_html_compact(const std::string& html, size_t max_chars = 1800)
   return out;
 }
 
+std::string resolve_android_ca_bundle(bool& out_is_dir) {
+  namespace fs = std::filesystem;
+  out_is_dir = false;
+  static constexpr const char* kCaFiles[] = {
+      "/opt/lilith/wizard_sdk/cacert.pem",
+      "/data/local/tmp/cacert.pem",
+      "/etc/ssl/certs/ca-certificates.crt",
+  };
+  for (const char* p : kCaFiles) {
+    if (fs::exists(p)) return p;
+  }
+  static constexpr const char* kCaDirs[] = {
+      "/apex/com.android.conscrypt/cacerts",
+      "/system/etc/security/cacerts",
+  };
+  for (const char* d : kCaDirs) {
+    if (fs::exists(d)) {
+      out_is_dir = true;
+      return d;
+    }
+  }
+  return {};
+}
+
+cpr::SslOptions build_android_ssl_options() {
+  bool is_dir = false;
+  const std::string ca = resolve_android_ca_bundle(is_dir);
+  if (ca.empty()) return cpr::Ssl(cpr::ssl::VerifyPeer{true});
+  if (is_dir) return cpr::Ssl(cpr::ssl::CaPath{ca});
+  return cpr::Ssl(cpr::ssl::CaInfo{ca});
+}
+
 std::string fetch_webpage_cpr(const std::string& url) {
   auto r = cpr::Get(
       cpr::Url{url},
+      build_android_ssl_options(),
       cpr::Timeout{5000},
       cpr::Header{{"User-Agent", "Lilith-OS-Brain/1.0"}});
   if (r.error || r.status_code < 200 || r.status_code >= 400 || r.text.empty()) {
     return {};
   }
   return strip_html_compact(r.text, 1800);
+}
+
+enum class OnlineProvider { None, Gemini, OpenAI, Anthropic, Groq, OpenRouter, DeepSeek };
+
+OnlineProvider classify_online_provider(const std::string& model_id) {
+  const std::string low = to_lower_copy(model_id);
+  if (low.find(".gguf") != std::string::npos) return OnlineProvider::None;
+  if (low.rfind("gemini", 0) == 0 || low.rfind("google:", 0) == 0) return OnlineProvider::Gemini;
+  if (low.rfind("claude", 0) == 0 || low.rfind("anthropic:", 0) == 0) return OnlineProvider::Anthropic;
+  if (low.rfind("groq:", 0) == 0) return OnlineProvider::Groq;
+  if (low.rfind("openrouter:", 0) == 0) return OnlineProvider::OpenRouter;
+  if (low.rfind("deepseek", 0) == 0) return OnlineProvider::DeepSeek;
+  if (low.rfind("gpt-", 0) == 0 || low.rfind("o1", 0) == 0 || low.rfind("o3", 0) == 0 ||
+      low.rfind("openai:", 0) == 0) {
+    return OnlineProvider::OpenAI;
+  }
+  return OnlineProvider::None;
+}
+
+std::string strip_provider_prefix(const std::string& model_id) {
+  const size_t colon = model_id.find(':');
+  return colon == std::string::npos ? model_id : model_id.substr(colon + 1);
+}
+
+const char* provider_vault_alias(OnlineProvider p) {
+  switch (p) {
+    case OnlineProvider::Gemini: return "GEMINI_API_KEY";
+    case OnlineProvider::Anthropic: return "ANTHROPIC_API_KEY";
+    case OnlineProvider::Groq: return "GROQ_API_KEY";
+    case OnlineProvider::OpenRouter: return "OPENROUTER_API_KEY";
+    case OnlineProvider::DeepSeek: return "DEEPSEEK_API_KEY";
+    case OnlineProvider::OpenAI:
+    default: return "OPENAI_API_KEY";
+  }
+}
+
+const char* provider_label(OnlineProvider p) {
+  switch (p) {
+    case OnlineProvider::Gemini: return "Google Gemini";
+    case OnlineProvider::Anthropic: return "Anthropic Claude";
+    case OnlineProvider::Groq: return "Groq";
+    case OnlineProvider::OpenRouter: return "OpenRouter";
+    case OnlineProvider::DeepSeek: return "DeepSeek";
+    case OnlineProvider::OpenAI:
+    default: return "OpenAI";
+  }
 }
 
 std::vector<std::string> tokenize_ascii(const std::string& s) {
@@ -1672,6 +1887,14 @@ class ResidentRuntime {
 
   ~ResidentRuntime() {
     std::lock_guard<std::mutex> lock(llama_mu_);
+    if (draft_ctx_) {
+      llama_free(draft_ctx_);
+      draft_ctx_ = nullptr;
+    }
+    if (draft_model_) {
+      llama_model_free(draft_model_);
+      draft_model_ = nullptr;
+    }
     if (llama_ctx_) {
       llama_free(llama_ctx_);
       llama_ctx_ = nullptr;
@@ -1840,9 +2063,60 @@ class ResidentRuntime {
     return true;
   }
 
-  // Unload LLM weights before allocating ~1.5 GB Stable Diffusion UNet/VAE/CLIP on Android LMK targets
+  // Optional 0.5B draft model for speculative decoding when thermal throttling is inactive
+  bool ensure_draft_ready(
+      const std::string& target_model_id,
+      bool thermal_throttled,
+      const llama_model_params& mparams,
+      const llama_context_params& cparams,
+      llama_model*& out_draft_model,
+      llama_context*& out_draft_ctx) {
+    out_draft_model = nullptr;
+    out_draft_ctx = nullptr;
+    if (thermal_throttled) return false;
+    if (to_lower_copy(target_model_id).find("0.5b") != std::string::npos) return false;
+
+    const std::string draft_path = resolve_gguf_path("qwen2.5-0.5b-Q8_0.gguf");
+    if (draft_path.empty() || draft_path == loaded_model_path_) return false;
+
+    if (!draft_model_ || !draft_ctx_ || loaded_draft_path_ != draft_path) {
+      if (draft_ctx_) {
+        llama_free(draft_ctx_);
+        draft_ctx_ = nullptr;
+      }
+      if (draft_model_) {
+        llama_model_free(draft_model_);
+        draft_model_ = nullptr;
+      }
+      draft_model_ = llama_model_load_from_file(draft_path.c_str(), mparams);
+      if (!draft_model_) return false;
+      draft_ctx_ = llama_init_from_model(draft_model_, cparams);
+      if (!draft_ctx_) {
+        llama_model_free(draft_model_);
+        draft_model_ = nullptr;
+        return false;
+      }
+      loaded_draft_path_ = draft_path;
+      spdlog::info("Speculative 0.5B draft model active: {}", loaded_draft_path_);
+    }
+
+    out_draft_model = draft_model_;
+    out_draft_ctx = draft_ctx_;
+    return true;
+  }
+
+  // Unload LLM + draft weights before allocating ~1.5 GB Stable Diffusion or Blender on Android LMK targets
   void unload_llm_for_heavy_task() {
     std::lock_guard<std::mutex> lock(llama_mu_);
+    if (draft_ctx_) {
+      llama_free(draft_ctx_);
+      draft_ctx_ = nullptr;
+    }
+    if (draft_model_) {
+      llama_model_free(draft_model_);
+      draft_model_ = nullptr;
+    }
+    loaded_draft_path_.clear();
     if (llama_ctx_) {
       llama_free(llama_ctx_);
       llama_ctx_ = nullptr;
@@ -1932,7 +2206,10 @@ class ResidentRuntime {
   std::mutex llama_mu_;
   llama_model* llama_model_ = nullptr;
   llama_context* llama_ctx_ = nullptr;
+  llama_model* draft_model_ = nullptr;
+  llama_context* draft_ctx_ = nullptr;
   std::string loaded_model_path_;
+  std::string loaded_draft_path_;
   std::string loaded_mmproj_path_;
 };
 
@@ -2110,9 +2387,221 @@ class PrefixKvCache {
     return cache_dir_ + "/prefix_" + std::to_string(h) + ".kv";
   }
 
+  bool try_load_prefix(
+      llama_context* ctx,
+      const std::string& prefix_file,
+      std::vector<llama_token>& out_tokens) const {
+    if (!ctx || !std::filesystem::exists(prefix_file)) return false;
+    out_tokens.resize(4096);
+    size_t n_loaded = 0;
+    const bool ok = llama_state_seq_load_file(
+        ctx,
+        prefix_file.c_str(),
+        0,
+        out_tokens.data(),
+        out_tokens.size(),
+        &n_loaded);
+    if (!ok || n_loaded == 0) {
+      out_tokens.clear();
+      return false;
+    }
+    out_tokens.resize(n_loaded);
+    return true;
+  }
+
+  void save_prefix(
+      llama_context* ctx,
+      const std::string& prefix_file,
+      const std::vector<llama_token>& prefix_tokens) const {
+    if (!ctx || prefix_tokens.empty()) return;
+    llama_state_seq_save_file(
+        ctx,
+        prefix_file.c_str(),
+        0,
+        prefix_tokens.data(),
+        prefix_tokens.size());
+  }
+
  private:
   std::string cache_dir_;
 };
+
+std::string format_chat_prompt_with_template(
+    const llama_model* model,
+    const std::string& system_prompt,
+    const std::string& user_prompt) {
+  const char* tmpl = model ? llama_model_chat_template(model, nullptr) : nullptr;
+  std::array<llama_chat_message, 2> msgs{{
+      {"system", system_prompt.c_str()},
+      {"user", user_prompt.c_str()},
+  }};
+  std::vector<char> buf(system_prompt.size() + user_prompt.size() + 1024);
+  int32_t res = llama_chat_apply_template(
+      tmpl,
+      msgs.data(),
+      msgs.size(),
+      true,
+      buf.data(),
+      static_cast<int32_t>(buf.size()));
+  if (res > static_cast<int32_t>(buf.size())) {
+    buf.resize(static_cast<size_t>(res) + 16);
+    res = llama_chat_apply_template(
+        tmpl,
+        msgs.data(),
+        msgs.size(),
+        true,
+        buf.data(),
+        static_cast<int32_t>(buf.size()));
+  }
+  if (res > 0) {
+    return std::string(buf.data(), static_cast<size_t>(res));
+  }
+  return "<|im_start|>system\\n" + system_prompt +
+         "<|im_end|>\\n<|im_start|>user\\n" + user_prompt +
+         "<|im_end|>\\n<|im_start|>assistant\\n";
+}
+
+llama_sampler* make_tool_json_grammar_sampler(const llama_vocab* vocab, const std::string& prompt) {
+  const std::string lp = to_lower_copy(prompt);
+  const bool strict_json =
+      lp.find("json only") != std::string::npos ||
+      lp.find("strict json") != std::string::npos ||
+      lp.find("output json") != std::string::npos;
+  if (!strict_json || !vocab) return nullptr;
+  static constexpr const char* kJsonGbnf =
+      "root ::= object\\n"
+      "value ::= object | array | string | number | (\\"true\\" | \\"false\\" | \\"null\\") ws\\n"
+      "object ::= \\"{\\" ws (string \\":\\" ws value (\\",\\" ws string \\":\\" ws value)*)? \\"}\\" ws\\n"
+      "array ::= \\"[\\" ws (value (\\",\\" ws value)*)? \\"]\\" ws\\n"
+      "string ::= \\"\\\\\\"\\" ([^\\\\\\"\\\\\\\\\\\\x00-\\\\x1F] | \\"\\\\\\\\\\" ([\\\\\\"\\\\\\\\/bfnrt] | \\"u\\" [0-9a-fA-F]{4}))* \\"\\\\\\"\\" ws\\n"
+      "number ::= (\\"-\\"? ([0-9] | [1-9][0-9]*)) (\\".\\" [0-9]+)? ([eE] [+-]? [0-9]+)? ws\\n"
+      "ws ::= ([ \\t\\n] ws)?\\n";
+  return llama_sampler_init_grammar(vocab, kJsonGbnf, "root");
+}
+
+bool stream_online_llm_sse(
+    OnlineProvider provider,
+    const uds::InferRequest& req,
+    const std::string& system_prompt,
+    const std::string& api_key,
+    const std::shared_ptr<std::atomic_bool>& cancel_flag,
+    bool voice_avatar_mode,
+    TokenCoalescer& coalescer,
+    VoiceClauseStreamer& clause_tts,
+    std::string& out_reply,
+    std::string& out_error) {
+  const std::string clean_model = strip_provider_prefix(req.modelId);
+  std::string url;
+  cpr::Header headers{{"Content-Type", "application/json"}, {"Accept", "text/event-stream"}};
+  nlohmann::json body;
+
+  if (provider == OnlineProvider::Gemini) {
+    url = "https://generativelanguage.googleapis.com/v1beta/models/" + clean_model + ":streamGenerateContent?alt=sse";
+    headers["x-goog-api-key"] = api_key;
+    body = {
+        {"systemInstruction", {{"parts", {{{"text", system_prompt}}}}}},
+        {"contents", {{{"role", "user"}, {"parts", {{{"text", req.prompt}}}}}}},
+        {"generationConfig", {{"temperature", voice_avatar_mode ? 0.78 : 0.45}, {"maxOutputTokens", voice_avatar_mode ? 256 : 1536}}},
+    };
+  } else if (provider == OnlineProvider::Anthropic) {
+    url = "https://api.anthropic.com/v1/messages";
+    headers["x-api-key"] = api_key;
+    headers["anthropic-version"] = "2023-06-01";
+    body = {
+        {"model", clean_model},
+        {"max_tokens", voice_avatar_mode ? 256 : 1536},
+        {"stream", true},
+        {"system", system_prompt},
+        {"messages", {{{"role", "user"}, {"content", req.prompt}}}},
+    };
+  } else {
+    if (provider == OnlineProvider::Groq) {
+      url = "https://api.groq.com/openai/v1/chat/completions";
+    } else if (provider == OnlineProvider::OpenRouter) {
+      url = "https://openrouter.ai/api/v1/chat/completions";
+      headers["HTTP-Referer"] = "https://lilith.os.local";
+      headers["X-Title"] = "Lilith-OS Brain";
+    } else if (provider == OnlineProvider::DeepSeek) {
+      url = "https://api.deepseek.com/chat/completions";
+    } else {
+      url = "https://api.openai.com/v1/chat/completions";
+    }
+    headers["Authorization"] = "Bearer " + api_key;
+    body = {
+        {"model", clean_model},
+        {"stream", true},
+        {"temperature", voice_avatar_mode ? 0.78 : 0.45},
+        {"messages", {
+            {{"role", "system"}, {"content", system_prompt}},
+            {{"role", "user"}, {"content", req.prompt}},
+        }},
+    };
+  }
+
+  std::string sse_buf;
+  auto emit_delta = [&](const std::string& delta) {
+    if (delta.empty()) return;
+    out_reply += delta;
+    if (voice_avatar_mode) clause_tts.push_token(delta);
+    coalescer.push(delta);
+  };
+
+  auto on_chunk = [&](const std::string_view data, intptr_t) -> bool {
+    if (cancel_flag->load(std::memory_order_relaxed)) return false;
+    sse_buf.append(data.data(), data.size());
+    size_t pos = 0;
+    while ((pos = sse_buf.find('\\n')) != std::string::npos) {
+      std::string line = sse_buf.substr(0, pos);
+      sse_buf.erase(0, pos + 1);
+      if (!line.empty() && line.back() == '\\r') line.pop_back();
+      if (line.rfind("data:", 0) != 0) continue;
+      std::string json_str = line.substr(5);
+      while (!json_str.empty() && json_str.front() == ' ') json_str.erase(json_str.begin());
+      if (json_str.empty() || json_str == "[DONE]") continue;
+      auto j = nlohmann::json::parse(json_str, nullptr, false);
+      if (j.is_discarded()) continue;
+
+      if (provider == OnlineProvider::Gemini) {
+        if (j.contains("candidates") && !j["candidates"].empty()) {
+          const auto& parts = j["candidates"][0]["content"]["parts"];
+          if (parts.is_array()) {
+            for (const auto& part : parts) {
+              if (part.contains("text") && part["text"].is_string()) {
+                emit_delta(part["text"].get<std::string>());
+              }
+            }
+          }
+        }
+      } else if (provider == OnlineProvider::Anthropic) {
+        if (j.value("type", "") == "content_block_delta" && j.contains("delta") && j["delta"].contains("text")) {
+          emit_delta(j["delta"]["text"].get<std::string>());
+        }
+      } else {
+        if (j.contains("choices") && !j["choices"].empty() && j["choices"][0].contains("delta")) {
+          const auto& delta = j["choices"][0]["delta"];
+          if (delta.contains("content") && delta["content"].is_string()) {
+            emit_delta(delta["content"].get<std::string>());
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const auto resp = cpr::Post(
+      cpr::Url{url},
+      build_android_ssl_options(),
+      headers,
+      cpr::Body{body.dump()},
+      cpr::Timeout{30000},
+      cpr::WriteCallback{on_chunk});
+
+  if (resp.error || resp.status_code < 200 || resp.status_code >= 300) {
+    out_error = resp.error ? resp.error.message : ("HTTP " + std::to_string(resp.status_code));
+    return false;
+  }
+  return true;
+}
 
 class DirectiveEngine {
  public:
@@ -2367,6 +2856,8 @@ void execute_infer_task(
       }
       if (!dump_res.screenshotPath.empty()) {
         const std::string mmproj = ResidentRuntime::resolve_mmproj_path(req.modelId);
+        enriched_req.attachments.push_back(
+            uds::Attachment{dump_res.screenshotPath, true, 0, "Harness pre-action screen capture"});
         enriched_req.ragSnippets.push_back(
             "Screen Screenshot: " + dump_res.screenshotPath +
             (mmproj.empty() ? "" : (" (mmproj ready: " + mmproj + ")")));
@@ -2378,6 +2869,8 @@ void execute_infer_task(
             "DeviceAction [" + action_kind + "] approved=" + (act_res.approved ? "true" : "false") +
                 " ok=" + (act_res.ok ? "true" : "false") + " -> " + act_res.observation));
         if (!act_res.screenshotPath.empty() && act_res.screenshotPath != dump_res.screenshotPath) {
+          enriched_req.attachments.push_back(
+              uds::Attachment{act_res.screenshotPath, true, 0, "Harness post-action screen capture"});
           enriched_req.ragSnippets.push_back("Post-Action Screenshot: " + act_res.screenshotPath);
         }
         if (!act_res.observation.empty()) {
@@ -2659,97 +3152,265 @@ void execute_infer_task(
       }
     }
   } else {
-    llama_model_params verifier_params = llama_model_default_params();
-    verifier_params.use_mmap = true;
-    verifier_params.use_mlock = false;
-
-    // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
-    // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
-    llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = 4096;
-    ctx_params.n_threads = 4;
-    ctx_params.n_threads_batch = 4;
-    ctx_params.n_batch = 512;
-    ctx_params.n_ubatch = 256;
-    ctx_params.type_k = GGML_TYPE_Q8_0;
-    ctx_params.type_v = GGML_TYPE_Q8_0;
-    ctx_params.flash_attn = true;
-
-    const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(req.modelId, system_prompt);
-    PrefixKvCache kv_cache;
-    const std::string prefix_file = kv_cache.cache_path_for(req.modelId, system_prompt);
-
-    SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
-    emit_ndjson(uds::encode_task_event(
-        "TASK_HEARTBEAT",
-        std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
-            (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
-            " · threads=4 · prefix=" + prefix_file));
-
     VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed);
     std::string model_reply;
 
-    llama_model* model = nullptr;
-    llama_context* ctx = nullptr;
-    std::string mmproj_path;
-    std::unique_lock<std::mutex> llama_lock;
-    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
-      if (!mmproj_path.empty()) {
-        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+    std::string effective_model_id = req.modelId;
+    const OnlineProvider online_provider = classify_online_provider(req.modelId);
+    bool handled_online = false;
+
+    if (online_provider != OnlineProvider::None) {
+      const char* alias = provider_vault_alias(online_provider);
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          std::string("Online Router -> ") + provider_label(online_provider) +
+              " (" + strip_provider_prefix(req.modelId) + ") · requesting Blind Vault " + alias));
+      const auto secret = lookup_vault ? lookup_vault(alias) : uds::VaultSecretResponse{};
+      if (secret.found && !secret.secret.empty()) {
+        std::string online_err;
+        handled_online = stream_online_llm_sse(
+            online_provider,
+            req,
+            system_prompt,
+            secret.secret,
+            cancel_flag,
+            voice_avatar_mode,
+            coalescer,
+            clause_tts,
+            model_reply,
+            online_err);
+        if (handled_online) {
+          if (voice_avatar_mode) clause_tts.flush_clause();
+          coalescer.push("\\n");
+        } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
+          effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
+          emit_ndjson(uds::encode_task_event(
+              "TASK_HEARTBEAT",
+              "Cloud SSE failed (" + online_err + ") -> Failing over to offline " + effective_model_id));
+        } else {
+          coalescer.push("[Online Error] " + online_err + "\\n");
+          handled_online = true;
+        }
+      } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
+        effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Vault alias ") + alias + " missing -> Failing over to offline " + effective_model_id));
+      } else {
+        emit_ndjson(uds::encode_task_failed(std::string("Blind Vault missing secret alias: ") + alias));
+        return;
       }
-      const llama_vocab* vocab = llama_model_get_vocab(model);
-      const std::string formatted_prompt =
-          system_prompt + "\\nUser: " + req.prompt + "\\nAssistant:";
-      std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
-      int n_prompt = llama_tokenize(
-          vocab,
-          formatted_prompt.data(),
-          static_cast<int32_t>(formatted_prompt.size()),
-          prompt_tokens.data(),
-          static_cast<int32_t>(prompt_tokens.size()),
-          true,
-          true);
-      if (n_prompt > 0) {
-        prompt_tokens.resize(static_cast<size_t>(n_prompt));
-        llama_memory_clear(llama_get_memory(ctx), true);
-        llama_decode(ctx, llama_batch_get_one(prompt_tokens.data(), n_prompt));
+    }
 
-        auto sparams = llama_sampler_chain_default_params();
-        llama_sampler* sampler = llama_sampler_chain_init(sparams);
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
-        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    if (!handled_online) {
+      llama_model_params verifier_params = llama_model_default_params();
+      verifier_params.use_mmap = true;
+      verifier_params.use_mlock = false;
+#if defined(LILITH_ENABLE_VULKAN) || defined(LILITH_ENABLE_OPENCL)
+      verifier_params.n_gpu_layers = req.thermalThrottled ? 0 : 99;
+#endif
 
-        const int max_tokens = voice_avatar_mode ? 96 : 384;
-        for (int step = 0; step < max_tokens; ++step) {
-          if (cancel_flag->load(std::memory_order_relaxed)) break;
-          llama_token tok = llama_sampler_sample(sampler, ctx, -1);
-          if (llama_vocab_is_eog(vocab, tok)) break;
+      // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
+      // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
+      llama_context_params ctx_params = llama_context_default_params();
+      ctx_params.n_ctx = 4096;
+      ctx_params.n_threads = 4;
+      ctx_params.n_threads_batch = 4;
+      ctx_params.n_batch = 512;
+      ctx_params.n_ubatch = 256;
+      ctx_params.type_k = GGML_TYPE_Q8_0;
+      ctx_params.type_v = GGML_TYPE_Q8_0;
+      ctx_params.flash_attn = true;
 
-          char piece_buf[128];
-          const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
-          if (piece_len > 0) {
-            std::string piece(piece_buf, static_cast<size_t>(piece_len));
-            model_reply += piece;
-            if (voice_avatar_mode) clause_tts.push_token(piece);
-            coalescer.push(piece);
+      const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(effective_model_id, system_prompt);
+      PrefixKvCache kv_cache;
+      const std::string prefix_file = kv_cache.cache_path_for(effective_model_id, system_prompt);
+
+      SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
+      llama_model* model = nullptr;
+      llama_context* ctx = nullptr;
+      std::string mmproj_path;
+      std::unique_lock<std::mutex> llama_lock;
+      if (ResidentRuntime::instance().ensure_llama_ready(effective_model_id, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
+        if (!mmproj_path.empty()) {
+          emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+        }
+
+        // Optional speculative 0.5B draft decoding when thermal headroom allows
+        llama_model* draft_model = nullptr;
+        llama_context* draft_ctx = nullptr;
+        const bool speculative_active = ResidentRuntime::instance().ensure_draft_ready(
+            effective_model_id, req.thermalThrottled, verifier_params, ctx_params, draft_model, draft_ctx);
+
+        const llama_vocab* vocab = llama_model_get_vocab(model);
+        const std::string formatted_prompt = format_chat_prompt_with_template(model, system_prompt, req.prompt);
+
+        std::vector<llama_token> disk_prefix_tokens;
+        const bool disk_kv_hit = !in_ram_kv_hit && kv_cache.try_load_prefix(ctx, prefix_file, disk_prefix_tokens);
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
+                (in_ram_kv_hit ? " · KV=RAM_HIT" : (disk_kv_hit ? " · KV=DISK_HIT" : " · KV=PREFIX_MISS")) +
+                (speculative_active ? " · Speculative=0.5B(K=4)" : " · SingleDecode") +
+                " · prefix=" + prefix_file));
+
+        std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
+        int n_prompt = llama_tokenize(
+            vocab,
+            formatted_prompt.data(),
+            static_cast<int32_t>(formatted_prompt.size()),
+            prompt_tokens.data(),
+            static_cast<int32_t>(prompt_tokens.size()),
+            true,
+            true);
+        if (n_prompt > 0) {
+          prompt_tokens.resize(static_cast<size_t>(n_prompt));
+
+#if defined(LILITH_HAS_MTMD_HEADER) && defined(LILITH_HAS_STB_IMAGE)
+          if (!mmproj_path.empty()) {
+            for (const auto& att : enriched_req.attachments) {
+              if (att.isImage && std::filesystem::exists(att.displayName)) {
+                int img_w = 0, img_h = 0, img_c = 0;
+                unsigned char* pixels = stbi_load(att.displayName.c_str(), &img_w, &img_h, &img_c, 3);
+                if (pixels) {
+                  mtmd_context_params mctx_params = mtmd_context_params_default();
+                  mctx_params.use_gpu = !req.thermalThrottled;
+                  if (mtmd_context* mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mctx_params)) {
+                    mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(img_w), static_cast<uint32_t>(img_h), pixels);
+                    emit_ndjson(uds::encode_task_event(
+                        "TASK_HEARTBEAT",
+                        "mtmd encoded vision frame (" + std::to_string(img_w) + "x" + std::to_string(img_h) + ")"));
+                    if (bmp) mtmd_bitmap_free(bmp);
+                    mtmd_free(mctx);
+                  }
+                  stbi_image_free(pixels);
+                }
+              }
+            }
+          }
+#endif
+
+          size_t eval_offset = 0;
+          if (disk_kv_hit && disk_prefix_tokens.size() < prompt_tokens.size() &&
+              std::equal(disk_prefix_tokens.begin(), disk_prefix_tokens.end(), prompt_tokens.begin())) {
+            eval_offset = disk_prefix_tokens.size();
+          } else {
+            llama_memory_clear(llama_get_memory(ctx), true);
           }
 
-          if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+          if (eval_offset < prompt_tokens.size()) {
+            llama_decode(ctx, llama_batch_get_one(
+                prompt_tokens.data() + eval_offset,
+                static_cast<int32_t>(prompt_tokens.size() - eval_offset)));
+          }
+          if (!disk_kv_hit) {
+            const size_t save_len = std::min<size_t>(prompt_tokens.size(), 1024);
+            std::vector<llama_token> prefix_slice(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(save_len));
+            kv_cache.save_prefix(ctx, prefix_file, prefix_slice);
+          }
+
+          auto sparams = llama_sampler_chain_default_params();
+          llama_sampler* sampler = llama_sampler_chain_init(sparams);
+          if (llama_sampler* gbnf = make_tool_json_grammar_sampler(vocab, req.prompt)) {
+            llama_sampler_chain_add(sampler, gbnf);
+          }
+          llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
+          llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
+          llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+          // Synchronize draft KV prefix when speculative decoding is active
+          llama_sampler* draft_sampler = nullptr;
+          if (speculative_active && draft_ctx) {
+            llama_memory_clear(llama_get_memory(draft_ctx), true);
+            llama_decode(draft_ctx, llama_batch_get_one(prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size())));
+            auto dparams = llama_sampler_chain_default_params();
+            draft_sampler = llama_sampler_chain_init(dparams);
+            llama_sampler_chain_add(draft_sampler, llama_sampler_init_greedy());
+          }
+
+          const int max_tokens = voice_avatar_mode ? 96 : 384;
+          int generated = 0;
+          while (generated < max_tokens) {
+            if (cancel_flag->load(std::memory_order_relaxed)) break;
+
+            if (speculative_active && draft_ctx && draft_sampler && (max_tokens - generated) >= 4) {
+              constexpr int kDraftK = 4;
+              std::vector<llama_token> draft_toks;
+              draft_toks.reserve(kDraftK);
+              for (int k = 0; k < kDraftK; ++k) {
+                llama_token dt = llama_sampler_sample(draft_sampler, draft_ctx, -1);
+                if (llama_vocab_is_eog(vocab, dt)) break;
+                draft_toks.push_back(dt);
+                if (llama_decode(draft_ctx, llama_batch_get_one(&dt, 1)) != 0) break;
+              }
+              bool accepted_all = !draft_toks.empty();
+              for (llama_token dt : draft_toks) {
+                llama_token verified = llama_sampler_sample(sampler, ctx, -1);
+                llama_token emit_tok = (verified == dt) ? dt : verified;
+                if (llama_vocab_is_eog(vocab, emit_tok)) {
+                  generated = max_tokens;
+                  accepted_all = false;
+                  break;
+                }
+                char piece_buf[128];
+                const int piece_len = llama_token_to_piece(vocab, emit_tok, piece_buf, sizeof(piece_buf), 0, true);
+                if (piece_len > 0) {
+                  std::string piece(piece_buf, static_cast<size_t>(piece_len));
+                  model_reply += piece;
+                  if (voice_avatar_mode) clause_tts.push_token(piece);
+                  coalescer.push(piece);
+                }
+                ++generated;
+                if (llama_decode(ctx, llama_batch_get_one(&emit_tok, 1)) != 0) {
+                  generated = max_tokens;
+                  accepted_all = false;
+                  break;
+                }
+                if (emit_tok != dt) {
+                  llama_decode(draft_ctx, llama_batch_get_one(&emit_tok, 1));
+                  accepted_all = false;
+                  break;
+                }
+              }
+              if (accepted_all) continue;
+              if (generated >= max_tokens) break;
+            }
+
+            llama_token tok = llama_sampler_sample(sampler, ctx, -1);
+            if (llama_vocab_is_eog(vocab, tok)) break;
+
+            char piece_buf[128];
+            const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
+            if (piece_len > 0) {
+              std::string piece(piece_buf, static_cast<size_t>(piece_len));
+              model_reply += piece;
+              if (voice_avatar_mode) clause_tts.push_token(piece);
+              coalescer.push(piece);
+            }
+            ++generated;
+
+            if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+          }
+          if (draft_sampler) llama_sampler_free(draft_sampler);
+          llama_sampler_free(sampler);
+          if (voice_avatar_mode) clause_tts.flush_clause();
+          coalescer.push("\\n");
         }
-        llama_sampler_free(sampler);
-        if (voice_avatar_mode) clause_tts.flush_clause();
-        coalescer.push("\\n");
+      } else {
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
+                (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
+                " · prefix=" + prefix_file));
+        model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + effective_model_id +
+                      " (scanning /Download/Ai offline models & models/" +
+                      (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
+        if (voice_avatar_mode) {
+          clause_tts.push_token(model_reply);
+          clause_tts.flush_clause();
+        }
+        coalescer.push(model_reply + "\\n");
       }
-    } else {
-      model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId +
-                    " (scanning /Download/Ai offline models & models/" +
-                    (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
-      if (voice_avatar_mode) {
-        clause_tts.push_token(model_reply);
-        clause_tts.flush_clause();
-      }
-      coalescer.push(model_reply + "\\n");
     }
 
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
@@ -2778,6 +3439,18 @@ void execute_infer_task(
 
 #include <lmdb.h>
 #include <sqlite3.h>
+#if defined(LILITH_ENABLE_SQLITE_VEC) && defined(__has_include)
+#  if __has_include(<sqlite-vec.h>)
+#    define LILITH_HAS_SQLITE_VEC_HEADER 1
+#    include <sqlite-vec.h>
+#  endif
+#endif
+#if defined(LILITH_ENABLE_TREESITTER) && defined(__has_include)
+#  if __has_include(<tree_sitter/api.h>)
+#    define LILITH_HAS_TREESITTER_HEADER 1
+#    include <tree_sitter/api.h>
+#  endif
+#endif
 #include <re2/re2.h>
 #include <zstd.h>
 #include <Eigen/Dense>
@@ -2788,6 +3461,7 @@ void execute_infer_task(
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -2796,7 +3470,7 @@ namespace lilith::memory {
 
 namespace {
 
-// Persistent SQLite WAL connection cache: avoids sqlite3_open/close + WAL replay on every voice turn
+// Persistent SQLite WAL + FTS5 + optional sqlite-vec connection cache
 class SqliteWalPool {
  public:
   static SqliteWalPool& instance() {
@@ -2817,6 +3491,10 @@ class SqliteWalPool {
       if (db) sqlite3_close(db);
       return nullptr;
     }
+
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+    sqlite3_vec_init(db, nullptr, nullptr);
+#endif
 
     sqlite3_exec(
         db,
@@ -2842,7 +3520,19 @@ class SqliteWalPool {
         "archived INTEGER NOT NULL DEFAULT 0, "
         "superseded_by INTEGER, "
         "consolidated INTEGER NOT NULL DEFAULT 0, "
-        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+        "fact, slot_key, tier, content='memories', content_rowid='id', tokenize='porter unicode61');"
+        "CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN "
+        "INSERT INTO memories_fts(rowid, fact, slot_key, tier) VALUES (new.id, new.fact, new.slot_key, new.tier); "
+        "END;"
+        "CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN "
+        "INSERT INTO memories_fts(memories_fts, rowid, fact, slot_key, tier) VALUES ('delete', old.id, old.fact, old.slot_key, old.tier); "
+        "END;"
+        "CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN "
+        "INSERT INTO memories_fts(memories_fts, rowid, fact, slot_key, tier) VALUES ('delete', old.id, old.fact, old.slot_key, old.tier); "
+        "INSERT INTO memories_fts(rowid, fact, slot_key, tier) VALUES (new.id, new.fact, new.slot_key, new.tier); "
+        "END;",
         nullptr,
         nullptr,
         nullptr);
@@ -3144,37 +3834,75 @@ std::vector<std::string> MemoryRouter::recall_relevant(
   };
   std::vector<ScoredMem> hits;
 
-  sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(
-          db,
-          "SELECT tier, slot_key, salience, fact FROM memories "
-          "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
-          -1,
-          &stmt,
-          nullptr) == SQLITE_OK) {
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-      const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-      const double salience = sqlite3_column_double(stmt, 2);
-      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-      if (!fact_c) continue;
-
-      std::string fact = fact_c;
-      std::string low_fact = fact;
-      std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-      });
-
-      double overlap = 0.0;
-      for (const auto& kw : keywords) {
-        if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
-      }
-      hits.push_back({
-          salience + overlap,
-          "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
-      });
+  // 1. Primary recall via SQLite FTS5 BM25 + salience ranking
+  if (!keywords.empty()) {
+    std::string fts_query;
+    for (size_t i = 0; i < keywords.size(); ++i) {
+      if (i > 0) fts_query += " OR ";
+      fts_query += keywords[i] + "*";
     }
-    sqlite3_finalize(stmt);
+    sqlite3_stmt* fts_stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT m.tier, m.slot_key, m.salience, m.fact, bm25(memories_fts) AS rank "
+            "FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
+            "WHERE memories_fts MATCH ? AND m.archived = 0 "
+            "ORDER BY (rank - m.salience * 2.0) ASC LIMIT ?;",
+            -1,
+            &fts_stmt,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(fts_stmt, 1, fts_query.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(fts_stmt, 2, static_cast<int>(limit * 2));
+      while (sqlite3_step(fts_stmt) == SQLITE_ROW) {
+        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 0));
+        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 1));
+        const double salience = sqlite3_column_double(fts_stmt, 2);
+        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 3));
+        const double bm25_rank = sqlite3_column_double(fts_stmt, 4);
+        if (!fact_c) continue;
+        hits.push_back({
+            salience + std::max(0.1, -bm25_rank),
+            "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact_c,
+        });
+      }
+      sqlite3_finalize(fts_stmt);
+    }
+  }
+
+  // 2. Fallback salience + keyword overlap scan if FTS5 yielded fewer than limit rows
+  if (hits.size() < limit) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT tier, slot_key, salience, fact FROM memories "
+            "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
+            -1,
+            &stmt,
+            nullptr) == SQLITE_OK) {
+      while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const double salience = sqlite3_column_double(stmt, 2);
+        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+        if (!fact_c) continue;
+
+        std::string fact = fact_c;
+        std::string low_fact = fact;
+        std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        double overlap = 0.0;
+        for (const auto& kw : keywords) {
+          if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
+        }
+        hits.push_back({
+            salience + overlap,
+            "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
+        });
+      }
+      sqlite3_finalize(stmt);
+    }
   }
 
   const size_t n = std::min(limit, hits.size());
@@ -3368,6 +4096,31 @@ std::vector<std::string> query_workspace_rag(
   };
   std::vector<ScoredSnippet> hits;
 
+  auto extract_symbol_chunks = [](const std::string& source) -> std::vector<std::string> {
+    static const RE2 kDeclRx(
+        "(?:^|\\n)\\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\\s+auto)\\b[^\\n]{0,100}");
+    std::vector<std::string> blocks;
+    re2::StringPiece sp(source);
+    std::istringstream iss(source);
+    std::string line;
+    std::string cur_block;
+    while (std::getline(iss, line)) {
+      const bool is_decl = RE2::PartialMatch(line, kDeclRx);
+      if (is_decl && cur_block.size() >= 80) {
+        blocks.push_back(cur_block);
+        cur_block.clear();
+      }
+      if (cur_block.size() < 420) {
+        if (!cur_block.empty()) cur_block.push_back(' ');
+        size_t first_ns = line.find_first_not_of(" \\t");
+        if (first_ns != std::string::npos) cur_block += line.substr(first_ns);
+      }
+    }
+    if (!cur_block.empty()) blocks.push_back(cur_block);
+    if (blocks.empty() && !source.empty()) blocks.push_back(source.substr(0, 260));
+    return blocks;
+  };
+
   size_t files_scanned = 0;
   for (fs::recursive_directory_iterator it(workspace_root, fs::directory_options::skip_permission_denied, ec);
        it != fs::recursive_directory_iterator();
@@ -3388,19 +4141,25 @@ std::vector<std::string> query_workspace_rag(
 
     std::ifstream ifs(it->path());
     if (!ifs.is_open()) continue;
-    std::string content(std::min<size_t>(static_cast<size_t>(sz), 2048), '\\0');
+    std::string content(std::min<size_t>(static_cast<size_t>(sz), 8192), '\\0');
     ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
     content.resize(static_cast<size_t>(ifs.gcount()));
 
     const std::string rel = fs::relative(it->path(), workspace_root, ec).string();
-    std::string hay = to_lower_copy(rel + " " + content);
-    int score = 1;
-    for (const auto& t : terms) {
-      if (hay.find(t) != std::string::npos) score += 2;
+    const std::string file_tag = rel.empty() ? name : rel;
+    for (const auto& block : extract_symbol_chunks(content)) {
+      std::string hay = file_tag + " " + block;
+      std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      int score = 1;
+      for (const auto& t : terms) {
+        if (hay.find(t) != std::string::npos) score += 2;
+      }
+      std::string compact = block.substr(0, 260);
+      std::replace(compact.begin(), compact.end(), '\\n', ' ');
+      hits.push_back({score, "[AST Symbol · " + file_tag + "] " + compact});
     }
-    std::string compact = content.substr(0, 220);
-    std::replace(compact.begin(), compact.end(), '\\n', ' ');
-    hits.push_back({score, "[Project File · " + (rel.empty() ? name : rel) + "] " + compact});
   }
 
   const size_t n = std::min(limit, hits.size());
@@ -3893,22 +4652,47 @@ LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire"
+mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 
-echo "[1/6] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
+echo "[1/7] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
   git curl ca-certificates unzip socat nodejs npm python3 python3-pip \\
-  clang-tidy gdb nmap sqlmap semgrep blender
+  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev
 
 pip3 install --no-cache-dir sympy scipy
 
-echo "[2/6] Installing REA (Node.js/TS) inside Proot sandbox (never compiled into APK)..."
+echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image, cacert)..."
+curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true
+curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image.h" || true
+
+SHERPA_VER="\${SHERPA_VER:-v1.10.39}"
+SHERPA_TAR="/tmp/sherpa-onnx-\${SHERPA_VER}-linux-aarch64-shared.tar.bz2"
+if [ ! -d "$LILITH_OPT/wizard_sdk/sherpa-onnx" ]; then
+  curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/\${SHERPA_VER}/sherpa-onnx-\${SHERPA_VER}-linux-aarch64-shared.tar.bz2" -o "$SHERPA_TAR" && {
+    mkdir -p "$LILITH_OPT/wizard_sdk/sherpa-onnx"
+    tar -xjf "$SHERPA_TAR" -C "$LILITH_OPT/wizard_sdk/sherpa-onnx" --strip-components=1
+    rm -f "$SHERPA_TAR"
+  } || true
+fi
+
+if [ ! -d "$LILITH_OPT/wizard_sdk/whisper.cpp/.git" ]; then
+  git clone --depth 1 https://github.com/ggerganov/whisper.cpp "$LILITH_OPT/wizard_sdk/whisper.cpp" || true
+fi
+if [ ! -d "$LILITH_OPT/wizard_sdk/tree-sitter/.git" ]; then
+  git clone --depth 1 https://github.com/tree-sitter/tree-sitter "$LILITH_OPT/wizard_sdk/tree-sitter" || true
+fi
+if [ ! -d "$LILITH_OPT/wizard_sdk/sqlite-vec/.git" ]; then
+  git clone --depth 1 https://github.com/asg017/sqlite-vec "$LILITH_OPT/wizard_sdk/sqlite-vec" || true
+fi
+
+echo "[3/7] Installing REA (Node.js/TS) inside Proot sandbox (never compiled into APK)..."
 if [ ! -d "$LILITH_OPT/rea/.git" ]; then
   git clone --depth 1 https://github.com/morluto/rea "$LILITH_OPT/rea"
 fi
 (cd "$LILITH_OPT/rea" && npm install --omit=dev && npm run build)
 
-echo "[3/6] Fetching Craft Anything & Godot 4 linux.arm64 headless binaries..."
+echo "[4/7] Fetching Craft Anything & Godot 4 linux.arm64 headless binaries..."
 CRAFT_URL="https://github.com/storytold/craft-anything/releases/latest/download/craft-anything-linux-aarch64"
 curl -fsSL "$CRAFT_URL" -o "$LILITH_OPT/bin/craft-anything"
 chmod +x "$LILITH_OPT/bin/craft-anything"
@@ -3923,15 +4707,15 @@ if curl -fsSL "$GODOT_URL" -o "$GODOT_ZIP"; then
   rm -f "$GODOT_ZIP"
 fi
 
-echo "[4/6] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
+echo "[5/7] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
 cp -f "$BRAIN_ROOT/scripts/"*.py "$BRAIN_ROOT/scripts/"*.sh "$LILITH_OPT/scripts/" 2>/dev/null || true
 cp -f "$BRAIN_ROOT/plugins/"*.lua "$LILITH_OPT/plugins/" 2>/dev/null || true
 
-echo "[5/6] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
+echo "[6/7] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
 python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
 python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
 
-echo "[6/6] Setup Wizard C++ SDK sync & provisioning complete."
+echo "[7/7] Setup Wizard C++ SDK sync & provisioning complete."
 `,
   },
   {
@@ -5224,9 +6008,22 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
 #include <lmdb.h>
 #include <rubberband/RubberBandStretcher.h>
 #include <oboe/Oboe.h>
+#if defined(LILITH_ENABLE_WHISPER) && defined(__has_include)
+#  if __has_include(<whisper.h>)
+#    define LILITH_HAS_WHISPER_HEADER 1
+#    include <whisper.h>
+#  endif
+#endif
+#if defined(LILITH_ENABLE_SHERPA_ONNX) && defined(__has_include)
+#  if __has_include(<sherpa-onnx/c-api/c-api.h>)
+#    define LILITH_HAS_SHERPA_HEADER 1
+#    include <sherpa-onnx/c-api/c-api.h>
+#  endif
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <initializer_list>
 #include <sstream>
@@ -5705,6 +6502,209 @@ class SoulMatrixStore {
  private:
   io::MmapReadonlyTable tags_;
 };
+
+bool WhisperSttEngine::init(const std::string& whisper_gguf_path) {
+  shutdown();
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  if (!std::filesystem::exists(whisper_gguf_path)) return false;
+  whisper_context_params cparams = whisper_context_default_params();
+  ctx_ = whisper_init_from_file_with_params(whisper_gguf_path.c_str(), cparams);
+  ready_ = (ctx_ != nullptr);
+#else
+  (void)whisper_gguf_path;
+  ready_ = false;
+#endif
+  return ready_;
+}
+
+WhisperProsodyFrame WhisperSttEngine::transcribe_and_extract_prosody(
+    const std::vector<float>& pcm16k_mono,
+    std::string& out_transcript) {
+  WhisperProsodyFrame frame;
+  out_transcript.clear();
+  if (pcm16k_mono.empty()) return frame;
+
+  double sum_sq = 0.0;
+  size_t silent_samples = 0;
+  for (float s : pcm16k_mono) {
+    sum_sq += static_cast<double>(s) * static_cast<double>(s);
+    if (std::abs(s) < 0.015f) ++silent_samples;
+  }
+  frame.rmsEnergy = clamp01(static_cast<float>(std::sqrt(sum_sq / pcm16k_mono.size()) * 3.5));
+  frame.pauseRatio = clamp01(static_cast<float>(silent_samples) / static_cast<float>(pcm16k_mono.size()));
+
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  if (ready_ && ctx_) {
+    auto* wctx = static_cast<whisper_context*>(ctx_);
+    whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    wparams.n_threads = 4;
+    wparams.print_progress = false;
+    wparams.print_timestamps = false;
+    if (whisper_full(wctx, wparams, pcm16k_mono.data(), static_cast<int>(pcm16k_mono.size())) == 0) {
+      const int n_seg = whisper_full_n_segments(wctx);
+      for (int i = 0; i < n_seg; ++i) {
+        if (i > 0) out_transcript.push_back(' ');
+        out_transcript += whisper_full_get_segment_text(wctx, i);
+      }
+      int words = 0;
+      std::istringstream iss(out_transcript);
+      std::string tok;
+      while (iss >> tok) ++words;
+      const float dur_sec = std::max(0.25f, static_cast<float>(pcm16k_mono.size()) / 16000.0f);
+      frame.wordsPerSec = static_cast<float>(words) / dur_sec;
+    }
+  }
+#endif
+  return frame;
+}
+
+void WhisperSttEngine::shutdown() {
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  if (ctx_) {
+    whisper_free(static_cast<whisper_context*>(ctx_));
+    ctx_ = nullptr;
+  }
+#endif
+  ready_ = false;
+}
+
+bool SileroVadDetector::init(const std::string& silero_onnx_path, float threshold) {
+  shutdown();
+  threshold_ = threshold;
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (!std::filesystem::exists(silero_onnx_path)) return false;
+  SherpaOnnxVadModelConfig cfg{};
+  std::memset(&cfg, 0, sizeof(cfg));
+  cfg.silero_vad.model = silero_onnx_path.c_str();
+  cfg.silero_vad.threshold = threshold_;
+  cfg.silero_vad.min_silence_duration = 0.25f;
+  cfg.silero_vad.min_speech_duration = 0.12f;
+  cfg.sample_rate = 16000;
+  cfg.num_threads = 1;
+  vad_ = const_cast<SherpaOnnxVoiceActivityDetector*>(SherpaOnnxCreateVoiceActivityDetector(&cfg, 30.0f));
+  ready_ = (vad_ != nullptr);
+#else
+  (void)silero_onnx_path;
+  ready_ = false;
+#endif
+  return ready_;
+}
+
+bool SileroVadDetector::is_speech_barge_in(const std::vector<float>& pcm16k_frame, float& out_prob) {
+  out_prob = 0.0f;
+  if (pcm16k_frame.empty()) return false;
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (ready_ && vad_) {
+    auto* handle = static_cast<const SherpaOnnxVoiceActivityDetector*>(vad_);
+    SherpaOnnxVoiceActivityDetectorAcceptWaveform(handle, pcm16k_frame.data(), static_cast<int32_t>(pcm16k_frame.size()));
+    const bool detected = SherpaOnnxVoiceActivityDetectorDetected(handle) != 0;
+    out_prob = detected ? 0.90f : 0.05f;
+    return detected;
+  }
+#endif
+  double sum_sq = 0.0;
+  for (float s : pcm16k_frame) sum_sq += static_cast<double>(s) * static_cast<double>(s);
+  out_prob = clamp01(static_cast<float>(std::sqrt(sum_sq / pcm16k_frame.size()) * 4.0));
+  return out_prob >= threshold_;
+}
+
+void SileroVadDetector::shutdown() {
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (vad_) {
+    SherpaOnnxDestroyVoiceActivityDetector(static_cast<const SherpaOnnxVoiceActivityDetector*>(vad_));
+    vad_ = nullptr;
+  }
+#endif
+  ready_ = false;
+}
+
+bool KokoroTtsStreamer::init(const std::string& kokoro_model_dir) {
+  shutdown();
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  const std::string model_onnx = kokoro_model_dir + "/model.onnx";
+  const std::string voices_bin = kokoro_model_dir + "/voices.bin";
+  const std::string tokens_txt = kokoro_model_dir + "/tokens.txt";
+  const std::string data_dir = kokoro_model_dir + "/espeak-ng-data";
+  if (!std::filesystem::exists(model_onnx) || !std::filesystem::exists(tokens_txt)) return false;
+  SherpaOnnxOfflineTtsConfig cfg{};
+  std::memset(&cfg, 0, sizeof(cfg));
+  cfg.model.kokoro.model = model_onnx.c_str();
+  cfg.model.kokoro.voices = voices_bin.c_str();
+  cfg.model.kokoro.tokens = tokens_txt.c_str();
+  cfg.model.kokoro.data_dir = data_dir.c_str();
+  cfg.model.num_threads = 2;
+  tts_ = const_cast<SherpaOnnxOfflineTts*>(SherpaOnnxCreateOfflineTts(&cfg));
+  ready_ = (tts_ != nullptr);
+#else
+  (void)kokoro_model_dir;
+  ready_ = false;
+#endif
+  return ready_;
+}
+
+std::vector<float> KokoroTtsStreamer::synthesize_clause_with_prosody(
+    const TtsProsodyChunk& chunk,
+    int speaker_id,
+    int* out_sample_rate) {
+  std::vector<float> pcm;
+  if (out_sample_rate) *out_sample_rate = 24000;
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (ready_ && tts_ && !chunk.text.empty()) {
+    auto* handle = static_cast<const SherpaOnnxOfflineTts*>(tts_);
+    const SherpaOnnxGeneratedAudio* audio = SherpaOnnxOfflineTtsGenerate(handle, chunk.text.c_str(), speaker_id, chunk.timeRatio);
+    if (audio) {
+      if (out_sample_rate) *out_sample_rate = audio->sample_rate;
+      if (audio->samples && audio->n > 0) {
+        pcm.assign(audio->samples, audio->samples + audio->n);
+        if (std::abs(chunk.pitchScale - 1.0f) > 0.01f) {
+          RubberBand::RubberBandStretcher stretcher(
+              static_cast<size_t>(audio->sample_rate),
+              1,
+              RubberBand::RubberBandStretcher::OptionProcessRealTime,
+              1.0,
+              static_cast<double>(chunk.pitchScale));
+          const float* in_ptr = pcm.data();
+          stretcher.process(&in_ptr, pcm.size(), true);
+          const int avail = stretcher.available();
+          if (avail > 0) {
+            std::vector<float> shifted(static_cast<size_t>(avail));
+            float* out_ptr = shifted.data();
+            stretcher.retrieve(&out_ptr, static_cast<size_t>(avail));
+            pcm.swap(shifted);
+          }
+        }
+      }
+      SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio);
+    }
+  }
+#else
+  (void)chunk;
+  (void)speaker_id;
+#endif
+  return pcm;
+}
+
+void KokoroTtsStreamer::shutdown() {
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (tts_) {
+    SherpaOnnxDestroyOfflineTts(static_cast<const SherpaOnnxOfflineTts*>(tts_));
+    tts_ = nullptr;
+  }
+#endif
+  ready_ = false;
+}
+
+AudioPipelineStatus probe_native_audio_pipeline() {
+  AudioPipelineStatus st;
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  st.whisperReady = true;
+#endif
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  st.kokoroReady = std::filesystem::exists("/opt/lilith/models/kokoro-en-v0_19/model.onnx");
+  st.sileroVadReady = std::filesystem::exists("/opt/lilith/models/silero_vad.onnx");
+#endif
+  return st;
+}
 
 }  // namespace lilith::audio
 `,

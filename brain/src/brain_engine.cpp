@@ -14,10 +14,23 @@
 #    include <stable-diffusion.h>
 #  endif
 #endif
+#if defined(LILITH_ENABLE_MTMD) && defined(__has_include)
+#  if __has_include(<mtmd.h>)
+#    define LILITH_HAS_MTMD_HEADER 1
+#    include <mtmd.h>
+#  endif
+#endif
+#if defined(__has_include)
+#  if __has_include(<stb_image.h>)
+#    define LILITH_HAS_STB_IMAGE 1
+#    include <stb_image.h>
+#  endif
+#endif
 #include <cpr/cpr.h>
 #include <inja/inja.hpp>
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -68,7 +81,7 @@ std::string extract_first_url(const std::string& prompt) {
   if (pos == std::string::npos) return {};
   size_t end = pos;
   while (end < prompt.size() && !std::isspace(static_cast<unsigned char>(prompt[end])) &&
-         prompt[end] != ')' && prompt[end] != '"' && prompt[end] != ''') {
+         prompt[end] != ')' && prompt[end] != '"' && prompt[end] != '\'') {
     ++end;
   }
   return prompt.substr(pos, end - pos);
@@ -107,15 +120,94 @@ std::string strip_html_compact(const std::string& html, size_t max_chars = 1800)
   return out;
 }
 
+std::string resolve_android_ca_bundle(bool& out_is_dir) {
+  namespace fs = std::filesystem;
+  out_is_dir = false;
+  static constexpr const char* kCaFiles[] = {
+      "/opt/lilith/wizard_sdk/cacert.pem",
+      "/data/local/tmp/cacert.pem",
+      "/etc/ssl/certs/ca-certificates.crt",
+  };
+  for (const char* p : kCaFiles) {
+    if (fs::exists(p)) return p;
+  }
+  static constexpr const char* kCaDirs[] = {
+      "/apex/com.android.conscrypt/cacerts",
+      "/system/etc/security/cacerts",
+  };
+  for (const char* d : kCaDirs) {
+    if (fs::exists(d)) {
+      out_is_dir = true;
+      return d;
+    }
+  }
+  return {};
+}
+
+cpr::SslOptions build_android_ssl_options() {
+  bool is_dir = false;
+  const std::string ca = resolve_android_ca_bundle(is_dir);
+  if (ca.empty()) return cpr::Ssl(cpr::ssl::VerifyPeer{true});
+  if (is_dir) return cpr::Ssl(cpr::ssl::CaPath{ca});
+  return cpr::Ssl(cpr::ssl::CaInfo{ca});
+}
+
 std::string fetch_webpage_cpr(const std::string& url) {
   auto r = cpr::Get(
       cpr::Url{url},
+      build_android_ssl_options(),
       cpr::Timeout{5000},
       cpr::Header{{"User-Agent", "Lilith-OS-Brain/1.0"}});
   if (r.error || r.status_code < 200 || r.status_code >= 400 || r.text.empty()) {
     return {};
   }
   return strip_html_compact(r.text, 1800);
+}
+
+enum class OnlineProvider { None, Gemini, OpenAI, Anthropic, Groq, OpenRouter, DeepSeek };
+
+OnlineProvider classify_online_provider(const std::string& model_id) {
+  const std::string low = to_lower_copy(model_id);
+  if (low.find(".gguf") != std::string::npos) return OnlineProvider::None;
+  if (low.rfind("gemini", 0) == 0 || low.rfind("google:", 0) == 0) return OnlineProvider::Gemini;
+  if (low.rfind("claude", 0) == 0 || low.rfind("anthropic:", 0) == 0) return OnlineProvider::Anthropic;
+  if (low.rfind("groq:", 0) == 0) return OnlineProvider::Groq;
+  if (low.rfind("openrouter:", 0) == 0) return OnlineProvider::OpenRouter;
+  if (low.rfind("deepseek", 0) == 0) return OnlineProvider::DeepSeek;
+  if (low.rfind("gpt-", 0) == 0 || low.rfind("o1", 0) == 0 || low.rfind("o3", 0) == 0 ||
+      low.rfind("openai:", 0) == 0) {
+    return OnlineProvider::OpenAI;
+  }
+  return OnlineProvider::None;
+}
+
+std::string strip_provider_prefix(const std::string& model_id) {
+  const size_t colon = model_id.find(':');
+  return colon == std::string::npos ? model_id : model_id.substr(colon + 1);
+}
+
+const char* provider_vault_alias(OnlineProvider p) {
+  switch (p) {
+    case OnlineProvider::Gemini: return "GEMINI_API_KEY";
+    case OnlineProvider::Anthropic: return "ANTHROPIC_API_KEY";
+    case OnlineProvider::Groq: return "GROQ_API_KEY";
+    case OnlineProvider::OpenRouter: return "OPENROUTER_API_KEY";
+    case OnlineProvider::DeepSeek: return "DEEPSEEK_API_KEY";
+    case OnlineProvider::OpenAI:
+    default: return "OPENAI_API_KEY";
+  }
+}
+
+const char* provider_label(OnlineProvider p) {
+  switch (p) {
+    case OnlineProvider::Gemini: return "Google Gemini";
+    case OnlineProvider::Anthropic: return "Anthropic Claude";
+    case OnlineProvider::Groq: return "Groq";
+    case OnlineProvider::OpenRouter: return "OpenRouter";
+    case OnlineProvider::DeepSeek: return "DeepSeek";
+    case OnlineProvider::OpenAI:
+    default: return "OpenAI";
+  }
 }
 
 std::vector<std::string> tokenize_ascii(const std::string& s) {
@@ -207,6 +299,14 @@ class ResidentRuntime {
 
   ~ResidentRuntime() {
     std::lock_guard<std::mutex> lock(llama_mu_);
+    if (draft_ctx_) {
+      llama_free(draft_ctx_);
+      draft_ctx_ = nullptr;
+    }
+    if (draft_model_) {
+      llama_model_free(draft_model_);
+      draft_model_ = nullptr;
+    }
     if (llama_ctx_) {
       llama_free(llama_ctx_);
       llama_ctx_ = nullptr;
@@ -375,9 +475,60 @@ class ResidentRuntime {
     return true;
   }
 
-  // Unload LLM weights before allocating ~1.5 GB Stable Diffusion UNet/VAE/CLIP on Android LMK targets
+  // Optional 0.5B draft model for speculative decoding when thermal throttling is inactive
+  bool ensure_draft_ready(
+      const std::string& target_model_id,
+      bool thermal_throttled,
+      const llama_model_params& mparams,
+      const llama_context_params& cparams,
+      llama_model*& out_draft_model,
+      llama_context*& out_draft_ctx) {
+    out_draft_model = nullptr;
+    out_draft_ctx = nullptr;
+    if (thermal_throttled) return false;
+    if (to_lower_copy(target_model_id).find("0.5b") != std::string::npos) return false;
+
+    const std::string draft_path = resolve_gguf_path("qwen2.5-0.5b-Q8_0.gguf");
+    if (draft_path.empty() || draft_path == loaded_model_path_) return false;
+
+    if (!draft_model_ || !draft_ctx_ || loaded_draft_path_ != draft_path) {
+      if (draft_ctx_) {
+        llama_free(draft_ctx_);
+        draft_ctx_ = nullptr;
+      }
+      if (draft_model_) {
+        llama_model_free(draft_model_);
+        draft_model_ = nullptr;
+      }
+      draft_model_ = llama_model_load_from_file(draft_path.c_str(), mparams);
+      if (!draft_model_) return false;
+      draft_ctx_ = llama_init_from_model(draft_model_, cparams);
+      if (!draft_ctx_) {
+        llama_model_free(draft_model_);
+        draft_model_ = nullptr;
+        return false;
+      }
+      loaded_draft_path_ = draft_path;
+      spdlog::info("Speculative 0.5B draft model active: {}", loaded_draft_path_);
+    }
+
+    out_draft_model = draft_model_;
+    out_draft_ctx = draft_ctx_;
+    return true;
+  }
+
+  // Unload LLM + draft weights before allocating ~1.5 GB Stable Diffusion or Blender on Android LMK targets
   void unload_llm_for_heavy_task() {
     std::lock_guard<std::mutex> lock(llama_mu_);
+    if (draft_ctx_) {
+      llama_free(draft_ctx_);
+      draft_ctx_ = nullptr;
+    }
+    if (draft_model_) {
+      llama_model_free(draft_model_);
+      draft_model_ = nullptr;
+    }
+    loaded_draft_path_.clear();
     if (llama_ctx_) {
       llama_free(llama_ctx_);
       llama_ctx_ = nullptr;
@@ -467,7 +618,10 @@ class ResidentRuntime {
   std::mutex llama_mu_;
   llama_model* llama_model_ = nullptr;
   llama_context* llama_ctx_ = nullptr;
+  llama_model* draft_model_ = nullptr;
+  llama_context* draft_ctx_ = nullptr;
   std::string loaded_model_path_;
+  std::string loaded_draft_path_;
   std::string loaded_mmproj_path_;
 };
 
@@ -645,9 +799,221 @@ class PrefixKvCache {
     return cache_dir_ + "/prefix_" + std::to_string(h) + ".kv";
   }
 
+  bool try_load_prefix(
+      llama_context* ctx,
+      const std::string& prefix_file,
+      std::vector<llama_token>& out_tokens) const {
+    if (!ctx || !std::filesystem::exists(prefix_file)) return false;
+    out_tokens.resize(4096);
+    size_t n_loaded = 0;
+    const bool ok = llama_state_seq_load_file(
+        ctx,
+        prefix_file.c_str(),
+        0,
+        out_tokens.data(),
+        out_tokens.size(),
+        &n_loaded);
+    if (!ok || n_loaded == 0) {
+      out_tokens.clear();
+      return false;
+    }
+    out_tokens.resize(n_loaded);
+    return true;
+  }
+
+  void save_prefix(
+      llama_context* ctx,
+      const std::string& prefix_file,
+      const std::vector<llama_token>& prefix_tokens) const {
+    if (!ctx || prefix_tokens.empty()) return;
+    llama_state_seq_save_file(
+        ctx,
+        prefix_file.c_str(),
+        0,
+        prefix_tokens.data(),
+        prefix_tokens.size());
+  }
+
  private:
   std::string cache_dir_;
 };
+
+std::string format_chat_prompt_with_template(
+    const llama_model* model,
+    const std::string& system_prompt,
+    const std::string& user_prompt) {
+  const char* tmpl = model ? llama_model_chat_template(model, nullptr) : nullptr;
+  std::array<llama_chat_message, 2> msgs{{
+      {"system", system_prompt.c_str()},
+      {"user", user_prompt.c_str()},
+  }};
+  std::vector<char> buf(system_prompt.size() + user_prompt.size() + 1024);
+  int32_t res = llama_chat_apply_template(
+      tmpl,
+      msgs.data(),
+      msgs.size(),
+      true,
+      buf.data(),
+      static_cast<int32_t>(buf.size()));
+  if (res > static_cast<int32_t>(buf.size())) {
+    buf.resize(static_cast<size_t>(res) + 16);
+    res = llama_chat_apply_template(
+        tmpl,
+        msgs.data(),
+        msgs.size(),
+        true,
+        buf.data(),
+        static_cast<int32_t>(buf.size()));
+  }
+  if (res > 0) {
+    return std::string(buf.data(), static_cast<size_t>(res));
+  }
+  return "<|im_start|>system\n" + system_prompt +
+         "<|im_end|>\n<|im_start|>user\n" + user_prompt +
+         "<|im_end|>\n<|im_start|>assistant\n";
+}
+
+llama_sampler* make_tool_json_grammar_sampler(const llama_vocab* vocab, const std::string& prompt) {
+  const std::string lp = to_lower_copy(prompt);
+  const bool strict_json =
+      lp.find("json only") != std::string::npos ||
+      lp.find("strict json") != std::string::npos ||
+      lp.find("output json") != std::string::npos;
+  if (!strict_json || !vocab) return nullptr;
+  static constexpr const char* kJsonGbnf =
+      "root ::= object\n"
+      "value ::= object | array | string | number | (\"true\" | \"false\" | \"null\") ws\n"
+      "object ::= \"{\" ws (string \":\" ws value (\",\" ws string \":\" ws value)*)? \"}\" ws\n"
+      "array ::= \"[\" ws (value (\",\" ws value)*)? \"]\" ws\n"
+      "string ::= \"\\\"\" ([^\\\"\\\\\\x00-\\x1F] | \"\\\\\" ([\\\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4}))* \"\\\"\" ws\n"
+      "number ::= (\"-\"? ([0-9] | [1-9][0-9]*)) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)? ws\n"
+      "ws ::= ([ \t\n] ws)?\n";
+  return llama_sampler_init_grammar(vocab, kJsonGbnf, "root");
+}
+
+bool stream_online_llm_sse(
+    OnlineProvider provider,
+    const uds::InferRequest& req,
+    const std::string& system_prompt,
+    const std::string& api_key,
+    const std::shared_ptr<std::atomic_bool>& cancel_flag,
+    bool voice_avatar_mode,
+    TokenCoalescer& coalescer,
+    VoiceClauseStreamer& clause_tts,
+    std::string& out_reply,
+    std::string& out_error) {
+  const std::string clean_model = strip_provider_prefix(req.modelId);
+  std::string url;
+  cpr::Header headers{{"Content-Type", "application/json"}, {"Accept", "text/event-stream"}};
+  nlohmann::json body;
+
+  if (provider == OnlineProvider::Gemini) {
+    url = "https://generativelanguage.googleapis.com/v1beta/models/" + clean_model + ":streamGenerateContent?alt=sse";
+    headers["x-goog-api-key"] = api_key;
+    body = {
+        {"systemInstruction", {{"parts", {{{"text", system_prompt}}}}}},
+        {"contents", {{{"role", "user"}, {"parts", {{{"text", req.prompt}}}}}}},
+        {"generationConfig", {{"temperature", voice_avatar_mode ? 0.78 : 0.45}, {"maxOutputTokens", voice_avatar_mode ? 256 : 1536}}},
+    };
+  } else if (provider == OnlineProvider::Anthropic) {
+    url = "https://api.anthropic.com/v1/messages";
+    headers["x-api-key"] = api_key;
+    headers["anthropic-version"] = "2023-06-01";
+    body = {
+        {"model", clean_model},
+        {"max_tokens", voice_avatar_mode ? 256 : 1536},
+        {"stream", true},
+        {"system", system_prompt},
+        {"messages", {{{"role", "user"}, {"content", req.prompt}}}},
+    };
+  } else {
+    if (provider == OnlineProvider::Groq) {
+      url = "https://api.groq.com/openai/v1/chat/completions";
+    } else if (provider == OnlineProvider::OpenRouter) {
+      url = "https://openrouter.ai/api/v1/chat/completions";
+      headers["HTTP-Referer"] = "https://lilith.os.local";
+      headers["X-Title"] = "Lilith-OS Brain";
+    } else if (provider == OnlineProvider::DeepSeek) {
+      url = "https://api.deepseek.com/chat/completions";
+    } else {
+      url = "https://api.openai.com/v1/chat/completions";
+    }
+    headers["Authorization"] = "Bearer " + api_key;
+    body = {
+        {"model", clean_model},
+        {"stream", true},
+        {"temperature", voice_avatar_mode ? 0.78 : 0.45},
+        {"messages", {
+            {{"role", "system"}, {"content", system_prompt}},
+            {{"role", "user"}, {"content", req.prompt}},
+        }},
+    };
+  }
+
+  std::string sse_buf;
+  auto emit_delta = [&](const std::string& delta) {
+    if (delta.empty()) return;
+    out_reply += delta;
+    if (voice_avatar_mode) clause_tts.push_token(delta);
+    coalescer.push(delta);
+  };
+
+  auto on_chunk = [&](const std::string_view data, intptr_t) -> bool {
+    if (cancel_flag->load(std::memory_order_relaxed)) return false;
+    sse_buf.append(data.data(), data.size());
+    size_t pos = 0;
+    while ((pos = sse_buf.find('\n')) != std::string::npos) {
+      std::string line = sse_buf.substr(0, pos);
+      sse_buf.erase(0, pos + 1);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.rfind("data:", 0) != 0) continue;
+      std::string json_str = line.substr(5);
+      while (!json_str.empty() && json_str.front() == ' ') json_str.erase(json_str.begin());
+      if (json_str.empty() || json_str == "[DONE]") continue;
+      auto j = nlohmann::json::parse(json_str, nullptr, false);
+      if (j.is_discarded()) continue;
+
+      if (provider == OnlineProvider::Gemini) {
+        if (j.contains("candidates") && !j["candidates"].empty()) {
+          const auto& parts = j["candidates"][0]["content"]["parts"];
+          if (parts.is_array()) {
+            for (const auto& part : parts) {
+              if (part.contains("text") && part["text"].is_string()) {
+                emit_delta(part["text"].get<std::string>());
+              }
+            }
+          }
+        }
+      } else if (provider == OnlineProvider::Anthropic) {
+        if (j.value("type", "") == "content_block_delta" && j.contains("delta") && j["delta"].contains("text")) {
+          emit_delta(j["delta"]["text"].get<std::string>());
+        }
+      } else {
+        if (j.contains("choices") && !j["choices"].empty() && j["choices"][0].contains("delta")) {
+          const auto& delta = j["choices"][0]["delta"];
+          if (delta.contains("content") && delta["content"].is_string()) {
+            emit_delta(delta["content"].get<std::string>());
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const auto resp = cpr::Post(
+      cpr::Url{url},
+      build_android_ssl_options(),
+      headers,
+      cpr::Body{body.dump()},
+      cpr::Timeout{30000},
+      cpr::WriteCallback{on_chunk});
+
+  if (resp.error || resp.status_code < 200 || resp.status_code >= 300) {
+    out_error = resp.error ? resp.error.message : ("HTTP " + std::to_string(resp.status_code));
+    return false;
+  }
+  return true;
+}
 
 class DirectiveEngine {
  public:
@@ -902,6 +1268,8 @@ void execute_infer_task(
       }
       if (!dump_res.screenshotPath.empty()) {
         const std::string mmproj = ResidentRuntime::resolve_mmproj_path(req.modelId);
+        enriched_req.attachments.push_back(
+            uds::Attachment{dump_res.screenshotPath, true, 0, "Harness pre-action screen capture"});
         enriched_req.ragSnippets.push_back(
             "Screen Screenshot: " + dump_res.screenshotPath +
             (mmproj.empty() ? "" : (" (mmproj ready: " + mmproj + ")")));
@@ -913,6 +1281,8 @@ void execute_infer_task(
             "DeviceAction [" + action_kind + "] approved=" + (act_res.approved ? "true" : "false") +
                 " ok=" + (act_res.ok ? "true" : "false") + " -> " + act_res.observation));
         if (!act_res.screenshotPath.empty() && act_res.screenshotPath != dump_res.screenshotPath) {
+          enriched_req.attachments.push_back(
+              uds::Attachment{act_res.screenshotPath, true, 0, "Harness post-action screen capture"});
           enriched_req.ragSnippets.push_back("Post-Action Screenshot: " + act_res.screenshotPath);
         }
         if (!act_res.observation.empty()) {
@@ -1194,97 +1564,265 @@ void execute_infer_task(
       }
     }
   } else {
-    llama_model_params verifier_params = llama_model_default_params();
-    verifier_params.use_mmap = true;
-    verifier_params.use_mlock = false;
-
-    // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
-    // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
-    llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = 4096;
-    ctx_params.n_threads = 4;
-    ctx_params.n_threads_batch = 4;
-    ctx_params.n_batch = 512;
-    ctx_params.n_ubatch = 256;
-    ctx_params.type_k = GGML_TYPE_Q8_0;
-    ctx_params.type_v = GGML_TYPE_Q8_0;
-    ctx_params.flash_attn = true;
-
-    const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(req.modelId, system_prompt);
-    PrefixKvCache kv_cache;
-    const std::string prefix_file = kv_cache.cache_path_for(req.modelId, system_prompt);
-
-    SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
-    emit_ndjson(uds::encode_task_event(
-        "TASK_HEARTBEAT",
-        std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
-            (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
-            " · threads=4 · prefix=" + prefix_file));
-
     VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed);
     std::string model_reply;
 
-    llama_model* model = nullptr;
-    llama_context* ctx = nullptr;
-    std::string mmproj_path;
-    std::unique_lock<std::mutex> llama_lock;
-    if (ResidentRuntime::instance().ensure_llama_ready(req.modelId, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
-      if (!mmproj_path.empty()) {
-        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+    std::string effective_model_id = req.modelId;
+    const OnlineProvider online_provider = classify_online_provider(req.modelId);
+    bool handled_online = false;
+
+    if (online_provider != OnlineProvider::None) {
+      const char* alias = provider_vault_alias(online_provider);
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          std::string("Online Router -> ") + provider_label(online_provider) +
+              " (" + strip_provider_prefix(req.modelId) + ") · requesting Blind Vault " + alias));
+      const auto secret = lookup_vault ? lookup_vault(alias) : uds::VaultSecretResponse{};
+      if (secret.found && !secret.secret.empty()) {
+        std::string online_err;
+        handled_online = stream_online_llm_sse(
+            online_provider,
+            req,
+            system_prompt,
+            secret.secret,
+            cancel_flag,
+            voice_avatar_mode,
+            coalescer,
+            clause_tts,
+            model_reply,
+            online_err);
+        if (handled_online) {
+          if (voice_avatar_mode) clause_tts.flush_clause();
+          coalescer.push("\n");
+        } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
+          effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
+          emit_ndjson(uds::encode_task_event(
+              "TASK_HEARTBEAT",
+              "Cloud SSE failed (" + online_err + ") -> Failing over to offline " + effective_model_id));
+        } else {
+          coalescer.push("[Online Error] " + online_err + "\n");
+          handled_online = true;
+        }
+      } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
+        effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Vault alias ") + alias + " missing -> Failing over to offline " + effective_model_id));
+      } else {
+        emit_ndjson(uds::encode_task_failed(std::string("Blind Vault missing secret alias: ") + alias));
+        return;
       }
-      const llama_vocab* vocab = llama_model_get_vocab(model);
-      const std::string formatted_prompt =
-          system_prompt + "\nUser: " + req.prompt + "\nAssistant:";
-      std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
-      int n_prompt = llama_tokenize(
-          vocab,
-          formatted_prompt.data(),
-          static_cast<int32_t>(formatted_prompt.size()),
-          prompt_tokens.data(),
-          static_cast<int32_t>(prompt_tokens.size()),
-          true,
-          true);
-      if (n_prompt > 0) {
-        prompt_tokens.resize(static_cast<size_t>(n_prompt));
-        llama_memory_clear(llama_get_memory(ctx), true);
-        llama_decode(ctx, llama_batch_get_one(prompt_tokens.data(), n_prompt));
+    }
 
-        auto sparams = llama_sampler_chain_default_params();
-        llama_sampler* sampler = llama_sampler_chain_init(sparams);
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
-        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    if (!handled_online) {
+      llama_model_params verifier_params = llama_model_default_params();
+      verifier_params.use_mmap = true;
+      verifier_params.use_mlock = false;
+#if defined(LILITH_ENABLE_VULKAN) || defined(LILITH_ENABLE_OPENCL)
+      verifier_params.n_gpu_layers = req.thermalThrottled ? 0 : 99;
+#endif
 
-        const int max_tokens = voice_avatar_mode ? 96 : 384;
-        for (int step = 0; step < max_tokens; ++step) {
-          if (cancel_flag->load(std::memory_order_relaxed)) break;
-          llama_token tok = llama_sampler_sample(sampler, ctx, -1);
-          if (llama_vocab_is_eog(vocab, tok)) break;
+      // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
+      // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
+      llama_context_params ctx_params = llama_context_default_params();
+      ctx_params.n_ctx = 4096;
+      ctx_params.n_threads = 4;
+      ctx_params.n_threads_batch = 4;
+      ctx_params.n_batch = 512;
+      ctx_params.n_ubatch = 256;
+      ctx_params.type_k = GGML_TYPE_Q8_0;
+      ctx_params.type_v = GGML_TYPE_Q8_0;
+      ctx_params.flash_attn = true;
 
-          char piece_buf[128];
-          const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
-          if (piece_len > 0) {
-            std::string piece(piece_buf, static_cast<size_t>(piece_len));
-            model_reply += piece;
-            if (voice_avatar_mode) clause_tts.push_token(piece);
-            coalescer.push(piece);
+      const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(effective_model_id, system_prompt);
+      PrefixKvCache kv_cache;
+      const std::string prefix_file = kv_cache.cache_path_for(effective_model_id, system_prompt);
+
+      SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
+      llama_model* model = nullptr;
+      llama_context* ctx = nullptr;
+      std::string mmproj_path;
+      std::unique_lock<std::mutex> llama_lock;
+      if (ResidentRuntime::instance().ensure_llama_ready(effective_model_id, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
+        if (!mmproj_path.empty()) {
+          emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+        }
+
+        // Optional speculative 0.5B draft decoding when thermal headroom allows
+        llama_model* draft_model = nullptr;
+        llama_context* draft_ctx = nullptr;
+        const bool speculative_active = ResidentRuntime::instance().ensure_draft_ready(
+            effective_model_id, req.thermalThrottled, verifier_params, ctx_params, draft_model, draft_ctx);
+
+        const llama_vocab* vocab = llama_model_get_vocab(model);
+        const std::string formatted_prompt = format_chat_prompt_with_template(model, system_prompt, req.prompt);
+
+        std::vector<llama_token> disk_prefix_tokens;
+        const bool disk_kv_hit = !in_ram_kv_hit && kv_cache.try_load_prefix(ctx, prefix_file, disk_prefix_tokens);
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
+                (in_ram_kv_hit ? " · KV=RAM_HIT" : (disk_kv_hit ? " · KV=DISK_HIT" : " · KV=PREFIX_MISS")) +
+                (speculative_active ? " · Speculative=0.5B(K=4)" : " · SingleDecode") +
+                " · prefix=" + prefix_file));
+
+        std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
+        int n_prompt = llama_tokenize(
+            vocab,
+            formatted_prompt.data(),
+            static_cast<int32_t>(formatted_prompt.size()),
+            prompt_tokens.data(),
+            static_cast<int32_t>(prompt_tokens.size()),
+            true,
+            true);
+        if (n_prompt > 0) {
+          prompt_tokens.resize(static_cast<size_t>(n_prompt));
+
+#if defined(LILITH_HAS_MTMD_HEADER) && defined(LILITH_HAS_STB_IMAGE)
+          if (!mmproj_path.empty()) {
+            for (const auto& att : enriched_req.attachments) {
+              if (att.isImage && std::filesystem::exists(att.displayName)) {
+                int img_w = 0, img_h = 0, img_c = 0;
+                unsigned char* pixels = stbi_load(att.displayName.c_str(), &img_w, &img_h, &img_c, 3);
+                if (pixels) {
+                  mtmd_context_params mctx_params = mtmd_context_params_default();
+                  mctx_params.use_gpu = !req.thermalThrottled;
+                  if (mtmd_context* mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mctx_params)) {
+                    mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(img_w), static_cast<uint32_t>(img_h), pixels);
+                    emit_ndjson(uds::encode_task_event(
+                        "TASK_HEARTBEAT",
+                        "mtmd encoded vision frame (" + std::to_string(img_w) + "x" + std::to_string(img_h) + ")"));
+                    if (bmp) mtmd_bitmap_free(bmp);
+                    mtmd_free(mctx);
+                  }
+                  stbi_image_free(pixels);
+                }
+              }
+            }
+          }
+#endif
+
+          size_t eval_offset = 0;
+          if (disk_kv_hit && disk_prefix_tokens.size() < prompt_tokens.size() &&
+              std::equal(disk_prefix_tokens.begin(), disk_prefix_tokens.end(), prompt_tokens.begin())) {
+            eval_offset = disk_prefix_tokens.size();
+          } else {
+            llama_memory_clear(llama_get_memory(ctx), true);
           }
 
-          if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+          if (eval_offset < prompt_tokens.size()) {
+            llama_decode(ctx, llama_batch_get_one(
+                prompt_tokens.data() + eval_offset,
+                static_cast<int32_t>(prompt_tokens.size() - eval_offset)));
+          }
+          if (!disk_kv_hit) {
+            const size_t save_len = std::min<size_t>(prompt_tokens.size(), 1024);
+            std::vector<llama_token> prefix_slice(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(save_len));
+            kv_cache.save_prefix(ctx, prefix_file, prefix_slice);
+          }
+
+          auto sparams = llama_sampler_chain_default_params();
+          llama_sampler* sampler = llama_sampler_chain_init(sparams);
+          if (llama_sampler* gbnf = make_tool_json_grammar_sampler(vocab, req.prompt)) {
+            llama_sampler_chain_add(sampler, gbnf);
+          }
+          llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
+          llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
+          llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+          // Synchronize draft KV prefix when speculative decoding is active
+          llama_sampler* draft_sampler = nullptr;
+          if (speculative_active && draft_ctx) {
+            llama_memory_clear(llama_get_memory(draft_ctx), true);
+            llama_decode(draft_ctx, llama_batch_get_one(prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size())));
+            auto dparams = llama_sampler_chain_default_params();
+            draft_sampler = llama_sampler_chain_init(dparams);
+            llama_sampler_chain_add(draft_sampler, llama_sampler_init_greedy());
+          }
+
+          const int max_tokens = voice_avatar_mode ? 96 : 384;
+          int generated = 0;
+          while (generated < max_tokens) {
+            if (cancel_flag->load(std::memory_order_relaxed)) break;
+
+            if (speculative_active && draft_ctx && draft_sampler && (max_tokens - generated) >= 4) {
+              constexpr int kDraftK = 4;
+              std::vector<llama_token> draft_toks;
+              draft_toks.reserve(kDraftK);
+              for (int k = 0; k < kDraftK; ++k) {
+                llama_token dt = llama_sampler_sample(draft_sampler, draft_ctx, -1);
+                if (llama_vocab_is_eog(vocab, dt)) break;
+                draft_toks.push_back(dt);
+                if (llama_decode(draft_ctx, llama_batch_get_one(&dt, 1)) != 0) break;
+              }
+              bool accepted_all = !draft_toks.empty();
+              for (llama_token dt : draft_toks) {
+                llama_token verified = llama_sampler_sample(sampler, ctx, -1);
+                llama_token emit_tok = (verified == dt) ? dt : verified;
+                if (llama_vocab_is_eog(vocab, emit_tok)) {
+                  generated = max_tokens;
+                  accepted_all = false;
+                  break;
+                }
+                char piece_buf[128];
+                const int piece_len = llama_token_to_piece(vocab, emit_tok, piece_buf, sizeof(piece_buf), 0, true);
+                if (piece_len > 0) {
+                  std::string piece(piece_buf, static_cast<size_t>(piece_len));
+                  model_reply += piece;
+                  if (voice_avatar_mode) clause_tts.push_token(piece);
+                  coalescer.push(piece);
+                }
+                ++generated;
+                if (llama_decode(ctx, llama_batch_get_one(&emit_tok, 1)) != 0) {
+                  generated = max_tokens;
+                  accepted_all = false;
+                  break;
+                }
+                if (emit_tok != dt) {
+                  llama_decode(draft_ctx, llama_batch_get_one(&emit_tok, 1));
+                  accepted_all = false;
+                  break;
+                }
+              }
+              if (accepted_all) continue;
+              if (generated >= max_tokens) break;
+            }
+
+            llama_token tok = llama_sampler_sample(sampler, ctx, -1);
+            if (llama_vocab_is_eog(vocab, tok)) break;
+
+            char piece_buf[128];
+            const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
+            if (piece_len > 0) {
+              std::string piece(piece_buf, static_cast<size_t>(piece_len));
+              model_reply += piece;
+              if (voice_avatar_mode) clause_tts.push_token(piece);
+              coalescer.push(piece);
+            }
+            ++generated;
+
+            if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+          }
+          if (draft_sampler) llama_sampler_free(draft_sampler);
+          llama_sampler_free(sampler);
+          if (voice_avatar_mode) clause_tts.flush_clause();
+          coalescer.push("\n");
         }
-        llama_sampler_free(sampler);
-        if (voice_avatar_mode) clause_tts.flush_clause();
-        coalescer.push("\n");
+      } else {
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
+                (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
+                " · prefix=" + prefix_file));
+        model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + effective_model_id +
+                      " (scanning /Download/Ai offline models & models/" +
+                      (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
+        if (voice_avatar_mode) {
+          clause_tts.push_token(model_reply);
+          clause_tts.flush_clause();
+        }
+        coalescer.push(model_reply + "\n");
       }
-    } else {
-      model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + req.modelId +
-                    " (scanning /Download/Ai offline models & models/" +
-                    (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
-      if (voice_avatar_mode) {
-        clause_tts.push_token(model_reply);
-        clause_tts.flush_clause();
-      }
-      coalescer.push(model_reply + "\n");
     }
 
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);

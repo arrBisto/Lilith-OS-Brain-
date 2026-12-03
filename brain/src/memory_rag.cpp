@@ -2,6 +2,18 @@
 
 #include <lmdb.h>
 #include <sqlite3.h>
+#if defined(LILITH_ENABLE_SQLITE_VEC) && defined(__has_include)
+#  if __has_include(<sqlite-vec.h>)
+#    define LILITH_HAS_SQLITE_VEC_HEADER 1
+#    include <sqlite-vec.h>
+#  endif
+#endif
+#if defined(LILITH_ENABLE_TREESITTER) && defined(__has_include)
+#  if __has_include(<tree_sitter/api.h>)
+#    define LILITH_HAS_TREESITTER_HEADER 1
+#    include <tree_sitter/api.h>
+#  endif
+#endif
 #include <re2/re2.h>
 #include <zstd.h>
 #include <Eigen/Dense>
@@ -12,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,7 +33,7 @@ namespace lilith::memory {
 
 namespace {
 
-// Persistent SQLite WAL connection cache: avoids sqlite3_open/close + WAL replay on every voice turn
+// Persistent SQLite WAL + FTS5 + optional sqlite-vec connection cache
 class SqliteWalPool {
  public:
   static SqliteWalPool& instance() {
@@ -41,6 +54,10 @@ class SqliteWalPool {
       if (db) sqlite3_close(db);
       return nullptr;
     }
+
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+    sqlite3_vec_init(db, nullptr, nullptr);
+#endif
 
     sqlite3_exec(
         db,
@@ -66,7 +83,19 @@ class SqliteWalPool {
         "archived INTEGER NOT NULL DEFAULT 0, "
         "superseded_by INTEGER, "
         "consolidated INTEGER NOT NULL DEFAULT 0, "
-        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);",
+        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP);"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+        "fact, slot_key, tier, content='memories', content_rowid='id', tokenize='porter unicode61');"
+        "CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN "
+        "INSERT INTO memories_fts(rowid, fact, slot_key, tier) VALUES (new.id, new.fact, new.slot_key, new.tier); "
+        "END;"
+        "CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN "
+        "INSERT INTO memories_fts(memories_fts, rowid, fact, slot_key, tier) VALUES ('delete', old.id, old.fact, old.slot_key, old.tier); "
+        "END;"
+        "CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN "
+        "INSERT INTO memories_fts(memories_fts, rowid, fact, slot_key, tier) VALUES ('delete', old.id, old.fact, old.slot_key, old.tier); "
+        "INSERT INTO memories_fts(rowid, fact, slot_key, tier) VALUES (new.id, new.fact, new.slot_key, new.tier); "
+        "END;",
         nullptr,
         nullptr,
         nullptr);
@@ -368,37 +397,75 @@ std::vector<std::string> MemoryRouter::recall_relevant(
   };
   std::vector<ScoredMem> hits;
 
-  sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(
-          db,
-          "SELECT tier, slot_key, salience, fact FROM memories "
-          "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
-          -1,
-          &stmt,
-          nullptr) == SQLITE_OK) {
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-      const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-      const double salience = sqlite3_column_double(stmt, 2);
-      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-      if (!fact_c) continue;
-
-      std::string fact = fact_c;
-      std::string low_fact = fact;
-      std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-      });
-
-      double overlap = 0.0;
-      for (const auto& kw : keywords) {
-        if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
-      }
-      hits.push_back({
-          salience + overlap,
-          "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
-      });
+  // 1. Primary recall via SQLite FTS5 BM25 + salience ranking
+  if (!keywords.empty()) {
+    std::string fts_query;
+    for (size_t i = 0; i < keywords.size(); ++i) {
+      if (i > 0) fts_query += " OR ";
+      fts_query += keywords[i] + "*";
     }
-    sqlite3_finalize(stmt);
+    sqlite3_stmt* fts_stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT m.tier, m.slot_key, m.salience, m.fact, bm25(memories_fts) AS rank "
+            "FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
+            "WHERE memories_fts MATCH ? AND m.archived = 0 "
+            "ORDER BY (rank - m.salience * 2.0) ASC LIMIT ?;",
+            -1,
+            &fts_stmt,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(fts_stmt, 1, fts_query.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(fts_stmt, 2, static_cast<int>(limit * 2));
+      while (sqlite3_step(fts_stmt) == SQLITE_ROW) {
+        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 0));
+        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 1));
+        const double salience = sqlite3_column_double(fts_stmt, 2);
+        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 3));
+        const double bm25_rank = sqlite3_column_double(fts_stmt, 4);
+        if (!fact_c) continue;
+        hits.push_back({
+            salience + std::max(0.1, -bm25_rank),
+            "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact_c,
+        });
+      }
+      sqlite3_finalize(fts_stmt);
+    }
+  }
+
+  // 2. Fallback salience + keyword overlap scan if FTS5 yielded fewer than limit rows
+  if (hits.size() < limit) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT tier, slot_key, salience, fact FROM memories "
+            "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
+            -1,
+            &stmt,
+            nullptr) == SQLITE_OK) {
+      while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const double salience = sqlite3_column_double(stmt, 2);
+        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+        if (!fact_c) continue;
+
+        std::string fact = fact_c;
+        std::string low_fact = fact;
+        std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+
+        double overlap = 0.0;
+        for (const auto& kw : keywords) {
+          if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
+        }
+        hits.push_back({
+            salience + overlap,
+            "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
+        });
+      }
+      sqlite3_finalize(stmt);
+    }
   }
 
   const size_t n = std::min(limit, hits.size());
@@ -592,6 +659,31 @@ std::vector<std::string> query_workspace_rag(
   };
   std::vector<ScoredSnippet> hits;
 
+  auto extract_symbol_chunks = [](const std::string& source) -> std::vector<std::string> {
+    static const RE2 kDeclRx(
+        "(?:^|\n)\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\s+auto)\b[^\n]{0,100}");
+    std::vector<std::string> blocks;
+    re2::StringPiece sp(source);
+    std::istringstream iss(source);
+    std::string line;
+    std::string cur_block;
+    while (std::getline(iss, line)) {
+      const bool is_decl = RE2::PartialMatch(line, kDeclRx);
+      if (is_decl && cur_block.size() >= 80) {
+        blocks.push_back(cur_block);
+        cur_block.clear();
+      }
+      if (cur_block.size() < 420) {
+        if (!cur_block.empty()) cur_block.push_back(' ');
+        size_t first_ns = line.find_first_not_of(" \t");
+        if (first_ns != std::string::npos) cur_block += line.substr(first_ns);
+      }
+    }
+    if (!cur_block.empty()) blocks.push_back(cur_block);
+    if (blocks.empty() && !source.empty()) blocks.push_back(source.substr(0, 260));
+    return blocks;
+  };
+
   size_t files_scanned = 0;
   for (fs::recursive_directory_iterator it(workspace_root, fs::directory_options::skip_permission_denied, ec);
        it != fs::recursive_directory_iterator();
@@ -612,19 +704,25 @@ std::vector<std::string> query_workspace_rag(
 
     std::ifstream ifs(it->path());
     if (!ifs.is_open()) continue;
-    std::string content(std::min<size_t>(static_cast<size_t>(sz), 2048), '\0');
+    std::string content(std::min<size_t>(static_cast<size_t>(sz), 8192), '\0');
     ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
     content.resize(static_cast<size_t>(ifs.gcount()));
 
     const std::string rel = fs::relative(it->path(), workspace_root, ec).string();
-    std::string hay = to_lower_copy(rel + " " + content);
-    int score = 1;
-    for (const auto& t : terms) {
-      if (hay.find(t) != std::string::npos) score += 2;
+    const std::string file_tag = rel.empty() ? name : rel;
+    for (const auto& block : extract_symbol_chunks(content)) {
+      std::string hay = file_tag + " " + block;
+      std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      int score = 1;
+      for (const auto& t : terms) {
+        if (hay.find(t) != std::string::npos) score += 2;
+      }
+      std::string compact = block.substr(0, 260);
+      std::replace(compact.begin(), compact.end(), '\n', ' ');
+      hits.push_back({score, "[AST Symbol · " + file_tag + "] " + compact});
     }
-    std::string compact = content.substr(0, 220);
-    std::replace(compact.begin(), compact.end(), '\n', ' ');
-    hits.push_back({score, "[Project File · " + (rel.empty() ? name : rel) + "] " + compact});
   }
 
   const size_t n = std::min(limit, hits.size());

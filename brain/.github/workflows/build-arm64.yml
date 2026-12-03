@@ -43,7 +43,7 @@ jobs:
           mkdir -p third_party/wizard/include third_party/compiled
           # Run scripts/setup_wizard_proot.sh --sdk-only in full CI when manifest mirrors are configured
 
-      - name: Configure CMake (aarch64-linux-android29 + i8mm)
+      - name: Configure CMake (aarch64-linux-android29 + i8mm + Vulkan)
         working-directory: ${{ steps.locate.outputs.src_dir }}
         run: |
           cmake -B build -G Ninja \
@@ -51,7 +51,12 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DLILITH_ARM_I8MM=ON
+            -DLILITH_ARM_I8MM=ON \
+            -DLILITH_ENABLE_VULKAN=ON \
+            -DGGML_VULKAN=ON \
+            -DLILITH_ENABLE_SQLITE_VEC=ON \
+            -DLILITH_ENABLE_SHERPA_ONNX=ON \
+            -DLILITH_ENABLE_WHISPER=ON
 
       - name: Compile lilith_brain
         working-directory: ${{ steps.locate.outputs.src_dir }}

@@ -6,22 +6,47 @@ LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire"
+mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 
-echo "[1/6] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
+echo "[1/7] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   git curl ca-certificates unzip socat nodejs npm python3 python3-pip \
-  clang-tidy gdb nmap sqlmap semgrep blender
+  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev
 
 pip3 install --no-cache-dir sympy scipy
 
-echo "[2/6] Installing REA (Node.js/TS) inside Proot sandbox (never compiled into APK)..."
+echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image, cacert)..."
+curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true
+curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image.h" || true
+
+SHERPA_VER="${SHERPA_VER:-v1.10.39}"
+SHERPA_TAR="/tmp/sherpa-onnx-${SHERPA_VER}-linux-aarch64-shared.tar.bz2"
+if [ ! -d "$LILITH_OPT/wizard_sdk/sherpa-onnx" ]; then
+  curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_VER}/sherpa-onnx-${SHERPA_VER}-linux-aarch64-shared.tar.bz2" -o "$SHERPA_TAR" && {
+    mkdir -p "$LILITH_OPT/wizard_sdk/sherpa-onnx"
+    tar -xjf "$SHERPA_TAR" -C "$LILITH_OPT/wizard_sdk/sherpa-onnx" --strip-components=1
+    rm -f "$SHERPA_TAR"
+  } || true
+fi
+
+if [ ! -d "$LILITH_OPT/wizard_sdk/whisper.cpp/.git" ]; then
+  git clone --depth 1 https://github.com/ggerganov/whisper.cpp "$LILITH_OPT/wizard_sdk/whisper.cpp" || true
+fi
+if [ ! -d "$LILITH_OPT/wizard_sdk/tree-sitter/.git" ]; then
+  git clone --depth 1 https://github.com/tree-sitter/tree-sitter "$LILITH_OPT/wizard_sdk/tree-sitter" || true
+fi
+if [ ! -d "$LILITH_OPT/wizard_sdk/sqlite-vec/.git" ]; then
+  git clone --depth 1 https://github.com/asg017/sqlite-vec "$LILITH_OPT/wizard_sdk/sqlite-vec" || true
+fi
+
+echo "[3/7] Installing REA (Node.js/TS) inside Proot sandbox (never compiled into APK)..."
 if [ ! -d "$LILITH_OPT/rea/.git" ]; then
   git clone --depth 1 https://github.com/morluto/rea "$LILITH_OPT/rea"
 fi
 (cd "$LILITH_OPT/rea" && npm install --omit=dev && npm run build)
 
-echo "[3/6] Fetching Craft Anything & Godot 4 linux.arm64 headless binaries..."
+echo "[4/7] Fetching Craft Anything & Godot 4 linux.arm64 headless binaries..."
 CRAFT_URL="https://github.com/storytold/craft-anything/releases/latest/download/craft-anything-linux-aarch64"
 curl -fsSL "$CRAFT_URL" -o "$LILITH_OPT/bin/craft-anything"
 chmod +x "$LILITH_OPT/bin/craft-anything"
@@ -36,12 +61,12 @@ if curl -fsSL "$GODOT_URL" -o "$GODOT_ZIP"; then
   rm -f "$GODOT_ZIP"
 fi
 
-echo "[4/6] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
+echo "[5/7] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
 cp -f "$BRAIN_ROOT/scripts/"*.py "$BRAIN_ROOT/scripts/"*.sh "$LILITH_OPT/scripts/" 2>/dev/null || true
 cp -f "$BRAIN_ROOT/plugins/"*.lua "$LILITH_OPT/plugins/" 2>/dev/null || true
 
-echo "[5/6] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
+echo "[6/7] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
 python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
 python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
 
-echo "[6/6] Setup Wizard C++ SDK sync & provisioning complete."
+echo "[7/7] Setup Wizard C++ SDK sync & provisioning complete."

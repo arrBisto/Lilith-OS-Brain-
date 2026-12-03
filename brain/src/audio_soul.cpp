@@ -4,9 +4,22 @@
 #include <lmdb.h>
 #include <rubberband/RubberBandStretcher.h>
 #include <oboe/Oboe.h>
+#if defined(LILITH_ENABLE_WHISPER) && defined(__has_include)
+#  if __has_include(<whisper.h>)
+#    define LILITH_HAS_WHISPER_HEADER 1
+#    include <whisper.h>
+#  endif
+#endif
+#if defined(LILITH_ENABLE_SHERPA_ONNX) && defined(__has_include)
+#  if __has_include(<sherpa-onnx/c-api/c-api.h>)
+#    define LILITH_HAS_SHERPA_HEADER 1
+#    include <sherpa-onnx/c-api/c-api.h>
+#  endif
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <initializer_list>
 #include <sstream>
@@ -485,5 +498,208 @@ class SoulMatrixStore {
  private:
   io::MmapReadonlyTable tags_;
 };
+
+bool WhisperSttEngine::init(const std::string& whisper_gguf_path) {
+  shutdown();
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  if (!std::filesystem::exists(whisper_gguf_path)) return false;
+  whisper_context_params cparams = whisper_context_default_params();
+  ctx_ = whisper_init_from_file_with_params(whisper_gguf_path.c_str(), cparams);
+  ready_ = (ctx_ != nullptr);
+#else
+  (void)whisper_gguf_path;
+  ready_ = false;
+#endif
+  return ready_;
+}
+
+WhisperProsodyFrame WhisperSttEngine::transcribe_and_extract_prosody(
+    const std::vector<float>& pcm16k_mono,
+    std::string& out_transcript) {
+  WhisperProsodyFrame frame;
+  out_transcript.clear();
+  if (pcm16k_mono.empty()) return frame;
+
+  double sum_sq = 0.0;
+  size_t silent_samples = 0;
+  for (float s : pcm16k_mono) {
+    sum_sq += static_cast<double>(s) * static_cast<double>(s);
+    if (std::abs(s) < 0.015f) ++silent_samples;
+  }
+  frame.rmsEnergy = clamp01(static_cast<float>(std::sqrt(sum_sq / pcm16k_mono.size()) * 3.5));
+  frame.pauseRatio = clamp01(static_cast<float>(silent_samples) / static_cast<float>(pcm16k_mono.size()));
+
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  if (ready_ && ctx_) {
+    auto* wctx = static_cast<whisper_context*>(ctx_);
+    whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    wparams.n_threads = 4;
+    wparams.print_progress = false;
+    wparams.print_timestamps = false;
+    if (whisper_full(wctx, wparams, pcm16k_mono.data(), static_cast<int>(pcm16k_mono.size())) == 0) {
+      const int n_seg = whisper_full_n_segments(wctx);
+      for (int i = 0; i < n_seg; ++i) {
+        if (i > 0) out_transcript.push_back(' ');
+        out_transcript += whisper_full_get_segment_text(wctx, i);
+      }
+      int words = 0;
+      std::istringstream iss(out_transcript);
+      std::string tok;
+      while (iss >> tok) ++words;
+      const float dur_sec = std::max(0.25f, static_cast<float>(pcm16k_mono.size()) / 16000.0f);
+      frame.wordsPerSec = static_cast<float>(words) / dur_sec;
+    }
+  }
+#endif
+  return frame;
+}
+
+void WhisperSttEngine::shutdown() {
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  if (ctx_) {
+    whisper_free(static_cast<whisper_context*>(ctx_));
+    ctx_ = nullptr;
+  }
+#endif
+  ready_ = false;
+}
+
+bool SileroVadDetector::init(const std::string& silero_onnx_path, float threshold) {
+  shutdown();
+  threshold_ = threshold;
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (!std::filesystem::exists(silero_onnx_path)) return false;
+  SherpaOnnxVadModelConfig cfg{};
+  std::memset(&cfg, 0, sizeof(cfg));
+  cfg.silero_vad.model = silero_onnx_path.c_str();
+  cfg.silero_vad.threshold = threshold_;
+  cfg.silero_vad.min_silence_duration = 0.25f;
+  cfg.silero_vad.min_speech_duration = 0.12f;
+  cfg.sample_rate = 16000;
+  cfg.num_threads = 1;
+  vad_ = const_cast<SherpaOnnxVoiceActivityDetector*>(SherpaOnnxCreateVoiceActivityDetector(&cfg, 30.0f));
+  ready_ = (vad_ != nullptr);
+#else
+  (void)silero_onnx_path;
+  ready_ = false;
+#endif
+  return ready_;
+}
+
+bool SileroVadDetector::is_speech_barge_in(const std::vector<float>& pcm16k_frame, float& out_prob) {
+  out_prob = 0.0f;
+  if (pcm16k_frame.empty()) return false;
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (ready_ && vad_) {
+    auto* handle = static_cast<const SherpaOnnxVoiceActivityDetector*>(vad_);
+    SherpaOnnxVoiceActivityDetectorAcceptWaveform(handle, pcm16k_frame.data(), static_cast<int32_t>(pcm16k_frame.size()));
+    const bool detected = SherpaOnnxVoiceActivityDetectorDetected(handle) != 0;
+    out_prob = detected ? 0.90f : 0.05f;
+    return detected;
+  }
+#endif
+  double sum_sq = 0.0;
+  for (float s : pcm16k_frame) sum_sq += static_cast<double>(s) * static_cast<double>(s);
+  out_prob = clamp01(static_cast<float>(std::sqrt(sum_sq / pcm16k_frame.size()) * 4.0));
+  return out_prob >= threshold_;
+}
+
+void SileroVadDetector::shutdown() {
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (vad_) {
+    SherpaOnnxDestroyVoiceActivityDetector(static_cast<const SherpaOnnxVoiceActivityDetector*>(vad_));
+    vad_ = nullptr;
+  }
+#endif
+  ready_ = false;
+}
+
+bool KokoroTtsStreamer::init(const std::string& kokoro_model_dir) {
+  shutdown();
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  const std::string model_onnx = kokoro_model_dir + "/model.onnx";
+  const std::string voices_bin = kokoro_model_dir + "/voices.bin";
+  const std::string tokens_txt = kokoro_model_dir + "/tokens.txt";
+  const std::string data_dir = kokoro_model_dir + "/espeak-ng-data";
+  if (!std::filesystem::exists(model_onnx) || !std::filesystem::exists(tokens_txt)) return false;
+  SherpaOnnxOfflineTtsConfig cfg{};
+  std::memset(&cfg, 0, sizeof(cfg));
+  cfg.model.kokoro.model = model_onnx.c_str();
+  cfg.model.kokoro.voices = voices_bin.c_str();
+  cfg.model.kokoro.tokens = tokens_txt.c_str();
+  cfg.model.kokoro.data_dir = data_dir.c_str();
+  cfg.model.num_threads = 2;
+  tts_ = const_cast<SherpaOnnxOfflineTts*>(SherpaOnnxCreateOfflineTts(&cfg));
+  ready_ = (tts_ != nullptr);
+#else
+  (void)kokoro_model_dir;
+  ready_ = false;
+#endif
+  return ready_;
+}
+
+std::vector<float> KokoroTtsStreamer::synthesize_clause_with_prosody(
+    const TtsProsodyChunk& chunk,
+    int speaker_id,
+    int* out_sample_rate) {
+  std::vector<float> pcm;
+  if (out_sample_rate) *out_sample_rate = 24000;
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (ready_ && tts_ && !chunk.text.empty()) {
+    auto* handle = static_cast<const SherpaOnnxOfflineTts*>(tts_);
+    const SherpaOnnxGeneratedAudio* audio = SherpaOnnxOfflineTtsGenerate(handle, chunk.text.c_str(), speaker_id, chunk.timeRatio);
+    if (audio) {
+      if (out_sample_rate) *out_sample_rate = audio->sample_rate;
+      if (audio->samples && audio->n > 0) {
+        pcm.assign(audio->samples, audio->samples + audio->n);
+        if (std::abs(chunk.pitchScale - 1.0f) > 0.01f) {
+          RubberBand::RubberBandStretcher stretcher(
+              static_cast<size_t>(audio->sample_rate),
+              1,
+              RubberBand::RubberBandStretcher::OptionProcessRealTime,
+              1.0,
+              static_cast<double>(chunk.pitchScale));
+          const float* in_ptr = pcm.data();
+          stretcher.process(&in_ptr, pcm.size(), true);
+          const int avail = stretcher.available();
+          if (avail > 0) {
+            std::vector<float> shifted(static_cast<size_t>(avail));
+            float* out_ptr = shifted.data();
+            stretcher.retrieve(&out_ptr, static_cast<size_t>(avail));
+            pcm.swap(shifted);
+          }
+        }
+      }
+      SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio);
+    }
+  }
+#else
+  (void)chunk;
+  (void)speaker_id;
+#endif
+  return pcm;
+}
+
+void KokoroTtsStreamer::shutdown() {
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  if (tts_) {
+    SherpaOnnxDestroyOfflineTts(static_cast<const SherpaOnnxOfflineTts*>(tts_));
+    tts_ = nullptr;
+  }
+#endif
+  ready_ = false;
+}
+
+AudioPipelineStatus probe_native_audio_pipeline() {
+  AudioPipelineStatus st;
+#if defined(LILITH_HAS_WHISPER_HEADER)
+  st.whisperReady = true;
+#endif
+#if defined(LILITH_HAS_SHERPA_HEADER)
+  st.kokoroReady = std::filesystem::exists("/opt/lilith/models/kokoro-en-v0_19/model.onnx");
+  st.sileroVadReady = std::filesystem::exists("/opt/lilith/models/silero_vad.onnx");
+#endif
+  return st;
+}
 
 }  // namespace lilith::audio
