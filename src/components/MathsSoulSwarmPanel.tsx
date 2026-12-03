@@ -4,9 +4,11 @@ import {
   AffectVector,
   applyExponentialDecay,
   blendTopEmotions,
+  detectUserMoodAndShift,
   EMOTION_SPECTRUM,
   humanizeAndChunkText,
   PERSONALITY_PRESETS,
+  UserMood,
   WIT_MODES,
   WitMode,
 } from '../data/soulSpectrumData';
@@ -129,16 +131,21 @@ export const MathsSoulSwarmPanel: React.FC = () => {
   const [probeX, setProbeX] = useState(1.25);
 
   // Full-Spectrum Soul Matrix & Avatar Voice Engine state
-  const [presetId, setPresetId] = useState<string>(PERSONALITY_PRESETS[1].id);
-  const [affect, setAffect] = useState<AffectVector>(PERSONALITY_PRESETS[1].baseline);
-  const [banter, setBanter] = useState<boolean>(PERSONALITY_PRESETS[1].defaultBanter);
-  const [witMode, setWitMode] = useState<WitMode>(PERSONALITY_PRESETS[1].defaultWit);
+  const [presetId, setPresetId] = useState<string>(PERSONALITY_PRESETS[8].id);
+  const [affect, setAffect] = useState<AffectVector>(PERSONALITY_PRESETS[8].baseline);
+  const [banter, setBanter] = useState<boolean>(PERSONALITY_PRESETS[8].defaultBanter);
+  const [witMode, setWitMode] = useState<WitMode>(PERSONALITY_PRESETS[8].defaultWit);
+  const [harnessContext, setHarnessContext] = useState<'avatar_chat' | 'coding_locked'>('avatar_chat');
+  const [detectedUserMood, setDetectedUserMood] = useState<{ mood: UserMood; cue: string }>({
+    mood: 'Neutral',
+    cue: 'conversational baseline',
+  });
   const [voiceAvatarMode, setVoiceAvatarMode] = useState<boolean>(true);
   const [bargeInActive, setBargeInActive] = useState<boolean>(false);
   const [failureSuppressed, setFailureSuppressed] = useState<boolean>(false);
   const [familyFilter, setFamilyFilter] = useState<string>('All');
   const [rawReply, setRawReply] = useState<string>(
-    '[chuckle] Look at that ELF relocation table—clean on the first pass! Keep going and I might actually start trusting your pointer math... [MEM:LONG]Prefers dry wit during low-level debugging[/MEM]\n```cpp\nctx_params.type_k = GGML_TYPE_Q8_0;\n```'
+    '[laugh] Damn, you actually pulled off that clean pointer pass on the first try? Look at you go... [chuckle] Alright, keep talking dirty in C++ like that and I might break character. [MEM:LONG]Prefers unfiltered casual banter in Avatar TTS tab[/MEM]\n```cpp\nctx_params.type_k = GGML_TYPE_Q8_0;\n```'
   );
 
   // Swarm & big.LITTLE state
@@ -182,27 +189,27 @@ export const MathsSoulSwarmPanel: React.FC = () => {
     }
   };
 
-  const handleTopicOrTimeDrift = (kind: 'venting' | 'banter' | 'late-night') => {
-    if (kind === 'venting') {
-      setAffect((prev) => ({
-        ...prev,
-        playfulness: Math.max(0, prev.playfulness - 0.28),
-        affection: Math.min(1, prev.affection + 0.20),
-        focus: Math.min(1, prev.focus + 0.10),
-      }));
-    } else if (kind === 'banter') {
-      setAffect((prev) => ({
-        ...prev,
-        playfulness: Math.min(1, prev.playfulness + 0.22),
-        valence: Math.min(1, prev.valence + 0.15),
-      }));
-    } else {
+  const handleTopicOrTimeDrift = (
+    kind: 'happy' | 'sad' | 'joking' | 'angry' | 'flirty' | 'late-night'
+  ) => {
+    if (kind === 'late-night') {
       setAffect((prev) => ({
         ...prev,
         arousal: Math.max(0, prev.arousal - 0.14),
         affection: Math.min(1, prev.affection + 0.12),
       }));
+      return;
     }
+    const samplePhrases: Record<Exclude<typeof kind, 'late-night'>, string> = {
+      happy: "I'm so hyped, everything nailed it today, let's go!",
+      sad: 'Rough day, feeling exhausted and down tonight.',
+      joking: 'Haha lmao hit me with a dark joke or dirty pun',
+      angry: 'Wtf this broken bullshit is pissing me off',
+      flirty: 'Hey gorgeous, feeling naughty tonight—tease me ;)',
+    };
+    const res = detectUserMoodAndShift(samplePhrases[kind], affect);
+    setAffect(res.nextState);
+    setDetectedUserMood({ mood: res.mood, cue: res.cue });
   };
 
   const handleToggleBargeIn = () => {
@@ -219,9 +226,12 @@ export const MathsSoulSwarmPanel: React.FC = () => {
     });
   };
 
+  const effectiveTaskLocked = harnessContext === 'coding_locked' || failureSuppressed;
+  const effectiveBanter = harnessContext === 'avatar_chat' ? !failureSuppressed : banter && !effectiveTaskLocked;
+
   const { matches: topMatches } = useMemo(
-    () => blendTopEmotions(affect, banter, failureSuppressed, 3),
-    [affect, banter, failureSuppressed]
+    () => blendTopEmotions(affect, effectiveBanter, effectiveTaskLocked, 3),
+    [affect, effectiveBanter, effectiveTaskLocked]
   );
 
   const injaSoulLine = useMemo(() => {
@@ -232,8 +242,8 @@ export const MathsSoulSwarmPanel: React.FC = () => {
   }, [topMatches]);
 
   const ttsChunks = useMemo(
-    () => humanizeAndChunkText(rawReply, topMatches, banter, failureSuppressed, witMode),
-    [rawReply, topMatches, banter, failureSuppressed, witMode]
+    () => humanizeAndChunkText(rawReply, topMatches, effectiveBanter, effectiveTaskLocked, witMode),
+    [rawReply, topMatches, effectiveBanter, effectiveTaskLocked, witMode]
   );
 
   const visibleEmotions = useMemo(() => {
@@ -273,15 +283,30 @@ export const MathsSoulSwarmPanel: React.FC = () => {
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
           <div className="space-y-1">
             <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              Full-Spectrum Soul Matrix (6D Affect · 32 Emotions)
+              Full-Spectrum Soul Matrix (6D Affect · 40 Emotions · 12 Wit Modes · 10 Presets)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Continuous Valence, Arousal, Dominance, Playfulness, Affection & Focus with exponential half-life decay,
-              Whisper cadence mirroring, syntax-aware humanization, and per-clause Rubber Band TTS.
+              Avatar TTS Tab unlocks all unfiltered emotions, swearing, dark/dirty jokes & teasing with live user mood
+              detection; Coding/Project/Build tabs automatically lock in on engineering execution.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setHarnessContext((c) => (c === 'avatar_chat' ? 'coding_locked' : 'avatar_chat'))
+              }
+              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                harnessContext === 'avatar_chat'
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-amber-600 text-white border-amber-600'
+              }`}
+            >
+              {harnessContext === 'avatar_chat'
+                ? 'Tab: Avatar TTS (All Unlocked)'
+                : 'Tab: Coding/Build (Locked In)'}
+            </button>
             <button
               type="button"
               onClick={() => setVoiceAvatarMode((v) => !v)}
@@ -297,12 +322,12 @@ export const MathsSoulSwarmPanel: React.FC = () => {
               type="button"
               onClick={() => setBanter((v) => !v)}
               className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
-                banter
+                effectiveBanter
                   ? 'bg-sky-600 text-white border-sky-600'
                   : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
-              Banter / Spicy: {banter ? 'On' : 'Off'}
+              Spicy / Uncensored: {effectiveBanter ? 'Unlocked' : 'Off'}
             </button>
             <button
               type="button"
@@ -418,39 +443,53 @@ export const MathsSoulSwarmPanel: React.FC = () => {
             ))}
 
             <div className="col-span-2 flex flex-wrap items-center gap-2 pt-1">
-              <span className="text-slate-500 dark:text-slate-400">Whisper & Topic Drift:</span>
+              <span className="text-slate-500 dark:text-slate-400">User Mood & Drift Sim:</span>
               <button
                 type="button"
-                onClick={() => handleWhisperMirror('calm')}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+                onClick={() => handleTopicOrTimeDrift('happy')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
               >
-                Calm Speech
+                Happy
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTopicOrTimeDrift('sad')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+              >
+                Sad / Down
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTopicOrTimeDrift('joking')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+              >
+                Joking
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTopicOrTimeDrift('angry')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+              >
+                Angry / Pissed
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTopicOrTimeDrift('flirty')}
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
+              >
+                Flirty / Dirty
               </button>
               <button
                 type="button"
                 onClick={() => handleWhisperMirror('fast-debug')}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
               >
                 Fast Debug
               </button>
               <button
                 type="button"
-                onClick={() => handleTopicOrTimeDrift('venting')}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
-              >
-                User Venting
-              </button>
-              <button
-                type="button"
-                onClick={() => handleTopicOrTimeDrift('banter')}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
-              >
-                Playful Banter
-              </button>
-              <button
-                type="button"
                 onClick={() => handleTopicOrTimeDrift('late-night')}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300"
+                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0"
               >
                 Late Night 01:00
               </button>
@@ -461,11 +500,16 @@ export const MathsSoulSwarmPanel: React.FC = () => {
           <div className="lg:col-span-6 space-y-3">
             <div className="p-3 rounded-md bg-slate-950 border border-slate-800 space-y-1">
               <div className="text-[11px] text-slate-400">
-                Active inja Directive (Soul + Wit + Avatar Voice Cadence)
+                Active inja Directive (Soul + Mood-Read + Wit + Tab Scope)
               </div>
               <div className="text-xs font-mono text-sky-400 break-words">{`Soul=${injaSoulLine}`}</div>
+              <div className="text-[11px] font-mono text-emerald-400 break-words">
+                {harnessContext === 'avatar_chat' && !failureSuppressed
+                  ? 'Avatar-Chat-Mode=UNRESTRICTED_PERSONAL_OFFLINE (All 40 emotions, cussing, dark/dirty jokes, teasing & NSFW unlocked)'
+                  : 'Task-Lock-In=STRICT_ENGINEERING (Zero small talk / NSFW fluff)'}
+              </div>
               <div className="text-[11px] font-mono text-slate-300">
-                {`Wit=${witMode} (${activeWitMeta.promptCue}) · Voice=${voiceAvatarMode ? '1-3 spoken sentences' : 'Unbounded'}${bargeInActive ? ' · Barge-In Cutover Active' : ''}`}
+                {`User-Mood=${detectedUserMood.mood} (${detectedUserMood.cue}) · Wit=${effectiveTaskLocked ? 'Locked In' : `${witMode} (${activeWitMeta.promptCue})`} · Voice=${voiceAvatarMode ? '1-3 spoken sentences' : 'Unbounded'}${bargeInActive ? ' · Barge-In Cutover Active' : ''}`}
               </div>
             </div>
 
@@ -497,11 +541,11 @@ export const MathsSoulSwarmPanel: React.FC = () => {
           </div>
         </div>
 
-        {/* 32-Emotion Spectrum Matrix */}
+        {/* 40-Emotion Spectrum Matrix */}
         <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              32-Emotion Spectrum (Click any emotion to snap 6D affect vector)
+              40-Emotion Spectrum (Click any emotion to snap 6D affect vector)
             </div>
             <div className="flex flex-wrap gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               {['All', 'Warm', 'Playful & Spicy', 'Analytical', 'Vulnerable', 'High-Arousal'].map((fam) => (
@@ -524,7 +568,7 @@ export const MathsSoulSwarmPanel: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
             {visibleEmotions.map((emo) => {
               const activeMatch = topMatches.find((m) => m.emotion.id === emo.id);
-              const blocked = emo.requiresBanter && (!banter || failureSuppressed);
+              const blocked = emo.requiresBanter && (!effectiveBanter || effectiveTaskLocked);
               return (
                 <button
                   key={emo.id}
@@ -547,7 +591,7 @@ export const MathsSoulSwarmPanel: React.FC = () => {
                     )}
                   </div>
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                    {blocked ? 'Banter gated' : emo.family}
+                    {blocked ? (effectiveTaskLocked ? 'Task Locked' : 'Banter gated') : emo.family}
                   </div>
                 </button>
               );

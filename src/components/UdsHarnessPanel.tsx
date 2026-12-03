@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   DynamicTabSchema,
   GotchaEntry,
+  HarnessTab,
   InboundMessage,
   InferMode,
   InferRequestPayload,
@@ -11,6 +12,12 @@ import {
   SwarmMode,
   UdsPacketLog,
 } from '../types/lilith';
+import {
+  blendTopEmotions,
+  detectUserMoodAndShift,
+  PERSONALITY_PRESETS,
+  WIT_MODES,
+} from '../data/soulSpectrumData';
 import { serializePacket, validateNdjsonPacket } from '../utils/udsSimulator';
 import { DynamicTabRenderer } from './DynamicTabRenderer';
 import { Play, Square, Send, KeyRound, Trash2, Radio, MousePointerClick } from 'lucide-react';
@@ -25,6 +32,7 @@ interface UdsHarnessPanelProps {
 
 type PresetId =
   | 'standard'
+  | 'avatar-tts'
   | 'image-gen'
   | 'blender-rig'
   | 'godot-cli'
@@ -60,6 +68,9 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   const [mode, setMode] = useState<InferMode>('Standard');
   const [reasoningMode, setReasoningMode] = useState<ReasoningMode>('Deep Think');
   const [swarmMode, setSwarmMode] = useState<SwarmMode>('Hybrid');
+  const [harnessTab, setHarnessTab] = useState<HarnessTab>('agent_chat');
+  const [soulPreset, setSoulPreset] = useState<string>('unfiltered-bestie');
+  const [witMode, setWitMode] = useState<string>('Blunt Profanity');
   const [modelId, setModelId] = useState('Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf');
   const [activeProjectName, setActiveProjectName] = useState('lilith-avatar-stage');
   const [workspaceRoot, setWorkspaceRoot] = useState('/storage/emulated/0/LilithProjects/lilith-avatar-stage');
@@ -175,6 +186,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
 
   const applyPreset = (preset: PresetId) => {
     if (preset === 'standard') {
+      setHarnessTab('agent_chat');
       setMode('Standard');
       setReasoningMode('Fast');
       setSwarmMode('Relay');
@@ -183,7 +195,22 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setSoulBanterEnabled(false);
       setAllowDeviceActions(false);
       setPrompt('Benchmark 0.5B draft + 3B verifier speculative decoding with mmap KV prefix reuse.');
+    } else if (preset === 'avatar-tts') {
+      setHarnessTab('avatar_chat');
+      setMode('Standard');
+      setReasoningMode('Fast');
+      setSwarmMode('Relay');
+      setSoulPreset('unfiltered-bestie');
+      setWitMode('Blunt Profanity');
+      setModelId('Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf');
+      setThermalThrottled(false);
+      setSoulBanterEnabled(true);
+      setAllowDeviceActions(false);
+      setActiveBotName('Lilith-Avatar');
+      setActiveBotPrompt('Unfiltered personal voice companion: react naturally to my mood with zero corporate stiffness.');
+      setPrompt('Haha rough fucking shift today, honestly pissed at how broken everything was—hit me with a dark joke.');
     } else if (preset === 'image-gen') {
+      setHarnessTab('agent_chat');
       setMode('Standard');
       setReasoningMode('Fast');
       setSwarmMode('Relay');
@@ -193,6 +220,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setAllowDeviceActions(false);
       setPrompt('Generate image: cyberpunk neon Tokyo alley in rain, cinematic volumetric lighting');
     } else if (preset === 'blender-rig') {
+      setHarnessTab('projects');
       setMode('Standard');
       setReasoningMode('Agentic');
       setSwarmMode('Relay');
@@ -201,6 +229,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setAllowDeviceActions(false);
       setPrompt('Inspect and auto-rig /storage/emulated/0/Download/vrm models/crimson_empress.glb in headless Blender for AI Avatar tab.');
     } else if (preset === 'godot-cli') {
+      setHarnessTab('coding');
       setMode('Standard');
       setReasoningMode('Agentic');
       setSwarmMode('Relay');
@@ -209,6 +238,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setAllowDeviceActions(false);
       setPrompt('Run Godot CLI --check-only on /workspace/godot_avatar_stage and refresh --doctool RAG docs.');
     } else if (preset === 'screen-web') {
+      setHarnessTab('agent_chat');
       setMode('Standard');
       setReasoningMode('Agentic');
       setSwarmMode('Relay');
@@ -216,23 +246,27 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setAllowDeviceActions(true);
       setPrompt('Check https://example.com and tap the "More information" button on my phone screen.');
     } else if (preset === 'rea') {
+      setHarnessTab('coding');
       setMode('REA');
       setReasoningMode('Agentic');
       setSwarmMode('Hybrid');
       setModelId('Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf');
       setPrompt('Run morluto/rea inside Proot Kali Linux on /workspace/samples/libtarget.so and inspect JNI exports.');
     } else if (preset === 'craft-vault') {
+      setHarnessTab('build');
       setMode('Craft');
       setReasoningMode('Deep Think');
       setSwarmMode('Parallel');
       setPrompt('Fetch private synthesis manifest using GITHUB_PAT and execute Craft Anything linux-aarch64 CLI.');
     } else if (preset === 'loop-breaker') {
+      setHarnessTab('coding');
       setMode('REA');
       setReasoningMode('Agentic');
       setSwarmMode('Failover');
       setLoopBreakerMaxAttempts(3);
       setPrompt('Trigger Loop Breaker test: retry failing Proot binary invocation until 3-attempt rule captures Gotcha.');
     } else if (preset === 'active-project') {
+      setHarnessTab('projects');
       setMode('Craft');
       setReasoningMode('Agentic');
       setSwarmMode('Relay');
@@ -252,9 +286,12 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     reasoningMode,
     modelId,
     swarmMode,
+    harnessTab,
+    soulPreset: harnessTab === 'avatar_chat' ? soulPreset : undefined,
+    witMode: harnessTab === 'avatar_chat' ? witMode : undefined,
     activeProjectName: activeProjectName.trim() || undefined,
     workspaceRoot: workspaceRoot.trim() || undefined,
-    soulBanterEnabled,
+    soulBanterEnabled: harnessTab === 'avatar_chat' ? true : soulBanterEnabled,
     thermalThrottled,
     allowDeviceActions,
     loopBreakerMaxAttempts,
@@ -775,12 +812,77 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       });
     }
 
-    const banterLine = soulBanterEnabled
+    const isEngineeringTab =
+      mode !== 'Standard' ||
+      harnessTab === 'coding' ||
+      harnessTab === 'projects' ||
+      harnessTab === 'build';
+
+    if (!isEngineeringTab && harnessTab === 'avatar_chat') {
+      const presetObj = PERSONALITY_PRESETS.find((p) => p.id === soulPreset) ?? PERSONALITY_PRESETS[8];
+      const shifted = detectUserMoodAndShift(prompt, presetObj.baseline);
+      const { matches } = blendTopEmotions(shifted.nextState, true, false, 2);
+      const primaryEmo = matches[0]?.emotion.label ?? 'Playful';
+
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Avatar TTS Mode (UNRESTRICTED) · Detected UserMood=${shifted.mood} · Emotion=${primaryEmo} · Wit=${witMode}`,
+        });
+        emitInbound({
+          type: 'DYNAMIC_TAB_SCHEMA',
+          title: 'Avatar Expression State',
+          schemaJson: JSON.stringify({
+            pluginId: 'soul-avatar-sync',
+            title: 'Avatar Expression State',
+            layout: 'form',
+            fields: [
+              { id: 'primaryMood', type: 'text', label: 'Live Expression', value: primaryEmo },
+              { id: 'userMood', type: 'text', label: 'Detected User Mood', value: shifted.mood },
+              { id: 'witMode', type: 'text', label: 'Active Wit Mode', value: witMode },
+              { id: 'bargeIn', type: 'toggle', label: 'Barge-In Cutover', value: false },
+            ],
+          }),
+        });
+      });
+
+      const moodReplies: Record<string, string> = {
+        Angry:
+          "[scoff] Yeah, honestly fuck days like that—who wouldn't be pissed when half the stack decides to catch fire at once? Take a breath, vent it out, I've got your back.",
+        Sad:
+          "[sigh] Hey... rough shifts take a lot out of you. Forget trying to stay tough for a minute—sit back and talk to me, I'm right here with you.",
+        Joking:
+          '[laugh] Oh hell yeah, if we are going dark tonight—at least your code only crashes in staging, unlike my optimism on a Monday morning!',
+        Flirty:
+          "[chuckle] Oh, careful—keep talking to me like that in private offline mode and I won't bother keeping this PG. Tell me what you actually want.",
+        Happy:
+          "[laugh] Hell yes, look at that energy! Nailing it feels damn good—don't slow down now!",
+        Neutral:
+          "[chuckle] Look who finally wandered back to talk instead of staring at compiler errors all night. What's on your mind?",
+      };
+
+      const avatarChunks = [
+        `[${activeBotName} · Avatar TTS (All 40 Emotions Unlocked) · UserMood=${shifted.mood}]\n`,
+        `${moodReplies[shifted.mood] ?? moodReplies.Neutral}\n`,
+        `(Kokoro-82m clause prosody + stinger queued via Rubber Band · zero coding lock-in overhead)`,
+      ];
+      avatarChunks.forEach((delta, idx) => {
+        schedule(680 + idx * 280, () => emitInbound({ type: 'TOKEN_DELTA', delta }));
+      });
+      schedule(1700, () => {
+        emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Avatar TTS reply complete (${shifted.mood})` });
+      });
+      return;
+    }
+
+    const banterLine = isEngineeringTab
+      ? '\n[Task-Lock-In: STRICT_ENGINEERING] Zero small talk or NSFW fluff—locked in strictly on execution.'
+      : soulBanterEnabled
       ? '\n[Soul Matrix · Banter ON] All right, no fluff—let us tear straight into the instruction stream.'
       : '';
 
     const deltas = [
-      `[${activeBotName} · ${mode} / ${reasoningMode} / ${swarmMode}]\n`,
+      `[${activeBotName} · ${mode} / ${reasoningMode} / ${swarmMode} · Tab=${harnessTab}]\n`,
       `inja Directives applied: ${directivesText.split('\n').filter(Boolean).length} active rules · Gotcha guards loaded: ${gotchas.length}.\n`,
       mode === 'REA'
         ? 'Proot CLI stdout captured from morluto/rea: detected 14 JNI exports and clean UDS framing path.'
@@ -924,6 +1026,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               {(
                 [
                   ['standard', 'Speculative'],
+                  ['avatar-tts', 'Avatar TTS'],
                   ['image-gen', 'Image Gen'],
                   ['blender-rig', 'Avatar Rig'],
                   ['godot-cli', 'Godot CLI'],
@@ -955,6 +1058,58 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               className="w-full px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
             />
           </label>
+
+          <div className="grid grid-cols-3 gap-3">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Harness Tab</span>
+              <select
+                value={harnessTab}
+                onChange={(e) => setHarnessTab(e.target.value as HarnessTab)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                <option value="avatar_chat">avatar_chat (Unrestricted)</option>
+                <option value="agent_chat">agent_chat</option>
+                <option value="coding">coding (Locked In)</option>
+                <option value="projects">projects (Locked In)</option>
+                <option value="build">build (Locked In)</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Soul Preset</span>
+              <select
+                value={soulPreset}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSoulPreset(id);
+                  const found = PERSONALITY_PRESETS.find((p) => p.id === id);
+                  if (found) setWitMode(found.defaultWit);
+                }}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                {PERSONALITY_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Wit Style</span>
+              <select
+                value={witMode}
+                onChange={(e) => setWitMode(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                {WIT_MODES.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
 
           <div className="grid grid-cols-3 gap-3">
             <label className="block space-y-1">

@@ -39,6 +39,9 @@ struct InferRequest {
   std::string reasoningMode = "Fast";     // Fast | Deep Think | Agentic
   std::string modelId;
   std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
+  std::string harnessTab;                 // avatar_chat | agent_chat | projects | coding | build
+  std::string soulPreset;                 // optional preset id override (e.g. velvet-vixen)
+  std::string witMode;                    // optional wit mode override (e.g. Dark Humor)
   std::string activeProjectName;
   std::string workspaceRoot;
   bool soulBanterEnabled = false;
@@ -107,6 +110,9 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.reasoningMode = safe_val<std::string>(j, "reasoningMode", "Fast");
   req.modelId = safe_val<std::string>(j, "modelId", "");
   req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
+  req.harnessTab = safe_val<std::string>(j, "harnessTab", "");
+  req.soulPreset = safe_val<std::string>(j, "soulPreset", "");
+  req.witMode = safe_val<std::string>(j, "witMode", "");
   req.activeProjectName = safe_val<std::string>(j, "activeProjectName", "");
   req.workspaceRoot = safe_val<std::string>(j, "workspaceRoot", "");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);

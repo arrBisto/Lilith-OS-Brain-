@@ -655,10 +655,14 @@ class DirectiveEngine {
       const uds::InferRequest& req,
       const std::string& soul_blend,
       const std::string& wit_style,
+      const std::string& user_mood,
+      const std::string& user_mood_cue,
       const std::string& inside_joke,
       const std::string& spoken_ack_mode,
       bool barge_in_interrupted,
       bool voice_avatar_mode,
+      bool avatar_unrestricted,
+      bool task_locked_in,
       bool banter_suppressed) const {
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
@@ -666,11 +670,16 @@ class DirectiveEngine {
         {"mode", req.mode},
         {"reasoning_mode", req.reasoningMode},
         {"swarm_mode", req.swarmMode},
+        {"harness_tab", req.harnessTab},
         {"active_project_name", req.activeProjectName},
         {"workspace_root", req.workspaceRoot},
-        {"banter", req.soulBanterEnabled && !banter_suppressed},
+        {"banter", (req.soulBanterEnabled || avatar_unrestricted) && !banter_suppressed && !task_locked_in},
+        {"avatar_unrestricted", avatar_unrestricted && !task_locked_in},
+        {"task_locked_in", task_locked_in},
         {"soul_blend", soul_blend},
         {"wit_style", wit_style},
+        {"user_mood", user_mood},
+        {"user_mood_cue", user_mood_cue},
         {"inside_joke", inside_joke},
         {"spoken_ack_mode", spoken_ack_mode},
         {"barge_in_interrupted", barge_in_interrupted},
@@ -695,12 +704,15 @@ class DirectiveEngine {
     static constexpr const char* kTemplate =
         "Identity: {{ bot_name }}\n"
         "{{ bot_prompt }}\n"
-        "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}\n"
+        "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}{% if harness_tab != "" %} | Tab={{ harness_tab }}{% endif %}\n"
         "{% if active_project_name != "" or workspace_root != "" %}Active-Project: {{ active_project_name }} | WorkspaceRoot: {{ workspace_root }}\n{% endif %}"
         "Soul={{ soul_blend }}\n"
         "Wit-Style={{ wit_style }}\n"
-        "{% if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & uncensored offline wit allowed)\n{% endif %}"
-        "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [sigh], [scoff].\n"
+        "{% if user_mood != "Neutral" %}User-Mood-Read={{ user_mood }} ({{ user_mood_cue }})\n{% endif %}"
+        "{% if task_locked_in %}Task-Lock-In: STRICT_ENGINEERING (Locked in on coding/build/project execution—zero small talk, zero NSFW/dirty banter, maximum technical precision).\n{% endif %}"
+        "{% if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\n"
+        "{% else if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & unfiltered offline wit allowed)\n{% endif %}"
+        "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [laugh], [sigh], [scoff], [groan], [gasp].\n"
         "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\n"
         "{% if spoken_ack_mode == "EXPLICIT_CASUAL" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\n"
         "{% else %}Memory-Ack: Capture implicit details silently—never say 'I saved that to memory'.\n{% endif %}{% endif %}"
@@ -759,6 +771,44 @@ void execute_infer_task(
 
   // Reuse resident SoulMatrixEngine + open LMDB env instead of reopening per turn
   auto soul = ResidentRuntime::instance().get_or_load_soul(req.activeBotName);
+  if (!req.soulPreset.empty()) {
+    soul->apply_preset(req.soulPreset);
+  }
+  if (!req.witMode.empty()) {
+    soul->set_wit_by_name(req.witMode);
+  }
+
+  const std::string lower_tab = to_lower_copy(req.harnessTab);
+  const std::string lower_prompt_scan = to_lower_copy(req.prompt);
+  const bool has_engineering_verb =
+      lower_prompt_scan.find("build ") != std::string::npos ||
+      lower_prompt_scan.find("compile") != std::string::npos ||
+      lower_prompt_scan.find("cmake") != std::string::npos ||
+      lower_prompt_scan.find("refactor") != std::string::npos ||
+      lower_prompt_scan.find("debug") != std::string::npos ||
+      lower_prompt_scan.find("fix bug") != std::string::npos ||
+      lower_prompt_scan.find("scaffold") != std::string::npos ||
+      lower_prompt_scan.find("script") != std::string::npos ||
+      lower_prompt_scan.find("godot") != std::string::npos ||
+      lower_prompt_scan.find("blender") != std::string::npos ||
+      lower_prompt_scan.find("git ") != std::string::npos;
+
+  const bool is_coding_or_build_task =
+      req.mode != "Standard" ||
+      lower_tab == "coding" ||
+      lower_tab == "projects" ||
+      lower_tab == "build" ||
+      is_image_gen_request(req) ||
+      is_blender_rig_request(req) ||
+      is_godot_cli_request(req) ||
+      (!req.workspaceRoot.empty() && has_engineering_verb);
+
+  const bool is_avatar_tab =
+      !is_coding_or_build_task &&
+      (lower_tab == "avatar_chat" ||
+       lower_tab == "avatar" ||
+       lower_tab == "avatar_tts" ||
+       (req.mode == "Standard" && req.reasoningMode == "Fast" && lower_tab.empty()));
 
   std::time_t now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm local_tm{};
@@ -782,14 +832,18 @@ void execute_infer_task(
     }).detach();
   }
 
-  const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
-  const bool voice_avatar_mode = (req.mode == "Standard" && req.reasoningMode == "Fast");
-  const std::string soul_blend = soul->format_inja_blend(req.soulBanterEnabled, banter_suppressed);
+  // Avatar TTS tab unlocks all 40 emotions & personalities; coding/build tabs lock in strictly on execution
+  const bool task_locked_in = is_coding_or_build_task;
+  const bool avatar_unrestricted = is_avatar_tab && !task_locked_in;
+  const bool banter_suppressed = task_locked_in || (!avatar_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
+  const bool effective_banter = avatar_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
+  const bool voice_avatar_mode = avatar_unrestricted || (req.mode == "Standard" && req.reasoningMode == "Fast" && !task_locked_in);
+  const std::string soul_blend = soul->format_inja_blend(effective_banter, banter_suppressed);
   const std::string inside_joke = soul->load_callback_hook_lmdb(req.activeBotName);
   const std::string spoken_ack_mode =
       user_mem.ackPolicy == memory::SpokenAckPolicy::ExplicitCasualAck ? "EXPLICIT_CASUAL" : "SILENT_CAPTURE";
 
-  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
+  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(effective_banter, banter_suppressed)));
 
   // Cross-turn SQLite long-term recall + C++ Maths/RE/Physics verification + Grimoire RAG injection
   uds::InferRequest enriched_req = req;
@@ -871,14 +925,21 @@ void execute_infer_task(
   }
 
   DirectiveEngine directives;
+  const std::string active_wit_cue = task_locked_in
+      ? "locked in on engineering execution — crisp, zero small talk, zero fluff"
+      : soul->wit_prompt_cue();
   const std::string system_prompt = directives.render_system_prompt(
       enriched_req,
       soul_blend,
-      soul->wit_prompt_cue(),
+      active_wit_cue,
+      soul->user_mood_label(),
+      soul->user_mood_cue(),
       inside_joke,
       spoken_ack_mode,
       soul->was_barge_in_interrupted(),
       voice_avatar_mode,
+      avatar_unrestricted,
+      task_locked_in,
       banter_suppressed);
   soul->clear_barge_in();
 
@@ -1160,7 +1221,7 @@ void execute_infer_task(
             (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
             " · threads=4 · prefix=" + prefix_file));
 
-    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed);
     std::string model_reply;
 
     llama_model* model = nullptr;

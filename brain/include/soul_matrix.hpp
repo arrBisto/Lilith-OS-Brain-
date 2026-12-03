@@ -53,6 +53,20 @@ enum class WitMode {
   PlayfulRoast,
   DryDeadpan,
   FlirtyTease,
+  DarkHumor,
+  DirtyInnuendo,
+  BluntProfanity,
+  ChaoticTease,
+  LockedIn,
+};
+
+enum class UserMood {
+  Neutral,
+  Happy,
+  Sad,
+  Joking,
+  Angry,
+  Flirty,
 };
 
 struct WitBias {
@@ -89,7 +103,11 @@ class SoulMatrixEngine {
   void apply_exponential_decay(float dt_minutes);
   void sync_elapsed_decay();
   void mirror_whisper_cadence(const WhisperProsodyFrame& stt);
-  void apply_topic_and_time_drift(const std::string& utterance, int local_hour);
+  UserMood apply_topic_and_time_drift(const std::string& utterance, int local_hour);
+
+  UserMood user_mood() const noexcept { return last_user_mood_; }
+  std::string user_mood_label() const;
+  std::string user_mood_cue() const;
 
   void register_barge_in();
   bool was_barge_in_interrupted() const noexcept { return barge_in_interrupted_; }
@@ -97,6 +115,7 @@ class SoulMatrixEngine {
 
   WitMode wit_mode() const noexcept { return wit_mode_; }
   void set_wit_mode(WitMode mode) noexcept { wit_mode_ = mode; }
+  void set_wit_by_name(std::string_view name) noexcept;
   std::string wit_label() const;
   std::string wit_prompt_cue() const;
 
@@ -124,12 +143,13 @@ class SoulMatrixEngine {
   AffectVector state_;
   std::chrono::steady_clock::time_point last_turn_tp_{std::chrono::steady_clock::now()};
   WitMode wit_mode_ = WitMode::DryDeadpan;
+  UserMood last_user_mood_ = UserMood::Neutral;
   bool barge_in_interrupted_ = false;
   float half_life_min_ = 25.0f;
   float mirror_gain_ = 0.65f;
 };
 
-inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
+inline constexpr std::array<EmotionCentroid, 40> kEmotionSpectrum = {{
     // Warm (6)
     {"happy", "Happy", false, {0.82f, 0.58f, 0.55f, 0.52f, 0.65f, 0.55f}, 1.04f, 1.02f, "bright, upbeat cadence"},
     {"euphoric", "Euphoric", false, {0.96f, 0.88f, 0.68f, 0.65f, 0.78f, 0.40f}, 1.08f, 1.07f, "energetic, celebratory"},
@@ -137,7 +157,7 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     {"tender", "Tender", false, {0.68f, 0.26f, 0.35f, 0.22f, 0.88f, 0.52f}, 0.96f, 0.92f, "gentle, unhurried breath"},
     {"proud", "Proud", false, {0.74f, 0.55f, 0.80f, 0.30f, 0.58f, 0.76f}, 1.01f, 0.98f, "assured, grounded tone"},
     {"serene", "Serene", false, {0.55f, 0.14f, 0.50f, 0.15f, 0.54f, 0.70f}, 0.97f, 0.91f, "calm, steady pacing"},
-    // Playful & Spicy (8)
+    // Playful & Spicy (13 — unlocked when Avatar Chat Tab is active)
     {"playful", "Playful", false, {0.75f, 0.68f, 0.56f, 0.92f, 0.62f, 0.45f}, 1.05f, 1.05f, "light, bouncy inflection"},
     {"flirty", "Flirty", true, {0.76f, 0.66f, 0.62f, 0.80f, 0.94f, 0.35f}, 1.02f, 0.96f, "warm, teasing lilt"},
     {"naughty", "Naughty", true, {0.58f, 0.80f, 0.82f, 0.96f, 0.82f, 0.30f}, 0.99f, 1.03f, "bold, mischievous smirk"},
@@ -146,6 +166,11 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     {"coy", "Coy", true, {0.56f, 0.48f, 0.32f, 0.74f, 0.85f, 0.38f}, 1.04f, 0.95f, "playful understatement"},
     {"sassy", "Sassy", true, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
     {"teasing", "Teasing", true, {0.64f, 0.62f, 0.68f, 0.88f, 0.72f, 0.48f}, 1.03f, 1.02f, "knowing amusement"},
+    {"amused", "Amused", true, {0.72f, 0.56f, 0.58f, 0.86f, 0.54f, 0.42f}, 1.04f, 1.03f, "warm, genuinely amused grin"},
+    {"smug", "Smug", true, {0.50f, 0.58f, 0.88f, 0.78f, 0.40f, 0.62f}, 0.98f, 0.98f, "knowing, slightly cocky smirk"},
+    {"sultry", "Sultry", true, {0.64f, 0.62f, 0.72f, 0.76f, 0.95f, 0.28f}, 0.94f, 0.91f, "low, unhurried seductive drawl"},
+    {"dirty_minded", "Dirty-Minded", true, {0.62f, 0.78f, 0.76f, 0.95f, 0.90f, 0.25f}, 0.97f, 0.97f, "bold, unfiltered adult innuendo"},
+    {"unhinged", "Unhinged", true, {0.36f, 0.94f, 0.84f, 0.96f, 0.42f, 0.24f}, 1.08f, 1.10f, "feral, chaotic off-the-rails energy"},
     // Analytical (6)
     {"focused", "Focused", false, {0.15f, 0.45f, 0.68f, 0.10f, 0.22f, 0.96f}, 0.99f, 1.02f, "crisp, zero-filler clarity"},
     {"curious", "Curious", false, {0.46f, 0.58f, 0.44f, 0.45f, 0.42f, 0.82f}, 1.04f, 1.01f, "inquisitive upward lift"},
@@ -160,13 +185,16 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     {"nostalgic", "Nostalgic", false, {0.12f, 0.26f, 0.34f, 0.22f, 0.66f, 0.44f}, 0.97f, 0.92f, "warm, bittersweet recall"},
     {"pensive", "Pensive", false, {-0.14f, 0.24f, 0.40f, 0.12f, 0.38f, 0.74f}, 0.96f, 0.93f, "measured contemplation"},
     {"apologetic", "Apologetic", false, {-0.34f, 0.42f, 0.16f, 0.08f, 0.62f, 0.60f}, 0.98f, 0.95f, "sincere, gentle accountability"},
-    // High-Arousal (6)
+    // High-Arousal (9)
     {"frustrated", "Frustrated", false, {-0.58f, 0.82f, 0.70f, 0.08f, 0.18f, 0.72f}, 0.98f, 1.08f, "clipped, urgent tempo"},
     {"anxious", "Anxious", false, {-0.52f, 0.84f, 0.18f, 0.06f, 0.36f, 0.56f}, 1.06f, 1.09f, "quickened, tense breathing"},
     {"skeptical", "Skeptical", false, {-0.18f, 0.48f, 0.74f, 0.24f, 0.16f, 0.86f}, 0.96f, 0.97f, "guarded, probing inflection"},
     {"protective", "Protective", false, {0.28f, 0.76f, 0.90f, 0.08f, 0.78f, 0.88f}, 0.95f, 1.02f, "steady, fierce resolve"},
     {"defiant", "Defiant", true, {-0.22f, 0.86f, 0.94f, 0.36f, 0.24f, 0.74f}, 0.97f, 1.06f, "unapologetic intensity"},
     {"startled", "Startled", false, {-0.16f, 0.92f, 0.24f, 0.18f, 0.30f, 0.48f}, 1.09f, 1.10f, "sudden sharp intake"},
+    {"gallows", "Gallows / Dark", true, {-0.28f, 0.52f, 0.78f, 0.82f, 0.30f, 0.58f}, 0.94f, 0.96f, "bleak, razor-dark comedic irony"},
+    {"annoyed", "Annoyed", true, {-0.48f, 0.74f, 0.76f, 0.34f, 0.20f, 0.66f}, 0.97f, 1.05f, "blunt, exasperated eye-roll"},
+    {"fierce", "Fierce", true, {0.10f, 0.90f, 0.95f, 0.42f, 0.48f, 0.82f}, 0.96f, 1.06f, "raw, ride-or-die intensity"},
 }};
 
 }  // namespace lilith::audio

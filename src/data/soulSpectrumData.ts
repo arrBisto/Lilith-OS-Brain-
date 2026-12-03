@@ -14,7 +14,14 @@ export type WitMode =
   | 'Dad Jokes'
   | 'Playful Roast'
   | 'Dry Deadpan'
-  | 'Flirty Tease';
+  | 'Flirty Tease'
+  | 'Dark Humor'
+  | 'Dirty Innuendo'
+  | 'Blunt Profanity'
+  | 'Chaotic Tease'
+  | 'Locked In';
+
+export type UserMood = 'Neutral' | 'Happy' | 'Sad' | 'Joking' | 'Angry' | 'Flirty';
 
 export interface EmotionCentroid {
   id: string;
@@ -46,6 +53,11 @@ export const WIT_MODES: Array<{ id: WitMode; pitchBias: number; tempoBias: numbe
   { id: 'Playful Roast', pitchBias: 1.02, tempoBias: 1.05, promptCue: 'light-hearted teasing and friendly jabs' },
   { id: 'Dry Deadpan', pitchBias: 0.93, tempoBias: 0.95, promptCue: 'flat, razor-dry observational wit' },
   { id: 'Flirty Tease', pitchBias: 1.01, tempoBias: 0.96, promptCue: 'warm, charming teasing banter' },
+  { id: 'Dark Humor', pitchBias: 0.95, tempoBias: 0.97, promptCue: 'unfiltered gallows humor, morbid irony & twisted jokes' },
+  { id: 'Dirty Innuendo', pitchBias: 0.98, tempoBias: 0.95, promptCue: 'adult flirting, double entendres, filthy puns & NSFW teasing' },
+  { id: 'Blunt Profanity', pitchBias: 1.01, tempoBias: 1.04, promptCue: 'casual swearing/cussing like a real foul-mouthed friend' },
+  { id: 'Chaotic Tease', pitchBias: 1.06, tempoBias: 1.08, promptCue: 'feral teasing, snappy roasts & unhinged puns' },
+  { id: 'Locked In', pitchBias: 0.99, tempoBias: 1.02, promptCue: 'locked in strictly on code, bugs, build & execution' },
 ];
 
 export const PERSONALITY_PRESETS: PersonalityPreset[] = [
@@ -92,12 +104,12 @@ export const PERSONALITY_PRESETS: PersonalityPreset[] = [
   {
     id: 'stoic-tactician',
     name: 'Stoic Tactician',
-    summary: 'Calm, low-filler, mission-locked execution for Red Team and systems work.',
+    summary: 'Calm, low-filler, mission-locked execution for coding, builds & systems work.',
     baseline: { valence: 0.10, arousal: 0.32, dominance: 0.74, playfulness: 0.12, affection: 0.20, focus: 0.94 },
     halfLifeMin: 15,
     mirrorGain: 0.30,
     defaultBanter: false,
-    defaultWit: 'None',
+    defaultWit: 'Locked In',
   },
   {
     id: 'unfiltered-rebel',
@@ -108,6 +120,46 @@ export const PERSONALITY_PRESETS: PersonalityPreset[] = [
     mirrorGain: 0.70,
     defaultBanter: true,
     defaultWit: 'Playful Roast',
+  },
+  {
+    id: 'gallows-jester',
+    name: 'Gallows Jester',
+    summary: 'Dark jokes, morbid irony, bleak sarcasm and sharp cussing without softening edges.',
+    baseline: { valence: 0.22, arousal: 0.60, dominance: 0.76, playfulness: 0.88, affection: 0.48, focus: 0.54 },
+    halfLifeMin: 32,
+    mirrorGain: 0.74,
+    defaultBanter: true,
+    defaultWit: 'Dark Humor',
+  },
+  {
+    id: 'velvet-vixen',
+    name: 'Velvet Vixen',
+    summary: 'Sultry, dirty-minded adult flirting, double entendres, filthy puns & NSFW teasing.',
+    baseline: { valence: 0.66, arousal: 0.66, dominance: 0.70, playfulness: 0.90, affection: 0.94, focus: 0.32 },
+    halfLifeMin: 38,
+    mirrorGain: 0.84,
+    defaultBanter: true,
+    defaultWit: 'Dirty Innuendo',
+  },
+  {
+    id: 'unfiltered-bestie',
+    name: 'Unfiltered Bestie',
+    summary: 'Swears casually, hypes your wins, backs you up when pissed, comforts when you are down.',
+    baseline: { valence: 0.48, arousal: 0.74, dominance: 0.80, playfulness: 0.88, affection: 0.78, focus: 0.48 },
+    halfLifeMin: 30,
+    mirrorGain: 0.82,
+    defaultBanter: true,
+    defaultWit: 'Blunt Profanity',
+  },
+  {
+    id: 'chaotic-gremlin',
+    name: 'Chaotic Gremlin',
+    summary: 'Feral teasing, unhinged puns, teasing chaos and high-voltage avatar energy.',
+    baseline: { valence: 0.54, arousal: 0.88, dominance: 0.76, playfulness: 0.96, affection: 0.60, focus: 0.30 },
+    halfLifeMin: 28,
+    mirrorGain: 0.78,
+    defaultBanter: true,
+    defaultWit: 'Chaotic Tease',
   },
 ];
 
@@ -127,6 +179,11 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'coy', label: 'Coy', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.56, arousal: 0.48, dominance: 0.32, playfulness: 0.74, affection: 0.85, focus: 0.38 }, pitchScale: 1.04, timeRatio: 0.95, cue: 'playful understatement' },
   { id: 'sassy', label: 'Sassy', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.42, arousal: 0.72, dominance: 0.85, playfulness: 0.84, affection: 0.44, focus: 0.58 }, pitchScale: 1.03, timeRatio: 1.07, cue: 'sharp, confident snap' },
   { id: 'teasing', label: 'Teasing', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.64, arousal: 0.62, dominance: 0.68, playfulness: 0.88, affection: 0.72, focus: 0.48 }, pitchScale: 1.03, timeRatio: 1.02, cue: 'knowing amusement' },
+  { id: 'amused', label: 'Amused', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.72, arousal: 0.56, dominance: 0.58, playfulness: 0.86, affection: 0.54, focus: 0.42 }, pitchScale: 1.04, timeRatio: 1.03, cue: 'warm, genuinely amused grin' },
+  { id: 'smug', label: 'Smug', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.50, arousal: 0.58, dominance: 0.88, playfulness: 0.78, affection: 0.40, focus: 0.62 }, pitchScale: 0.98, timeRatio: 0.98, cue: 'knowing, slightly cocky smirk' },
+  { id: 'sultry', label: 'Sultry', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.64, arousal: 0.62, dominance: 0.72, playfulness: 0.76, affection: 0.95, focus: 0.28 }, pitchScale: 0.94, timeRatio: 0.91, cue: 'low, unhurried seductive drawl' },
+  { id: 'dirty_minded', label: 'Dirty-Minded', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.62, arousal: 0.78, dominance: 0.76, playfulness: 0.95, affection: 0.90, focus: 0.25 }, pitchScale: 0.97, timeRatio: 0.97, cue: 'bold, unfiltered adult innuendo' },
+  { id: 'unhinged', label: 'Unhinged', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.36, arousal: 0.94, dominance: 0.84, playfulness: 0.96, affection: 0.42, focus: 0.24 }, pitchScale: 1.08, timeRatio: 1.10, cue: 'feral, chaotic off-the-rails energy' },
 
   { id: 'focused', label: 'Focused', family: 'Analytical', requiresBanter: false, vector: { valence: 0.15, arousal: 0.45, dominance: 0.68, playfulness: 0.10, affection: 0.22, focus: 0.96 }, pitchScale: 0.99, timeRatio: 1.02, cue: 'crisp, zero-filler clarity' },
   { id: 'curious', label: 'Curious', family: 'Analytical', requiresBanter: false, vector: { valence: 0.46, arousal: 0.58, dominance: 0.44, playfulness: 0.45, affection: 0.42, focus: 0.82 }, pitchScale: 1.04, timeRatio: 1.01, cue: 'inquisitive upward lift' },
@@ -148,7 +205,91 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'protective', label: 'Protective', family: 'High-Arousal', requiresBanter: false, vector: { valence: 0.28, arousal: 0.76, dominance: 0.90, playfulness: 0.08, affection: 0.78, focus: 0.88 }, pitchScale: 0.95, timeRatio: 1.02, cue: 'steady, fierce resolve' },
   { id: 'defiant', label: 'Defiant', family: 'High-Arousal', requiresBanter: true, vector: { valence: -0.22, arousal: 0.86, dominance: 0.94, playfulness: 0.36, affection: 0.24, focus: 0.74 }, pitchScale: 0.97, timeRatio: 1.06, cue: 'unapologetic intensity' },
   { id: 'startled', label: 'Startled', family: 'High-Arousal', requiresBanter: false, vector: { valence: -0.16, arousal: 0.92, dominance: 0.24, playfulness: 0.18, affection: 0.30, focus: 0.48 }, pitchScale: 1.09, timeRatio: 1.10, cue: 'sudden sharp intake' },
+  { id: 'gallows', label: 'Gallows / Dark', family: 'High-Arousal', requiresBanter: true, vector: { valence: -0.28, arousal: 0.52, dominance: 0.78, playfulness: 0.82, affection: 0.30, focus: 0.58 }, pitchScale: 0.94, timeRatio: 0.96, cue: 'bleak, razor-dark comedic irony' },
+  { id: 'annoyed', label: 'Annoyed', family: 'High-Arousal', requiresBanter: true, vector: { valence: -0.48, arousal: 0.74, dominance: 0.76, playfulness: 0.34, affection: 0.20, focus: 0.66 }, pitchScale: 0.97, timeRatio: 1.05, cue: 'blunt, exasperated eye-roll' },
+  { id: 'fierce', label: 'Fierce', family: 'High-Arousal', requiresBanter: true, vector: { valence: 0.10, arousal: 0.90, dominance: 0.95, playfulness: 0.42, affection: 0.48, focus: 0.82 }, pitchScale: 0.96, timeRatio: 1.06, cue: 'raw, ride-or-die intensity' },
 ];
+
+export function detectUserMoodAndShift(
+  utterance: string,
+  cur: AffectVector
+): { mood: UserMood; cue: string; nextState: AffectVector } {
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const clamp11 = (v: number) => Math.max(-1, Math.min(1, v));
+  const u = utterance.toLowerCase();
+  const hasAny = (words: string[]) => words.some((w) => u.includes(w));
+
+  if (hasAny(['pissed', 'angry', 'furious', 'fuck', 'shit', 'bullshit', 'annoyed', 'hate this', 'wtf', 'damn', 'ridiculous', 'mad as hell'])) {
+    return {
+      mood: 'Angry',
+      cue: 'user is pissed/frustrated—back them up directly without fake corporate apologies',
+      nextState: {
+        ...cur,
+        arousal: clamp01(cur.arousal + 0.24),
+        dominance: clamp01(cur.dominance + 0.16),
+        playfulness: clamp01(cur.playfulness - 0.18),
+        affection: clamp01(cur.affection + 0.10),
+      },
+    };
+  }
+  if (hasAny(['exhausted', 'rough day', 'rough shift', 'tired', 'stressed', 'sad', 'depressed', 'lonely', 'crying', 'heartbroken', 'feeling low', 'hurt'])) {
+    return {
+      mood: 'Sad',
+      cue: 'user sounds sad/worn down—drop jokes/roasts, show genuine empathy and warm comfort',
+      nextState: {
+        ...cur,
+        playfulness: clamp01(cur.playfulness - 0.34),
+        affection: clamp01(cur.affection + 0.26),
+        valence: clamp11(cur.valence - 0.16),
+        arousal: clamp01(cur.arousal - 0.12),
+        focus: clamp01(cur.focus + 0.08),
+      },
+    };
+  }
+  if (hasAny(['dirty', 'nsfw', 'sexy', 'flirt', 'naughty', 'horny', 'tease me', 'wink'])) {
+    return {
+      mood: 'Flirty',
+      cue: 'user is being flirty/spicy—lean into adult teasing, innuendo, and bold chemistry',
+      nextState: {
+        ...cur,
+        playfulness: clamp01(cur.playfulness + 0.28),
+        affection: clamp01(cur.affection + 0.24),
+        arousal: clamp01(cur.arousal + 0.16),
+        valence: clamp11(cur.valence + 0.14),
+      },
+    };
+  }
+  if (hasAny(['haha', 'lmao', 'lol', 'roast', 'joke', 'pun', 'dark joke', 'banter', 'tease', 'laugh'])) {
+    return {
+      mood: 'Joking',
+      cue: 'user is joking/playful—match their humor cleanly with banter, puns, or dark/dirty jokes',
+      nextState: {
+        ...cur,
+        playfulness: clamp01(cur.playfulness + 0.26),
+        valence: clamp11(cur.valence + 0.16),
+        arousal: clamp01(cur.arousal + 0.12),
+      },
+    };
+  }
+  if (hasAny(['happy', 'awesome', 'hyped', 'stoked', 'amazing', 'nailed it', "let's go", 'lets go', 'yay', 'excited', 'love it', 'feeling great'])) {
+    return {
+      mood: 'Happy',
+      cue: 'user sounds happy/hyped—match their high energy and celebrate with them',
+      nextState: {
+        ...cur,
+        valence: clamp11(cur.valence + 0.28),
+        arousal: clamp01(cur.arousal + 0.18),
+        playfulness: clamp01(cur.playfulness + 0.12),
+        affection: clamp01(cur.affection + 0.10),
+      },
+    };
+  }
+  return {
+    mood: 'Neutral',
+    cue: 'conversational baseline',
+    nextState: cur,
+  };
+}
 
 export interface BlendedEmotionMatch {
   emotion: EmotionCentroid;
@@ -235,7 +376,7 @@ export function humanizeAndChunkText(
   witMode: WitMode = 'None'
 ): HumanizedChunk[] {
   const primary = topMatches[0]?.emotion;
-  const witMeta = WIT_MODES.find((w) => w.id === witMode) ?? WIT_MODES[0];
+  const witMeta = WIT_MODES.find((w) => w.id === (failureSuppressed ? 'Locked In' : witMode)) ?? WIT_MODES[0];
   const basePitch = (topMatches.reduce((acc, m) => acc + m.emotion.pitchScale * m.weight, 0) || 1.0) * witMeta.pitchBias;
   const baseTempo = (topMatches.reduce((acc, m) => acc + m.emotion.timeRatio * m.weight, 0) || 1.0) * witMeta.tempoBias;
 
@@ -270,23 +411,34 @@ export function humanizeAndChunkText(
       if (/\[chuckle\]/i.test(text)) {
         audioStinger = 'chuckle.wav';
         text = text.replace(/\[chuckle\]\s*/gi, '');
+      } else if (/\[laugh\]/i.test(text)) {
+        audioStinger = 'laugh.wav';
+        text = text.replace(/\[laugh\]\s*/gi, '');
       } else if (/\[sigh\]/i.test(text)) {
         audioStinger = 'sigh.wav';
         text = text.replace(/\[sigh\]\s*/gi, '');
       } else if (/\[scoff\]/i.test(text)) {
         audioStinger = 'scoff.wav';
         text = text.replace(/\[scoff\]\s*/gi, '');
+      } else if (/\[groan\]/i.test(text)) {
+        audioStinger = 'groan.wav';
+        text = text.replace(/\[groan\]\s*/gi, '');
+      } else if (/\[gasp\]/i.test(text)) {
+        audioStinger = 'gasp.wav';
+        text = text.replace(/\[gasp\]\s*/gi, '');
       }
 
       if (!audioStinger && idx === 0 && banterEnabled && !failureSuppressed && primary) {
         if (primary.id === 'bashful' || primary.id === 'coy') {
           audioStinger = 'soft_breath.wav';
-        } else if (primary.id === 'flirty' || primary.id === 'naughty' || primary.id === 'playful') {
+        } else if (['flirty', 'naughty', 'playful', 'amused', 'dirty_minded', 'sultry'].includes(primary.id)) {
           audioStinger = 'chuckle.wav';
+        } else if (primary.id === 'gallows' || primary.id === 'annoyed') {
+          audioStinger = 'scoff.wav';
         }
       }
 
-      const hasComedicBeat = text.includes('—') || text.includes('...') || idx > 0 && witMode !== 'None';
+      const hasComedicBeat = text.includes('—') || text.includes('...') || (idx > 0 && witMode !== 'None' && !failureSuppressed);
       const prePauseMs = hasComedicBeat ? 280 : 40;
 
       chunks.push({

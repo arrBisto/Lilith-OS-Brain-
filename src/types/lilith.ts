@@ -33,6 +33,8 @@ export interface AttachmentItem {
   textSnippet: string;
 }
 
+export type HarnessTab = 'avatar_chat' | 'agent_chat' | 'coding' | 'projects' | 'build';
+
 export interface InferRequestPayload {
   type: 'INFER_REQUEST';
   requestId: string;
@@ -41,6 +43,9 @@ export interface InferRequestPayload {
   reasoningMode: ReasoningMode;
   modelId: string;
   swarmMode: SwarmMode;
+  harnessTab?: HarnessTab;
+  soulPreset?: string;
+  witMode?: string;
   activeProjectName?: string;
   workspaceRoot?: string;
   soulBanterEnabled: boolean;

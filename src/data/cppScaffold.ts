@@ -270,6 +270,9 @@ struct InferRequest {
   std::string reasoningMode = "Fast";     // Fast | Deep Think | Agentic
   std::string modelId;
   std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
+  std::string harnessTab;                 // avatar_chat | agent_chat | projects | coding | build
+  std::string soulPreset;                 // optional preset id override (e.g. velvet-vixen)
+  std::string witMode;                    // optional wit mode override (e.g. Dark Humor)
   std::string activeProjectName;
   std::string workspaceRoot;
   bool soulBanterEnabled = false;
@@ -338,6 +341,9 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.reasoningMode = safe_val<std::string>(j, "reasoningMode", "Fast");
   req.modelId = safe_val<std::string>(j, "modelId", "");
   req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
+  req.harnessTab = safe_val<std::string>(j, "harnessTab", "");
+  req.soulPreset = safe_val<std::string>(j, "soulPreset", "");
+  req.witMode = safe_val<std::string>(j, "witMode", "");
   req.activeProjectName = safe_val<std::string>(j, "activeProjectName", "");
   req.workspaceRoot = safe_val<std::string>(j, "workspaceRoot", "");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
@@ -887,6 +893,20 @@ enum class WitMode {
   PlayfulRoast,
   DryDeadpan,
   FlirtyTease,
+  DarkHumor,
+  DirtyInnuendo,
+  BluntProfanity,
+  ChaoticTease,
+  LockedIn,
+};
+
+enum class UserMood {
+  Neutral,
+  Happy,
+  Sad,
+  Joking,
+  Angry,
+  Flirty,
 };
 
 struct WitBias {
@@ -923,7 +943,11 @@ class SoulMatrixEngine {
   void apply_exponential_decay(float dt_minutes);
   void sync_elapsed_decay();
   void mirror_whisper_cadence(const WhisperProsodyFrame& stt);
-  void apply_topic_and_time_drift(const std::string& utterance, int local_hour);
+  UserMood apply_topic_and_time_drift(const std::string& utterance, int local_hour);
+
+  UserMood user_mood() const noexcept { return last_user_mood_; }
+  std::string user_mood_label() const;
+  std::string user_mood_cue() const;
 
   void register_barge_in();
   bool was_barge_in_interrupted() const noexcept { return barge_in_interrupted_; }
@@ -931,6 +955,7 @@ class SoulMatrixEngine {
 
   WitMode wit_mode() const noexcept { return wit_mode_; }
   void set_wit_mode(WitMode mode) noexcept { wit_mode_ = mode; }
+  void set_wit_by_name(std::string_view name) noexcept;
   std::string wit_label() const;
   std::string wit_prompt_cue() const;
 
@@ -958,12 +983,13 @@ class SoulMatrixEngine {
   AffectVector state_;
   std::chrono::steady_clock::time_point last_turn_tp_{std::chrono::steady_clock::now()};
   WitMode wit_mode_ = WitMode::DryDeadpan;
+  UserMood last_user_mood_ = UserMood::Neutral;
   bool barge_in_interrupted_ = false;
   float half_life_min_ = 25.0f;
   float mirror_gain_ = 0.65f;
 };
 
-inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
+inline constexpr std::array<EmotionCentroid, 40> kEmotionSpectrum = {{
     // Warm (6)
     {"happy", "Happy", false, {0.82f, 0.58f, 0.55f, 0.52f, 0.65f, 0.55f}, 1.04f, 1.02f, "bright, upbeat cadence"},
     {"euphoric", "Euphoric", false, {0.96f, 0.88f, 0.68f, 0.65f, 0.78f, 0.40f}, 1.08f, 1.07f, "energetic, celebratory"},
@@ -971,7 +997,7 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     {"tender", "Tender", false, {0.68f, 0.26f, 0.35f, 0.22f, 0.88f, 0.52f}, 0.96f, 0.92f, "gentle, unhurried breath"},
     {"proud", "Proud", false, {0.74f, 0.55f, 0.80f, 0.30f, 0.58f, 0.76f}, 1.01f, 0.98f, "assured, grounded tone"},
     {"serene", "Serene", false, {0.55f, 0.14f, 0.50f, 0.15f, 0.54f, 0.70f}, 0.97f, 0.91f, "calm, steady pacing"},
-    // Playful & Spicy (8)
+    // Playful & Spicy (13 — unlocked when Avatar Chat Tab is active)
     {"playful", "Playful", false, {0.75f, 0.68f, 0.56f, 0.92f, 0.62f, 0.45f}, 1.05f, 1.05f, "light, bouncy inflection"},
     {"flirty", "Flirty", true, {0.76f, 0.66f, 0.62f, 0.80f, 0.94f, 0.35f}, 1.02f, 0.96f, "warm, teasing lilt"},
     {"naughty", "Naughty", true, {0.58f, 0.80f, 0.82f, 0.96f, 0.82f, 0.30f}, 0.99f, 1.03f, "bold, mischievous smirk"},
@@ -980,6 +1006,11 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     {"coy", "Coy", true, {0.56f, 0.48f, 0.32f, 0.74f, 0.85f, 0.38f}, 1.04f, 0.95f, "playful understatement"},
     {"sassy", "Sassy", true, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
     {"teasing", "Teasing", true, {0.64f, 0.62f, 0.68f, 0.88f, 0.72f, 0.48f}, 1.03f, 1.02f, "knowing amusement"},
+    {"amused", "Amused", true, {0.72f, 0.56f, 0.58f, 0.86f, 0.54f, 0.42f}, 1.04f, 1.03f, "warm, genuinely amused grin"},
+    {"smug", "Smug", true, {0.50f, 0.58f, 0.88f, 0.78f, 0.40f, 0.62f}, 0.98f, 0.98f, "knowing, slightly cocky smirk"},
+    {"sultry", "Sultry", true, {0.64f, 0.62f, 0.72f, 0.76f, 0.95f, 0.28f}, 0.94f, 0.91f, "low, unhurried seductive drawl"},
+    {"dirty_minded", "Dirty-Minded", true, {0.62f, 0.78f, 0.76f, 0.95f, 0.90f, 0.25f}, 0.97f, 0.97f, "bold, unfiltered adult innuendo"},
+    {"unhinged", "Unhinged", true, {0.36f, 0.94f, 0.84f, 0.96f, 0.42f, 0.24f}, 1.08f, 1.10f, "feral, chaotic off-the-rails energy"},
     // Analytical (6)
     {"focused", "Focused", false, {0.15f, 0.45f, 0.68f, 0.10f, 0.22f, 0.96f}, 0.99f, 1.02f, "crisp, zero-filler clarity"},
     {"curious", "Curious", false, {0.46f, 0.58f, 0.44f, 0.45f, 0.42f, 0.82f}, 1.04f, 1.01f, "inquisitive upward lift"},
@@ -994,13 +1025,16 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     {"nostalgic", "Nostalgic", false, {0.12f, 0.26f, 0.34f, 0.22f, 0.66f, 0.44f}, 0.97f, 0.92f, "warm, bittersweet recall"},
     {"pensive", "Pensive", false, {-0.14f, 0.24f, 0.40f, 0.12f, 0.38f, 0.74f}, 0.96f, 0.93f, "measured contemplation"},
     {"apologetic", "Apologetic", false, {-0.34f, 0.42f, 0.16f, 0.08f, 0.62f, 0.60f}, 0.98f, 0.95f, "sincere, gentle accountability"},
-    // High-Arousal (6)
+    // High-Arousal (9)
     {"frustrated", "Frustrated", false, {-0.58f, 0.82f, 0.70f, 0.08f, 0.18f, 0.72f}, 0.98f, 1.08f, "clipped, urgent tempo"},
     {"anxious", "Anxious", false, {-0.52f, 0.84f, 0.18f, 0.06f, 0.36f, 0.56f}, 1.06f, 1.09f, "quickened, tense breathing"},
     {"skeptical", "Skeptical", false, {-0.18f, 0.48f, 0.74f, 0.24f, 0.16f, 0.86f}, 0.96f, 0.97f, "guarded, probing inflection"},
     {"protective", "Protective", false, {0.28f, 0.76f, 0.90f, 0.08f, 0.78f, 0.88f}, 0.95f, 1.02f, "steady, fierce resolve"},
     {"defiant", "Defiant", true, {-0.22f, 0.86f, 0.94f, 0.36f, 0.24f, 0.74f}, 0.97f, 1.06f, "unapologetic intensity"},
     {"startled", "Startled", false, {-0.16f, 0.92f, 0.24f, 0.18f, 0.30f, 0.48f}, 1.09f, 1.10f, "sudden sharp intake"},
+    {"gallows", "Gallows / Dark", true, {-0.28f, 0.52f, 0.78f, 0.82f, 0.30f, 0.58f}, 0.94f, 0.96f, "bleak, razor-dark comedic irony"},
+    {"annoyed", "Annoyed", true, {-0.48f, 0.74f, 0.76f, 0.34f, 0.20f, 0.66f}, 0.97f, 1.05f, "blunt, exasperated eye-roll"},
+    {"fierce", "Fierce", true, {0.10f, 0.90f, 0.95f, 0.42f, 0.48f, 0.82f}, 0.96f, 1.06f, "raw, ride-or-die intensity"},
 }};
 
 }  // namespace lilith::audio
@@ -2086,10 +2120,14 @@ class DirectiveEngine {
       const uds::InferRequest& req,
       const std::string& soul_blend,
       const std::string& wit_style,
+      const std::string& user_mood,
+      const std::string& user_mood_cue,
       const std::string& inside_joke,
       const std::string& spoken_ack_mode,
       bool barge_in_interrupted,
       bool voice_avatar_mode,
+      bool avatar_unrestricted,
+      bool task_locked_in,
       bool banter_suppressed) const {
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
@@ -2097,11 +2135,16 @@ class DirectiveEngine {
         {"mode", req.mode},
         {"reasoning_mode", req.reasoningMode},
         {"swarm_mode", req.swarmMode},
+        {"harness_tab", req.harnessTab},
         {"active_project_name", req.activeProjectName},
         {"workspace_root", req.workspaceRoot},
-        {"banter", req.soulBanterEnabled && !banter_suppressed},
+        {"banter", (req.soulBanterEnabled || avatar_unrestricted) && !banter_suppressed && !task_locked_in},
+        {"avatar_unrestricted", avatar_unrestricted && !task_locked_in},
+        {"task_locked_in", task_locked_in},
         {"soul_blend", soul_blend},
         {"wit_style", wit_style},
+        {"user_mood", user_mood},
+        {"user_mood_cue", user_mood_cue},
         {"inside_joke", inside_joke},
         {"spoken_ack_mode", spoken_ack_mode},
         {"barge_in_interrupted", barge_in_interrupted},
@@ -2126,12 +2169,15 @@ class DirectiveEngine {
     static constexpr const char* kTemplate =
         "Identity: {{ bot_name }}\\n"
         "{{ bot_prompt }}\\n"
-        "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}\\n"
+        "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}{% if harness_tab != \"\" %} | Tab={{ harness_tab }}{% endif %}\\n"
         "{% if active_project_name != \"\" or workspace_root != \"\" %}Active-Project: {{ active_project_name }} | WorkspaceRoot: {{ workspace_root }}\\n{% endif %}"
         "Soul={{ soul_blend }}\\n"
         "Wit-Style={{ wit_style }}\\n"
-        "{% if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & uncensored offline wit allowed)\\n{% endif %}"
-        "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [sigh], [scoff].\\n"
+        "{% if user_mood != \"Neutral\" %}User-Mood-Read={{ user_mood }} ({{ user_mood_cue }})\\n{% endif %}"
+        "{% if task_locked_in %}Task-Lock-In: STRICT_ENGINEERING (Locked in on coding/build/project execution—zero small talk, zero NSFW/dirty banter, maximum technical precision).\\n{% endif %}"
+        "{% if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\\n"
+        "{% else if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & unfiltered offline wit allowed)\\n{% endif %}"
+        "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [laugh], [sigh], [scoff], [groan], [gasp].\\n"
         "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\\n"
         "{% if spoken_ack_mode == \"EXPLICIT_CASUAL\" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\\n"
         "{% else %}Memory-Ack: Capture implicit details silently—never say 'I saved that to memory'.\\n{% endif %}{% endif %}"
@@ -2190,6 +2236,44 @@ void execute_infer_task(
 
   // Reuse resident SoulMatrixEngine + open LMDB env instead of reopening per turn
   auto soul = ResidentRuntime::instance().get_or_load_soul(req.activeBotName);
+  if (!req.soulPreset.empty()) {
+    soul->apply_preset(req.soulPreset);
+  }
+  if (!req.witMode.empty()) {
+    soul->set_wit_by_name(req.witMode);
+  }
+
+  const std::string lower_tab = to_lower_copy(req.harnessTab);
+  const std::string lower_prompt_scan = to_lower_copy(req.prompt);
+  const bool has_engineering_verb =
+      lower_prompt_scan.find("build ") != std::string::npos ||
+      lower_prompt_scan.find("compile") != std::string::npos ||
+      lower_prompt_scan.find("cmake") != std::string::npos ||
+      lower_prompt_scan.find("refactor") != std::string::npos ||
+      lower_prompt_scan.find("debug") != std::string::npos ||
+      lower_prompt_scan.find("fix bug") != std::string::npos ||
+      lower_prompt_scan.find("scaffold") != std::string::npos ||
+      lower_prompt_scan.find("script") != std::string::npos ||
+      lower_prompt_scan.find("godot") != std::string::npos ||
+      lower_prompt_scan.find("blender") != std::string::npos ||
+      lower_prompt_scan.find("git ") != std::string::npos;
+
+  const bool is_coding_or_build_task =
+      req.mode != "Standard" ||
+      lower_tab == "coding" ||
+      lower_tab == "projects" ||
+      lower_tab == "build" ||
+      is_image_gen_request(req) ||
+      is_blender_rig_request(req) ||
+      is_godot_cli_request(req) ||
+      (!req.workspaceRoot.empty() && has_engineering_verb);
+
+  const bool is_avatar_tab =
+      !is_coding_or_build_task &&
+      (lower_tab == "avatar_chat" ||
+       lower_tab == "avatar" ||
+       lower_tab == "avatar_tts" ||
+       (req.mode == "Standard" && req.reasoningMode == "Fast" && lower_tab.empty()));
 
   std::time_t now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm local_tm{};
@@ -2213,14 +2297,18 @@ void execute_infer_task(
     }).detach();
   }
 
-  const bool banter_suppressed = req.thermalThrottled || !req.gotchas.empty();
-  const bool voice_avatar_mode = (req.mode == "Standard" && req.reasoningMode == "Fast");
-  const std::string soul_blend = soul->format_inja_blend(req.soulBanterEnabled, banter_suppressed);
+  // Avatar TTS tab unlocks all 40 emotions & personalities; coding/build tabs lock in strictly on execution
+  const bool task_locked_in = is_coding_or_build_task;
+  const bool avatar_unrestricted = is_avatar_tab && !task_locked_in;
+  const bool banter_suppressed = task_locked_in || (!avatar_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
+  const bool effective_banter = avatar_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
+  const bool voice_avatar_mode = avatar_unrestricted || (req.mode == "Standard" && req.reasoningMode == "Fast" && !task_locked_in);
+  const std::string soul_blend = soul->format_inja_blend(effective_banter, banter_suppressed);
   const std::string inside_joke = soul->load_callback_hook_lmdb(req.activeBotName);
   const std::string spoken_ack_mode =
       user_mem.ackPolicy == memory::SpokenAckPolicy::ExplicitCasualAck ? "EXPLICIT_CASUAL" : "SILENT_CAPTURE";
 
-  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(req.soulBanterEnabled, banter_suppressed)));
+  emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(effective_banter, banter_suppressed)));
 
   // Cross-turn SQLite long-term recall + C++ Maths/RE/Physics verification + Grimoire RAG injection
   uds::InferRequest enriched_req = req;
@@ -2302,14 +2390,21 @@ void execute_infer_task(
   }
 
   DirectiveEngine directives;
+  const std::string active_wit_cue = task_locked_in
+      ? "locked in on engineering execution — crisp, zero small talk, zero fluff"
+      : soul->wit_prompt_cue();
   const std::string system_prompt = directives.render_system_prompt(
       enriched_req,
       soul_blend,
-      soul->wit_prompt_cue(),
+      active_wit_cue,
+      soul->user_mood_label(),
+      soul->user_mood_cue(),
       inside_joke,
       spoken_ack_mode,
       soul->was_barge_in_interrupted(),
       voice_avatar_mode,
+      avatar_unrestricted,
+      task_locked_in,
       banter_suppressed);
   soul->clear_barge_in();
 
@@ -2591,7 +2686,7 @@ void execute_infer_task(
             (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
             " · threads=4 · prefix=" + prefix_file));
 
-    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, req.soulBanterEnabled, banter_suppressed);
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed);
     std::string model_reply;
 
     llama_model* model = nullptr;
@@ -5122,7 +5217,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     path: 'src/audio_soul.cpp',
     language: 'cpp',
     subsystem: '05 · Audio, Personality & Full-Spectrum Soul Matrix',
-    summary: 'Implements 6D Affect Space, 32-emotion blending, exponential half-life decay, Whisper STT cadence mirroring, LMDB rapport memory, syntax-aware humanization, and per-clause Rubber Band TTS chunking.',
+    summary: 'Implements 6D Affect Space, 40-emotion blending, exponential half-life decay, Whisper & user-mood mirroring, LMDB rapport memory, syntax-aware humanization, and per-clause Rubber Band TTS chunking.',
     content: `#include "mmap_table.hpp"
 #include "soul_matrix.hpp"
 
@@ -5130,6 +5225,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
 #include <rubberband/RubberBandStretcher.h>
 #include <oboe/Oboe.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <initializer_list>
@@ -5142,6 +5238,12 @@ namespace lilith::audio {
 namespace {
 float clamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
 float clamp11(float v) { return std::clamp(v, -1.0f, 1.0f); }
+
+std::string to_lower_copy(std::string_view s) {
+  std::string out(s);
+  for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return out;
+}
 }  // namespace
 
 SoulMatrixEngine::SoulMatrixEngine(std::string lmdb_env_dir) : lmdb_dir_(std::move(lmdb_env_dir)) {
@@ -5173,16 +5275,21 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
     float mirrorGain;
     WitMode defaultWit;
   };
-  static constexpr std::array<PresetEntry, 6> kPresets = {{
+  static constexpr std::array<PresetEntry, 10> kPresets = {{
       {"balanced-companion", "Balanced Companion", {0.45f, 0.42f, 0.52f, 0.45f, 0.55f, 0.72f}, 25.0f, 0.65f, WitMode::DryDeadpan},
       {"playful-muse", "Playful Muse", {0.72f, 0.64f, 0.58f, 0.85f, 0.82f, 0.45f}, 35.0f, 0.82f, WitMode::FlirtyTease},
       {"shy-devotee", "Bashful Devotee", {0.52f, 0.38f, 0.22f, 0.42f, 0.84f, 0.58f}, 40.0f, 0.75f, WitMode::Puns},
       {"wry-strategist", "Wry Strategist", {0.18f, 0.48f, 0.78f, 0.56f, 0.28f, 0.88f}, 20.0f, 0.45f, WitMode::Sarcastic},
-      {"stoic-tactician", "Stoic Tactician", {0.10f, 0.32f, 0.74f, 0.12f, 0.20f, 0.94f}, 15.0f, 0.30f, WitMode::None},
+      {"stoic-tactician", "Stoic Tactician", {0.10f, 0.32f, 0.74f, 0.12f, 0.20f, 0.94f}, 15.0f, 0.30f, WitMode::LockedIn},
       {"unfiltered-rebel", "Unfiltered Rebel", {0.35f, 0.78f, 0.86f, 0.90f, 0.68f, 0.50f}, 30.0f, 0.70f, WitMode::PlayfulRoast},
+      {"gallows-jester", "Gallows Jester", {0.22f, 0.60f, 0.76f, 0.88f, 0.48f, 0.54f}, 32.0f, 0.74f, WitMode::DarkHumor},
+      {"velvet-vixen", "Velvet Vixen", {0.66f, 0.66f, 0.70f, 0.90f, 0.94f, 0.32f}, 38.0f, 0.84f, WitMode::DirtyInnuendo},
+      {"unfiltered-bestie", "Unfiltered Bestie", {0.48f, 0.74f, 0.80f, 0.88f, 0.78f, 0.48f}, 30.0f, 0.82f, WitMode::BluntProfanity},
+      {"chaotic-gremlin", "Chaotic Gremlin", {0.54f, 0.88f, 0.76f, 0.96f, 0.60f, 0.30f}, 28.0f, 0.78f, WitMode::ChaoticTease},
   }};
+  const std::string lower_id = to_lower_copy(preset_id);
   for (const auto& p : kPresets) {
-    if (p.id == preset_id) {
+    if (p.id == lower_id || to_lower_copy(p.name) == lower_id) {
       baseline_ = p.baseline;
       state_ = p.baseline;
       half_life_min_ = p.halfLifeMin;
@@ -5194,7 +5301,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
 }
 
 namespace {
-constexpr std::array<WitBias, 7> kWitBiases = {{
+constexpr std::array<WitBias, 12> kWitBiases = {{
     {WitMode::None, "None", 1.00f, 1.00f, "direct, natural tone"},
     {WitMode::Sarcastic, "Sarcastic", 0.94f, 0.97f, "dry sarcasm with deadpan understatement"},
     {WitMode::Puns, "Puns", 1.05f, 1.03f, "clever wordplay and quick puns"},
@@ -5202,6 +5309,11 @@ constexpr std::array<WitBias, 7> kWitBiases = {{
     {WitMode::PlayfulRoast, "Playful Roast", 1.02f, 1.05f, "light-hearted teasing and friendly jabs"},
     {WitMode::DryDeadpan, "Dry Deadpan", 0.93f, 0.95f, "flat, razor-dry observational wit"},
     {WitMode::FlirtyTease, "Flirty Tease", 1.01f, 0.96f, "warm, charming teasing banter"},
+    {WitMode::DarkHumor, "Dark Humor", 0.95f, 0.97f, "unfiltered gallows humor, morbid irony & twisted jokes"},
+    {WitMode::DirtyInnuendo, "Dirty Innuendo", 0.98f, 0.95f, "adult flirting, double entendres, filthy puns & NSFW teasing"},
+    {WitMode::BluntProfanity, "Blunt Profanity", 1.01f, 1.04f, "casual swearing/cussing like a real foul-mouthed friend"},
+    {WitMode::ChaoticTease, "Chaotic Tease", 1.06f, 1.08f, "feral teasing, snappy roasts & unhinged puns"},
+    {WitMode::LockedIn, "Locked In", 0.99f, 1.02f, "locked in strictly on code, bugs, build & execution"},
 }};
 
 const WitBias& lookup_wit(WitMode m) {
@@ -5212,8 +5324,48 @@ const WitBias& lookup_wit(WitMode m) {
 }
 }  // namespace
 
+void SoulMatrixEngine::set_wit_by_name(std::string_view name) noexcept {
+  const std::string lower = to_lower_copy(name);
+  for (const auto& w : kWitBiases) {
+    if (to_lower_copy(w.label) == lower) {
+      wit_mode_ = w.mode;
+      return;
+    }
+  }
+}
+
 std::string SoulMatrixEngine::wit_label() const { return lookup_wit(wit_mode_).label; }
 std::string SoulMatrixEngine::wit_prompt_cue() const { return lookup_wit(wit_mode_).promptCue; }
+
+std::string SoulMatrixEngine::user_mood_label() const {
+  switch (last_user_mood_) {
+    case UserMood::Happy: return "Happy";
+    case UserMood::Sad: return "Sad";
+    case UserMood::Joking: return "Joking";
+    case UserMood::Angry: return "Angry";
+    case UserMood::Flirty: return "Flirty";
+    case UserMood::Neutral:
+    default: return "Neutral";
+  }
+}
+
+std::string SoulMatrixEngine::user_mood_cue() const {
+  switch (last_user_mood_) {
+    case UserMood::Happy:
+      return "user sounds happy/hyped—match their high energy and celebrate with them";
+    case UserMood::Sad:
+      return "user sounds sad/worn down—drop jokes/roasts, show genuine empathy and warm comfort";
+    case UserMood::Joking:
+      return "user is joking/playful—match their humor cleanly with banter, puns, or dark/dirty jokes";
+    case UserMood::Angry:
+      return "user is pissed/frustrated—back them up directly without fake corporate apologies";
+    case UserMood::Flirty:
+      return "user is being flirty/spicy—lean into adult teasing, innuendo, and bold chemistry";
+    case UserMood::Neutral:
+    default:
+      return "conversational baseline";
+  }
+}
 
 void SoulMatrixEngine::apply_exponential_decay(float dt_minutes) {
   if (dt_minutes <= 0.0f) return;
@@ -5247,7 +5399,7 @@ void SoulMatrixEngine::mirror_whisper_cadence(const WhisperProsodyFrame& stt) {
   }
 }
 
-void SoulMatrixEngine::apply_topic_and_time_drift(const std::string& utterance, int local_hour) {
+UserMood SoulMatrixEngine::apply_topic_and_time_drift(const std::string& utterance, int local_hour) {
   sync_elapsed_decay();
 
   // Late-night softening (22:00..04:59): lowers hyper arousal and raises tender affection
@@ -5255,20 +5407,49 @@ void SoulMatrixEngine::apply_topic_and_time_drift(const std::string& utterance, 
     state_.arousal = clamp01(state_.arousal - 0.14f);
     state_.affection = clamp01(state_.affection + 0.12f);
   }
-  const auto has_any = [&utterance](std::initializer_list<const char*> words) {
+
+  const std::string lower_u = to_lower_copy(utterance);
+  const auto has_any = [&lower_u](std::initializer_list<const char*> words) {
     for (const char* w : words) {
-      if (utterance.find(w) != std::string::npos) return true;
+      if (lower_u.find(w) != std::string::npos) return true;
     }
     return false;
   };
-  if (has_any({"exhausted", "rough day", "rough shift", "tired", "stressed", "sad"})) {
-    state_.playfulness = clamp01(state_.playfulness - 0.28f);
-    state_.affection = clamp01(state_.affection + 0.20f);
-    state_.focus = clamp01(state_.focus + 0.10f);
-  } else if (has_any({"roast", "joke", "pun", "banter", "tease", "laugh"})) {
-    state_.playfulness = clamp01(state_.playfulness + 0.22f);
-    state_.valence = clamp11(state_.valence + 0.15f);
+
+  if (has_any({"pissed", "angry", "furious", "fuck", "shit", "bullshit", "annoyed", "hate this", "wtf", "damn", "ridiculous", "mad as hell"})) {
+    last_user_mood_ = UserMood::Angry;
+    state_.arousal = clamp01(state_.arousal + 0.24f);
+    state_.dominance = clamp01(state_.dominance + 0.16f);
+    state_.playfulness = clamp01(state_.playfulness - 0.18f);
+    state_.affection = clamp01(state_.affection + 0.10f);
+  } else if (has_any({"exhausted", "rough day", "rough shift", "tired", "stressed", "sad", "depressed", "lonely", "crying", "heartbroken", "feeling low", "hurt"})) {
+    last_user_mood_ = UserMood::Sad;
+    state_.playfulness = clamp01(state_.playfulness - 0.34f);
+    state_.affection = clamp01(state_.affection + 0.26f);
+    state_.valence = clamp11(state_.valence - 0.16f);
+    state_.arousal = clamp01(state_.arousal - 0.12f);
+    state_.focus = clamp01(state_.focus + 0.08f);
+  } else if (has_any({"dirty", "nsfw", "sexy", "flirt", "naughty", "horny", "tease me", "wink"})) {
+    last_user_mood_ = UserMood::Flirty;
+    state_.playfulness = clamp01(state_.playfulness + 0.28f);
+    state_.affection = clamp01(state_.affection + 0.24f);
+    state_.arousal = clamp01(state_.arousal + 0.16f);
+    state_.valence = clamp11(state_.valence + 0.14f);
+  } else if (has_any({"haha", "lmao", "lol", "roast", "joke", "pun", "dark joke", "banter", "tease", "laugh"})) {
+    last_user_mood_ = UserMood::Joking;
+    state_.playfulness = clamp01(state_.playfulness + 0.26f);
+    state_.valence = clamp11(state_.valence + 0.16f);
+    state_.arousal = clamp01(state_.arousal + 0.12f);
+  } else if (has_any({"happy", "awesome", "hyped", "stoked", "amazing", "nailed it", "let's go", "lets go", "yay", "excited", "love it", "feeling great"})) {
+    last_user_mood_ = UserMood::Happy;
+    state_.valence = clamp11(state_.valence + 0.28f);
+    state_.arousal = clamp01(state_.arousal + 0.18f);
+    state_.playfulness = clamp01(state_.playfulness + 0.12f);
+    state_.affection = clamp01(state_.affection + 0.10f);
+  } else {
+    last_user_mood_ = UserMood::Neutral;
   }
+  return last_user_mood_;
 }
 
 void SoulMatrixEngine::register_barge_in() {
@@ -5283,9 +5464,9 @@ std::vector<BlendedEmotion> SoulMatrixEngine::top_k_blend(
     size_t k) const {
   AffectVector eff = state_;
   if (failure_suppressed) {
-    eff.playfulness = std::min(eff.playfulness, 0.15f);
-    eff.affection = std::min(eff.affection, 0.35f);
-    eff.focus = std::max(eff.focus, 0.88f);
+    eff.playfulness = std::min(eff.playfulness, 0.12f);
+    eff.affection = std::min(eff.affection, 0.30f);
+    eff.focus = std::max(eff.focus, 0.92f);
   }
   const bool allow_spicy = banter_enabled && !failure_suppressed;
 
@@ -5346,6 +5527,7 @@ std::string SoulMatrixEngine::format_avatar_state_json(bool banter_enabled, bool
      << "\\"layout\\":\\"form\\","
      << "\\"fields\\":["
      << "{\\"id\\":\\"primaryMood\\",\\"type\\":\\"text\\",\\"label\\":\\"Live Expression\\",\\"value\\":\\"" << primary << "\\"},"
+     << "{\\"id\\":\\"userMood\\",\\"type\\":\\"text\\",\\"label\\":\\"Detected User Mood\\",\\"value\\":\\"" << user_mood_label() << "\\"},"
      << "{\\"id\\":\\"witMode\\",\\"type\\":\\"text\\",\\"label\\":\\"Active Wit Mode\\",\\"value\\":\\"" << wit_label() << "\\"},"
      << "{\\"id\\":\\"bargeIn\\",\\"type\\":\\"toggle\\",\\"label\\":\\"Barge-In Cutover\\",\\"value\\":" << (barge_in_interrupted_ ? "true" : "false") << "}"
      << "]"
@@ -5358,7 +5540,7 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
     bool banter_enabled,
     bool failure_suppressed) const {
   auto top = top_k_blend(banter_enabled, failure_suppressed, 3);
-  const auto& wit = lookup_wit(wit_mode_);
+  const auto& wit = lookup_wit(failure_suppressed ? WitMode::LockedIn : wit_mode_);
   float pitch = 1.0f;
   float tempo = 1.0f;
   std::string primary_id = "neutral";
@@ -5405,13 +5587,18 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
           }
         };
         strip_cue("[chuckle]", "chuckle.wav");
+        strip_cue("[laugh]", "laugh.wav");
         strip_cue("[sigh]", "sigh.wav");
         strip_cue("[scoff]", "scoff.wav");
+        strip_cue("[groan]", "groan.wav");
+        strip_cue("[gasp]", "gasp.wav");
         if (stinger.empty() && clause_idx == 0 && banter_enabled && !failure_suppressed) {
           if (primary_id == "bashful" || primary_id == "coy") stinger = "soft_breath.wav";
-          else if (primary_id == "flirty" || primary_id == "naughty" || primary_id == "playful") stinger = "chuckle.wav";
+          else if (primary_id == "flirty" || primary_id == "naughty" || primary_id == "playful" ||
+                   primary_id == "amused" || primary_id == "dirty_minded" || primary_id == "sultry") stinger = "chuckle.wav";
+          else if (primary_id == "gallows" || primary_id == "annoyed") stinger = "scoff.wav";
         }
-        const bool comedic_beat = (current.find("...") != std::string::npos) || (clause_idx > 0 && wit_mode_ != WitMode::None);
+        const bool comedic_beat = (current.find("...") != std::string::npos) || (clause_idx > 0 && wit_mode_ != WitMode::None && !failure_suppressed);
         chunks.push_back({current, false, pitch, tempo, comedic_beat ? 280 : 40, stinger, tag});
         current.clear();
         ++clause_idx;
