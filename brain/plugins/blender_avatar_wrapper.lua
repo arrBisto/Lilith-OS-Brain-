@@ -24,7 +24,7 @@ function plugin.apply(ctx)
   ctx.tab("Blender Avatar Auto-Rigger", TAB_SCHEMA)
 
   ctx.command("blender.autorig", function(input_path, out_glb)
-    local out_target = (out_glb and out_glb ~= "") and out_glb or "/tmp/lilith_os/avatars/rigged_avatar.glb"
+    local out_target = (out_glb and out_glb ~= "") and out_glb or "/storage/emulated/0/Download/LilithOS/avatars/rigged_avatar.glb"
     local cmd = string.format(
       "blender --background --factory-startup --python /opt/lilith/scripts/blender_avatar_rig.py -- %q %q",
       input_path,

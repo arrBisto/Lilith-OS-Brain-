@@ -14,7 +14,7 @@ local TAB_SCHEMA = [[
   "fields": [
     { "id": "projectDir", "type": "text", "label": "Godot Project Path", "value": "/workspace/godot_avatar_stage" },
     { "id": "cliPass", "type": "select", "label": "Headless Action", "value": "--check-only", "options": ["--check-only", "--doctool", "--export-pack", "--quit"] },
-    { "id": "exportTarget", "type": "text", "label": "Output / Script Arg", "value": "/tmp/lilith_os/godot_build.pck" },
+    { "id": "exportTarget", "type": "text", "label": "Output / Script Arg", "value": "/storage/emulated/0/Download/LilithOS/godot_build.pck" },
     { "id": "runGodot", "type": "action", "label": "Invoke Godot Headless" }
   ]
 }
@@ -31,11 +31,13 @@ function plugin.apply(ctx)
   ctx.tab("Godot 4 Headless CLI", TAB_SCHEMA)
 
   ctx.command("godot.run", function(project_dir, mode_flag)
-    local proj = (project_dir and project_dir ~= "") and project_dir or "/workspace/godot_avatar_stage"
+    local default_proj = (ctx.workspace and ctx.workspace ~= "") and ctx.workspace or "/workspace/godot_avatar_stage"
+    local proj = (project_dir and project_dir ~= "") and project_dir or default_proj
     local mapped = SAFE_FLAGS[mode_flag] or "--check-only --quit"
+    local pck_out = proj .. "/godot_build.pck"
     local cmd
     if mode_flag == "--export-pack" then
-      cmd = string.format("/opt/lilith/bin/godot --headless --path %q %s /tmp/lilith_os/godot_build.pck", proj, mapped)
+      cmd = string.format("/opt/lilith/bin/godot --headless --path %q %s %q", proj, mapped, pck_out)
     elseif mode_flag == "--doctool" then
       cmd = "/opt/lilith/bin/godot --headless " .. mapped
     else

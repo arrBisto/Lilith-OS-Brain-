@@ -39,6 +39,8 @@ struct InferRequest {
   std::string reasoningMode = "Fast";     // Fast | Deep Think | Agentic
   std::string modelId;
   std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
+  std::string activeProjectName;
+  std::string workspaceRoot;
   bool soulBanterEnabled = false;
   bool thermalThrottled = false;
   bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
@@ -105,6 +107,8 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.reasoningMode = safe_val<std::string>(j, "reasoningMode", "Fast");
   req.modelId = safe_val<std::string>(j, "modelId", "");
   req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
+  req.activeProjectName = safe_val<std::string>(j, "activeProjectName", "");
+  req.workspaceRoot = safe_val<std::string>(j, "workspaceRoot", "");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
   req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
@@ -199,6 +203,14 @@ inline std::string encode_gotcha_record(
       {"mitigationRule", mitigationRule},
       {"severity", severity},
   }.dump() + "\n";
+}
+
+inline std::string encode_workspace_write(const std::string& path, const std::string& content) {
+  return nlohmann::json{{"type", "WORKSPACE_WRITE"}, {"path", path}, {"content", content}}.dump() + "\n";
+}
+
+inline std::string encode_workspace_refresh() {
+  return nlohmann::json{{"type", "WORKSPACE_REFRESH"}}.dump() + "\n";
 }
 
 inline std::string encode_task_failed(const std::string& error) {

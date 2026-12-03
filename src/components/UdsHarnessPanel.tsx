@@ -23,7 +23,16 @@ interface UdsHarnessPanelProps {
   onRecordGotcha: (entry: Omit<GotchaEntry, 'id' | 'hits'>) => void;
 }
 
-type PresetId = 'standard' | 'image-gen' | 'blender-rig' | 'godot-cli' | 'rea' | 'craft-vault' | 'loop-breaker' | 'screen-web';
+type PresetId =
+  | 'standard'
+  | 'image-gen'
+  | 'blender-rig'
+  | 'godot-cli'
+  | 'rea'
+  | 'craft-vault'
+  | 'loop-breaker'
+  | 'screen-web'
+  | 'active-project';
 
 const LOCAL_MODEL_OPTIONS = [
   'Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf',
@@ -51,13 +60,15 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   const [mode, setMode] = useState<InferMode>('Standard');
   const [reasoningMode, setReasoningMode] = useState<ReasoningMode>('Deep Think');
   const [swarmMode, setSwarmMode] = useState<SwarmMode>('Hybrid');
-  const [modelId, setModelId] = useState('qwen2.5-3b-instruct-q4_k_m.gguf');
+  const [modelId, setModelId] = useState('Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf');
+  const [activeProjectName, setActiveProjectName] = useState('lilith-avatar-stage');
+  const [workspaceRoot, setWorkspaceRoot] = useState('/storage/emulated/0/LilithProjects/lilith-avatar-stage');
   const [activeBotName, setActiveBotName] = useState('Lilith-Architect');
   const [activeBotPrompt, setActiveBotPrompt] = useState(
     'Operate with big.LITTLE core awareness, strict Gotcha guards, and concise technical accuracy.'
   );
   const [directivesText, setDirectivesText] = useState(
-    'Inject inja rule presets\nHalt at 3 identical tool failures\nKeep REA & Craft Anything in Proot Kali'
+    'Inject inja rule presets\nHalt at 3 identical tool failures\nKeep REA & Craft Anything scoped to workspaceRoot'
   );
   const [soulBanterEnabled, setSoulBanterEnabled] = useState(false);
   const [thermalThrottled, setThermalThrottled] = useState(false);
@@ -149,6 +160,10 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
         mitigationRule: msg.mitigationRule,
         severity: msg.severity,
       });
+    } else if (msg.type === 'WORKSPACE_WRITE') {
+      setLifecycleState(`Workspace Write · ${msg.path}`);
+    } else if (msg.type === 'WORKSPACE_REFRESH') {
+      setLifecycleState(`Workspace Refreshed · ${workspaceRoot || 'active project'}`);
     } else if (msg.type === 'TASK_COMPLETED') {
       setLifecycleState(`Completed · ${msg.detail}`);
       setIsRunning(false);
@@ -217,6 +232,15 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setSwarmMode('Failover');
       setLoopBreakerMaxAttempts(3);
       setPrompt('Trigger Loop Breaker test: retry failing Proot binary invocation until 3-attempt rule captures Gotcha.');
+    } else if (preset === 'active-project') {
+      setMode('Craft');
+      setReasoningMode('Agentic');
+      setSwarmMode('Relay');
+      setActiveProjectName('lilith-cpp-math');
+      setWorkspaceRoot('/storage/emulated/0/LilithProjects/lilith-cpp-math');
+      setModelId('Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf');
+      setAllowDeviceActions(false);
+      setPrompt('Scaffold src/solver.cpp inside the active project workspaceRoot and trigger Harness WORKSPACE_WRITE.');
     }
   };
 
@@ -228,6 +252,8 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     reasoningMode,
     modelId,
     swarmMode,
+    activeProjectName: activeProjectName.trim() || undefined,
+    workspaceRoot: workspaceRoot.trim() || undefined,
     soulBanterEnabled,
     thermalThrottled,
     allowDeviceActions,
@@ -420,7 +446,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               ? `WebView / Accessibility tapped target on ${urlMatch[0]} (mmproj vision + UI tree verified)`
               : 'AccessibilityService dispatchGesture tapped (540, 1240) on active phone screen'
             : 'User declined screen/web action in Harness',
-          screenshotPath: approved ? '/tmp/lilith_os/screen_capture.png' : undefined,
+          screenshotPath: approved ? '/data/user/0/com.lilith.harness/files/lilith_os/screen_capture.png' : undefined,
         };
         appendPacket('outbound', resp);
         setPendingAction(null);
@@ -461,7 +487,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
         prompt
           .replace(/^(generate|create|draw|render)\s+(an?\s+)?(image|picture|art|illustration)\s*(of|:)?\s*/i, '')
           .trim() || prompt.trim();
-      const outPng = `/tmp/lilith_os/generated/${reqId}.png`;
+      const outPng = `/storage/emulated/0/Download/LilithOS/generated/${reqId}.png`;
 
       schedule(320, () => {
         emitInbound({
@@ -528,7 +554,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
 
     if (isBlenderRig) {
       const avatarPath = '/storage/emulated/0/Download/vrm models/crimson_empress.glb';
-      const outGlb = '/tmp/lilith_os/avatars/rigged_avatar.glb';
+      const outGlb = '/storage/emulated/0/Download/LilithOS/avatars/rigged_avatar.glb';
       schedule(320, () => {
         emitInbound({
           type: 'TASK_HEARTBEAT',
@@ -551,8 +577,8 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
             layout: 'form',
             fields: [
               { id: 'avatarPath', type: 'text', label: 'Input VRM / GLB / ZIP', value: avatarPath },
-              { id: 'mode', type: 'metric', label: 'Pipeline Result', value: 'autorigged · 19 humanoid bones' },
-              { id: 'outputGlb', type: 'text', label: 'Output Rigged GLB', value: outGlb },
+              { id: 'mode', type: 'metric', label: 'Pipeline Result', value: 'autorigged · 19 bones · Track-0 idle' },
+              { id: 'outputGlb', type: 'text', label: 'Packed Binary GLB (0644)', value: outGlb },
             ],
           }),
         });
@@ -585,10 +611,11 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
         : lowerPrompt.includes('export')
         ? '--export-pack'
         : '--check-only';
+      const projPath = workspaceRoot.trim() || '/workspace/godot_avatar_stage';
       schedule(320, () => {
         emitInbound({
           type: 'TASK_HEARTBEAT',
-          detail: `Godot 4 Headless CLI (${modeFlag}) · godot_blender_rag.jsonl active in Proot Kali`,
+          detail: `Godot 4 Headless CLI (${modeFlag}) · scoped to ${projPath}`,
         });
       });
       schedule(820, () => {
@@ -600,7 +627,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
             title: 'Godot 4 Headless CLI',
             layout: 'form',
             fields: [
-              { id: 'projectDir', type: 'text', label: 'Godot Project Path', value: '/workspace/godot_avatar_stage' },
+              { id: 'projectDir', type: 'text', label: 'Godot Project Path', value: projPath },
               { id: 'cliPass', type: 'metric', label: 'Headless Flag', value: modeFlag },
               { id: 'ragChunks', type: 'metric', label: 'Doctool RAG Corpus', value: '/opt/lilith/rag/godot_blender_rag.jsonl' },
             ],
@@ -608,8 +635,11 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
         });
         emitInbound({
           type: 'TOKEN_DELTA',
-          delta: `[Godot 4 CLI ${modeFlag}] GDScript & Skeleton3D scene validation passed (0 errors); RAG index ready.\n`,
+          delta: `[Godot 4 CLI ${modeFlag}] GDScript & Skeleton3D scene validation passed in ${projPath} (0 errors).\n`,
         });
+        if (workspaceRoot.trim()) {
+          emitInbound({ type: 'WORKSPACE_REFRESH' });
+        }
       });
       schedule(1140, () => {
         emitInbound({
@@ -617,6 +647,32 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
           text: `${scratchpad}\n- Completed Godot CLI ${reqId} (${modeFlag})`,
         });
         emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Godot 4 headless CLI complete` });
+      });
+      return;
+    }
+
+    if (mode === 'Craft' && workspaceRoot.trim() && !prompt.includes('GITHUB_PAT')) {
+      const proj = activeProjectName.trim() || 'active-project';
+      schedule(320, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `Project Workspace RAG indexed "${proj}" (skipped .lilith_project.json)`,
+        });
+      });
+      schedule(720, () => {
+        emitInbound({
+          type: 'WORKSPACE_WRITE',
+          path: 'src/solver.cpp',
+          content: `// Generated in ${proj}\n#include <iostream>\nint main() { std::cout << "Lilith Solver OK\\n"; return 0; }\n`,
+        });
+        emitInbound({
+          type: 'TOKEN_DELTA',
+          delta: `[Project · ${proj}] Scoped Craft synthesis to ${workspaceRoot.trim()} and emitted WORKSPACE_WRITE src/solver.cpp\n`,
+        });
+      });
+      schedule(1060, () => {
+        emitInbound({ type: 'WORKSPACE_REFRESH' });
+        emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · Workspace synced (${proj})` });
       });
       return;
     }
@@ -871,6 +927,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                   ['image-gen', 'Image Gen'],
                   ['blender-rig', 'Avatar Rig'],
                   ['godot-cli', 'Godot CLI'],
+                  ['active-project', 'Active Project'],
                   ['screen-web', 'Screen & Web Click'],
                   ['rea', 'REA Proot'],
                   ['craft-vault', 'Craft + Vault'],
@@ -977,6 +1034,29 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
               className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
             />
           </label>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Active Project Name</span>
+              <input
+                type="text"
+                value={activeProjectName}
+                onChange={(e) => setActiveProjectName(e.target.value)}
+                placeholder="lilith-avatar-stage"
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Workspace Root Path</span>
+              <input
+                type="text"
+                value={workspaceRoot}
+                onChange={(e) => setWorkspaceRoot(e.target.value)}
+                placeholder="/storage/emulated/0/LilithProjects/..."
+                className="w-full px-2.5 py-2 text-xs font-mono rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              />
+            </label>
+          </div>
 
           <label className="block space-y-1">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-400">

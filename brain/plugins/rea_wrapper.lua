@@ -45,7 +45,11 @@ function plugin.apply(ctx)
   ctx.tab("REA Binary Inspector", TAB_SCHEMA)
 
   ctx.command("rea.analyze", function(target_path, pass_mode)
-    local cmd = string.format(
+    local prefix = ""
+    if ctx.workspace and ctx.workspace ~= "" then
+      prefix = string.format("cd %q && ", ctx.workspace)
+    end
+    local cmd = prefix .. string.format(
       "node /opt/lilith/rea/dist/cli.js --target %q --pass %q --json",
       target_path,
       pass_mode or "cfg-decompile"

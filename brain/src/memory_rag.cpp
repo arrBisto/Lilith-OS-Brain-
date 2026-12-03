@@ -560,4 +560,80 @@ std::vector<std::string> query_tool_rag(
   return out;
 }
 
+std::vector<std::string> query_workspace_rag(
+    const std::string& workspace_root,
+    const std::string& prompt,
+    size_t limit) {
+  namespace fs = std::filesystem;
+  std::vector<std::string> out;
+  if (limit == 0 || workspace_root.empty()) return out;
+  std::error_code ec;
+  if (!fs::exists(workspace_root, ec)) return out;
+
+  std::string low = prompt;
+  std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  std::vector<std::string> terms;
+  std::string cur;
+  for (unsigned char ch : low) {
+    if (std::isalnum(ch) || ch == '_') {
+      cur.push_back(static_cast<char>(ch));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 3) terms.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 3) terms.push_back(cur);
+
+  struct ScoredSnippet {
+    int score;
+    std::string text;
+  };
+  std::vector<ScoredSnippet> hits;
+
+  size_t files_scanned = 0;
+  for (fs::recursive_directory_iterator it(workspace_root, fs::directory_options::skip_permission_denied, ec);
+       it != fs::recursive_directory_iterator();
+       it.increment(ec)) {
+    if (ec || files_scanned >= 96) break;
+    const std::string name = it->path().filename().string();
+    // Explicitly skip .lilith_project.json Harness metadata and build/vcs directories
+    if (it->is_directory(ec)) {
+      if (name == ".git" || name == "build" || name == ".gradle" || name == "node_modules" || name == "target") {
+        it.disable_recursion_pending();
+      }
+      continue;
+    }
+    if (!it->is_regular_file(ec) || name == ".lilith_project.json") continue;
+    const auto sz = it->file_size(ec);
+    if (ec || sz == 0 || sz > 262144) continue;
+    ++files_scanned;
+
+    std::ifstream ifs(it->path());
+    if (!ifs.is_open()) continue;
+    std::string content(std::min<size_t>(static_cast<size_t>(sz), 2048), '\0');
+    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+    content.resize(static_cast<size_t>(ifs.gcount()));
+
+    const std::string rel = fs::relative(it->path(), workspace_root, ec).string();
+    std::string hay = to_lower_copy(rel + " " + content);
+    int score = 1;
+    for (const auto& t : terms) {
+      if (hay.find(t) != std::string::npos) score += 2;
+    }
+    std::string compact = content.substr(0, 220);
+    std::replace(compact.begin(), compact.end(), '\n', ' ');
+    hits.push_back({score, "[Project File · " + (rel.empty() ? name : rel) + "] " + compact});
+  }
+
+  const size_t n = std::min(limit, hits.size());
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
+                    [](const ScoredSnippet& a, const ScoredSnippet& b) { return a.score > b.score; });
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back(std::move(hits[i].text));
+  }
+  return out;
+}
+
 }  // namespace lilith::memory

@@ -66,6 +66,9 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
   lua_newtable(impl_->L);
   lua_setfield(impl_->L, -2, "_commands");
 
+  lua_pushstring(impl_->L, "");
+  lua_setfield(impl_->L, -2, "workspace");
+
   lua_setglobal(impl_->L, "ctx");
 }
 
@@ -78,6 +81,13 @@ CordisLuaVm::~CordisLuaVm() {
 
 void CordisLuaVm::set_tab_callback(TabSchemaCallback on_tab) {
   impl_->on_tab = std::move(on_tab);
+}
+
+void CordisLuaVm::set_workspace(const std::string& workspace_root) {
+  lua_getglobal(impl_->L, "ctx");
+  lua_pushstring(impl_->L, workspace_root.c_str());
+  lua_setfield(impl_->L, -2, "workspace");
+  lua_pop(impl_->L, 1);
 }
 
 const std::string& CordisLuaVm::active_plugin() const noexcept {

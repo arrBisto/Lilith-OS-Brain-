@@ -14,6 +14,8 @@ enum class CoreCluster { BigCores, LittleCores };
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled);
+void set_shared_output_root(const std::string& app_files_dir);
+std::string get_shared_output_root();
 
 using NdjsonEmitter = std::function<void(const std::string&)>;
 using VaultLookupFn = std::function<uds::VaultSecretResponse(const std::string& alias)>;
@@ -86,6 +88,11 @@ std::vector<std::string> query_tool_rag(
     const std::string& jsonl_path = "/opt/lilith/rag/godot_blender_rag.jsonl",
     size_t limit = 4);
 
+std::vector<std::string> query_workspace_rag(
+    const std::string& workspace_root,
+    const std::string& prompt,
+    size_t limit = 4);
+
 }  // namespace lilith::memory
 
 namespace lilith::plugins {
@@ -98,6 +105,7 @@ class CordisLuaVm {
   ~CordisLuaVm();
 
   void set_tab_callback(TabSchemaCallback on_tab);
+  void set_workspace(const std::string& workspace_root);
   const std::string& active_plugin() const noexcept;
   bool hot_swap_plugin(const std::string& lua_path);
   bool load_arm64_extension(const std::string& so_path);

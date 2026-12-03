@@ -41,6 +41,8 @@ export interface InferRequestPayload {
   reasoningMode: ReasoningMode;
   modelId: string;
   swarmMode: SwarmMode;
+  activeProjectName?: string;
+  workspaceRoot?: string;
   soulBanterEnabled: boolean;
   thermalThrottled: boolean;
   allowDeviceActions: boolean;
@@ -119,6 +121,8 @@ export type InboundMessage =
       mitigationRule: string;
       severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
     }
+  | { type: 'WORKSPACE_WRITE'; path: string; content: string }
+  | { type: 'WORKSPACE_REFRESH' }
   | { type: 'TASK_COMPLETED'; detail: string }
   | { type: 'TASK_FAILED'; error: string };
 

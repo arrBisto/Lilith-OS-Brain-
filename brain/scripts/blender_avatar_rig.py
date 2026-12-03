@@ -176,6 +176,45 @@ def build_humanoid_armature(meshes) -> object:
     return arm_obj
 
 
+def ensure_base_idle_animation(arm_obj) -> bool:
+    """Guarantees an idle/talk skeletal clip at animation index 0 for Android Filament 3D playback."""
+    if arm_obj is None:
+        return False
+    if arm_obj.animation_data and (arm_obj.animation_data.action or len(arm_obj.animation_data.nla_tracks) > 0):
+        return False
+
+    arm_obj.animation_data_create()
+    action = bpy.data.actions.new(name="LilithIdleTalk")
+    arm_obj.animation_data.action = action
+
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 60
+
+    sway_bones = [
+        ("Spine", 0, 0.025),
+        ("Chest", 0, 0.020),
+        ("Head", 0, 0.035),
+        ("Head", 2, 0.025),
+    ]
+    for bone_name, axis, amp in sway_bones:
+        pbone = arm_obj.pose.bones.get(bone_name)
+        if not pbone:
+            continue
+        pbone.rotation_mode = "XYZ"
+        for frame, sign in ((1, 0.0), (15, 1.0), (30, 0.0), (45, -1.0), (60, 0.0)):
+            pbone.rotation_euler[axis] = sign * amp
+            pbone.keyframe_insert(data_path="rotation_euler", index=axis, frame=frame)
+
+    track = arm_obj.animation_data.nla_tracks.new()
+    track.name = "BaseIdleTrack0"
+    strip = track.strips.new(action.name, 1, action)
+    strip.action_frame_start = 1
+    strip.action_frame_end = 60
+    arm_obj.animation_data.action = None
+    return True
+
+
 def main() -> None:
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     if len(argv) < 2:
@@ -198,26 +237,54 @@ def main() -> None:
         if armatures:
             renamed = sum(normalize_existing_armature(a) for a in armatures)
             bone_count = sum(len(a.data.bones) for a in armatures)
+            primary_arm = armatures[0]
             mode = "retargeted"
         else:
             if not meshes:
                 print(json.dumps({"status": "error", "error": "Imported scene has no meshes"}))
                 sys.exit(1)
-            arm_obj = build_humanoid_armature(meshes)
-            renamed = len(arm_obj.data.bones)
+            primary_arm = build_humanoid_armature(meshes)
+            renamed = len(primary_arm.data.bones)
             bone_count = renamed
             mode = "autorigged"
 
-        os.makedirs(os.path.dirname(os.path.abspath(out_glb)), exist_ok=True)
-        bpy.ops.export_scene.gltf(filepath=out_glb, export_format="GLB", export_skins=True)
+        added_base_anim = ensure_base_idle_animation(primary_arm)
+
+        # Pack external textures so the exported .glb is 100% self-contained for Android Filament
+        try:
+            bpy.ops.file.pack_all()
+        except Exception:
+            pass
+
+        out_abs = os.path.abspath(out_glb)
+        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=out_abs,
+            export_format="GLB",
+            export_image_format="AUTO",
+            export_skins=True,
+            export_animations=True,
+            export_nla_strips=True,
+        )
+
+        # Verify GLB binary header ('glTF') and mark world-readable for Android Harness UID
+        with open(out_abs, "rb") as gf:
+            magic = gf.read(4)
+        if magic != b"glTF":
+            print(json.dumps({"status": "error", "error": f"Exported file lacks GLB binary magic header: {out_abs}"}))
+            sys.exit(1)
+        os.chmod(out_abs, 0o644)
+
         print(json.dumps({
             "status": "ok",
             "mode": mode,
             "input": resolved,
-            "output": out_glb,
+            "output": out_abs,
             "meshes": len(meshes),
             "bones": bone_count,
             "normalizedBones": renamed,
+            "addedBaseAnimation": added_base_anim,
+            "glbBinaryVerified": True,
         }))
 
 

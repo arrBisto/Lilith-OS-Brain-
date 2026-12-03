@@ -26,6 +26,8 @@ const VALID_INBOUND_TYPES = new Set([
   'IMAGE_GENERATED',
   'SCRATCHPAD_UPDATE',
   'GOTCHA_RECORD',
+  'WORKSPACE_WRITE',
+  'WORKSPACE_REFRESH',
   'TASK_COMPLETED',
   'TASK_FAILED',
 ]);
@@ -101,6 +103,15 @@ export function validateNdjsonPacket(
     if (parsed.type === 'IMAGE_GENERATED') {
       if (typeof parsed.imagePath !== 'string' || typeof parsed.modelPath !== 'string') {
         return { valid: false, note: 'IMAGE_GENERATED requires imagePath and modelPath' };
+      }
+    }
+
+    if (parsed.type === 'WORKSPACE_WRITE') {
+      if (typeof parsed.path !== 'string' || !parsed.path.length || typeof parsed.content !== 'string') {
+        return { valid: false, note: 'WORKSPACE_WRITE requires non-empty path and string content' };
+      }
+      if (parsed.path.endsWith('.lilith_project.json')) {
+        return { valid: false, note: 'WORKSPACE_WRITE must not overwrite .lilith_project.json' };
       }
     }
 

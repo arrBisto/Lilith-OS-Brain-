@@ -208,7 +208,8 @@ DeviceActionResponse UdsServer::request_device_action(
     pending_actions_[scoped_key] = std::move(promise);
   }
   send_line(session, encode_action_request(requestId, actionId, actionType, target, textOrUrl, x, y));
-  if (future.wait_for(std::chrono::seconds(45)) == std::future_status::timeout) {
+  // Harness enforces a ~44s popup timeout; wait 46s so Harness always resolves or cancels cleanly first.
+  if (future.wait_for(std::chrono::seconds(46)) == std::future_status::timeout) {
     std::lock_guard<std::mutex> lock(action_mu_);
     pending_actions_.erase(scoped_key);
     return DeviceActionResponse{requestId, actionId, actionType, false, false, "Timed out waiting for Harness approval", ""};
@@ -223,11 +224,20 @@ void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
     const int fd = session->fd;
     if (fd < 0) break;
     ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
-    if (n <= 0) break;
+    if (n <= 0) {
+      // Short-lived Harness connections (VOICE_PREWARM / HARNESS_ACTIVITY) may close immediately after sending 1 line.
+      if (!buffer.empty()) {
+        if (buffer.back() == '\r') buffer.pop_back();
+        if (!buffer.empty()) handle_inbound_line(session, buffer);
+        buffer.clear();
+      }
+      break;
+    }
     buffer.append(chunk, static_cast<size_t>(n));
     size_t pos = 0;
     while ((pos = buffer.find('\n')) != std::string::npos) {
       std::string line = buffer.substr(0, pos);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       buffer.erase(0, pos + 1);
       if (!line.empty()) handle_inbound_line(session, line);
     }
@@ -236,8 +246,8 @@ void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
 
 void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& session, const std::string& line) {
   auto msg = nlohmann::json::parse(line, nullptr, false);
-  if (msg.is_discarded() || !msg.contains("type")) {
-    send_line(session, encode_task_failed("Malformed NDJSON frame"));
+  if (msg.is_discarded() || !msg.contains("type") || !msg["type"].is_string()) {
+    spdlog::warn("Ignoring malformed NDJSON frame on UDS");
     return;
   }
 
@@ -343,6 +353,8 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
     if (auto it = cancel_flags_.find(req_id); it != cancel_flags_.end()) {
       it->second->store(true, std::memory_order_relaxed);
     }
+  } else {
+    spdlog::debug("Ignoring unhandled UDS message type: {}", type);
   }
 }
 

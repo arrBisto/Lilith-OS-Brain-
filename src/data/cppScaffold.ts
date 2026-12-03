@@ -270,6 +270,8 @@ struct InferRequest {
   std::string reasoningMode = "Fast";     // Fast | Deep Think | Agentic
   std::string modelId;
   std::string swarmMode = "Relay";        // Relay | Parallel | Hybrid | Failover
+  std::string activeProjectName;
+  std::string workspaceRoot;
   bool soulBanterEnabled = false;
   bool thermalThrottled = false;
   bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
@@ -336,6 +338,8 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.reasoningMode = safe_val<std::string>(j, "reasoningMode", "Fast");
   req.modelId = safe_val<std::string>(j, "modelId", "");
   req.swarmMode = safe_val<std::string>(j, "swarmMode", "Relay");
+  req.activeProjectName = safe_val<std::string>(j, "activeProjectName", "");
+  req.workspaceRoot = safe_val<std::string>(j, "workspaceRoot", "");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
   req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
@@ -430,6 +434,14 @@ inline std::string encode_gotcha_record(
       {"mitigationRule", mitigationRule},
       {"severity", severity},
   }.dump() + "\\n";
+}
+
+inline std::string encode_workspace_write(const std::string& path, const std::string& content) {
+  return nlohmann::json{{"type", "WORKSPACE_WRITE"}, {"path", path}, {"content", content}}.dump() + "\\n";
+}
+
+inline std::string encode_workspace_refresh() {
+  return nlohmann::json{{"type", "WORKSPACE_REFRESH"}}.dump() + "\\n";
 }
 
 inline std::string encode_task_failed(const std::string& error) {
@@ -541,6 +553,8 @@ enum class CoreCluster { BigCores, LittleCores };
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled);
+void set_shared_output_root(const std::string& app_files_dir);
+std::string get_shared_output_root();
 
 using NdjsonEmitter = std::function<void(const std::string&)>;
 using VaultLookupFn = std::function<uds::VaultSecretResponse(const std::string& alias)>;
@@ -613,6 +627,11 @@ std::vector<std::string> query_tool_rag(
     const std::string& jsonl_path = "/opt/lilith/rag/godot_blender_rag.jsonl",
     size_t limit = 4);
 
+std::vector<std::string> query_workspace_rag(
+    const std::string& workspace_root,
+    const std::string& prompt,
+    size_t limit = 4);
+
 }  // namespace lilith::memory
 
 namespace lilith::plugins {
@@ -625,6 +644,7 @@ class CordisLuaVm {
   ~CordisLuaVm();
 
   void set_tab_callback(TabSchemaCallback on_tab);
+  void set_workspace(const std::string& workspace_root);
   const std::string& active_plugin() const noexcept;
   bool hot_swap_plugin(const std::string& lua_path);
   bool load_arm64_extension(const std::string& so_path);
@@ -992,6 +1012,7 @@ inline constexpr std::array<EmotionCentroid, 32> kEmotionSpectrum = {{
     subsystem: '01 / 09 · Entry Point & Black Box Crash Handler',
     summary: 'Initializes backward-cpp Black Box handler, binds UDS server, and runs accept loop.',
     content: `#include "uds_server.hpp"
+#include "brain_subsystems.hpp"
 
 #include <backward.hpp>
 #include <spdlog/spdlog.h>
@@ -1011,12 +1032,14 @@ int main(int argc, char** argv) {
 
   std::string app_files_dir = argc > 1 ? argv[1] : "/tmp/lilith_os";
   std::filesystem::create_directories(app_files_dir);
+  lilith::core::set_shared_output_root(app_files_dir);
 
   spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
-  spdlog::info("Booting {} v{} (fallback dir: {})",
+  spdlog::info("Booting {} v{} (fallback dir: {}, shared outputs: {})",
                lilith::uds::kEngineName,
                lilith::uds::kEngineVersion,
-               app_files_dir);
+               app_files_dir,
+               lilith::core::get_shared_output_root());
 
   lilith::uds::UdsServer server(app_files_dir);
   g_server = &server;
@@ -1248,7 +1271,8 @@ DeviceActionResponse UdsServer::request_device_action(
     pending_actions_[scoped_key] = std::move(promise);
   }
   send_line(session, encode_action_request(requestId, actionId, actionType, target, textOrUrl, x, y));
-  if (future.wait_for(std::chrono::seconds(45)) == std::future_status::timeout) {
+  // Harness enforces a ~44s popup timeout; wait 46s so Harness always resolves or cancels cleanly first.
+  if (future.wait_for(std::chrono::seconds(46)) == std::future_status::timeout) {
     std::lock_guard<std::mutex> lock(action_mu_);
     pending_actions_.erase(scoped_key);
     return DeviceActionResponse{requestId, actionId, actionType, false, false, "Timed out waiting for Harness approval", ""};
@@ -1263,11 +1287,20 @@ void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
     const int fd = session->fd;
     if (fd < 0) break;
     ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
-    if (n <= 0) break;
+    if (n <= 0) {
+      // Short-lived Harness connections (VOICE_PREWARM / HARNESS_ACTIVITY) may close immediately after sending 1 line.
+      if (!buffer.empty()) {
+        if (buffer.back() == '\\r') buffer.pop_back();
+        if (!buffer.empty()) handle_inbound_line(session, buffer);
+        buffer.clear();
+      }
+      break;
+    }
     buffer.append(chunk, static_cast<size_t>(n));
     size_t pos = 0;
     while ((pos = buffer.find('\\n')) != std::string::npos) {
       std::string line = buffer.substr(0, pos);
+      if (!line.empty() && line.back() == '\\r') line.pop_back();
       buffer.erase(0, pos + 1);
       if (!line.empty()) handle_inbound_line(session, line);
     }
@@ -1276,8 +1309,8 @@ void UdsServer::serve_client(const std::shared_ptr<ClientSession>& session) {
 
 void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& session, const std::string& line) {
   auto msg = nlohmann::json::parse(line, nullptr, false);
-  if (msg.is_discarded() || !msg.contains("type")) {
-    send_line(session, encode_task_failed("Malformed NDJSON frame"));
+  if (msg.is_discarded() || !msg.contains("type") || !msg["type"].is_string()) {
+    spdlog::warn("Ignoring malformed NDJSON frame on UDS");
     return;
   }
 
@@ -1383,6 +1416,8 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
     if (auto it = cancel_flags_.find(req_id); it != cancel_flags_.end()) {
       it->second->store(true, std::memory_order_relaxed);
     }
+  } else {
+    spdlog::debug("Ignoring unhandled UDS message type: {}", type);
   }
 }
 
@@ -1399,6 +1434,7 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
 
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <llama.h>
@@ -1434,6 +1470,23 @@ namespace lilith::core {
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 
 namespace {
+
+std::mutex g_shared_root_mu;
+std::string g_app_files_dir = "/tmp/lilith_os";
+std::string g_shared_output_root;
+
+bool is_dir_writable(const std::string& dir) {
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) return false;
+  ::chmod(dir.c_str(), 0755);
+  const std::string probe = dir + "/.lilith_write_probe";
+  std::ofstream ofs(probe, std::ios::binary);
+  if (!ofs.is_open()) return false;
+  ofs.close();
+  std::filesystem::remove(probe, ec);
+  return true;
+}
 
 std::string to_lower_copy(std::string s) {
   for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1496,7 +1549,84 @@ std::string fetch_webpage_cpr(const std::string& url) {
   return strip_html_compact(r.text, 1800);
 }
 
+std::vector<std::string> tokenize_ascii(const std::string& s) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (unsigned char ch : s) {
+    if (std::isalnum(ch) || ch == '.') {
+      cur.push_back(static_cast<char>(std::tolower(ch)));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 2) out.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 2) out.push_back(cur);
+  return out;
+}
+
+// Ensures resolved project file path stays strictly inside canonical workspaceRoot and skips .lilith_project.json
+std::string resolve_safe_workspace_path(const std::string& workspace_root, const std::string& rel_path) {
+  namespace fs = std::filesystem;
+  if (workspace_root.empty() || rel_path.empty()) return {};
+  std::error_code ec;
+  const fs::path base = fs::weakly_canonical(fs::path(workspace_root), ec);
+  if (ec || base.empty()) return {};
+  const fs::path candidate = fs::weakly_canonical(base / fs::path(rel_path), ec);
+  if (ec || candidate.empty()) return {};
+  if (candidate.filename() == ".lilith_project.json") return {};
+
+  auto base_it = base.begin();
+  auto cand_it = candidate.begin();
+  for (; base_it != base.end() && cand_it != candidate.end(); ++base_it, ++cand_it) {
+    if (*base_it != *cand_it) return {};
+  }
+  if (base_it != base.end()) return {};
+  return candidate.string();
+}
+
+std::string find_rea_target_in_workspace(const std::string& workspace_root) {
+  namespace fs = std::filesystem;
+  if (workspace_root.empty()) return "/workspace/samples/libtarget.so";
+  std::error_code ec;
+  if (!fs::exists(workspace_root, ec)) return workspace_root;
+  for (const auto& entry : fs::recursive_directory_iterator(workspace_root, fs::directory_options::skip_permission_denied, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string fname = entry.path().filename().string();
+    if (fname == ".lilith_project.json") continue;
+    const std::string ext = to_lower_copy(entry.path().extension().string());
+    if (ext == ".so" || ext == ".apk" || ext == ".dex" || ext == ".elf" || ext == ".o") {
+      return entry.path().string();
+    }
+  }
+  return workspace_root;
+}
+
 }  // namespace
+
+void set_shared_output_root(const std::string& app_files_dir) {
+  std::lock_guard<std::mutex> lock(g_shared_root_mu);
+  if (!app_files_dir.empty()) g_app_files_dir = app_files_dir;
+  // Prefer shared Android external Downloads dir (when MANAGE_EXTERNAL_STORAGE is active), else <app_files_dir>/lilith_os
+  const std::string external_shared = "/storage/emulated/0/Download/LilithOS";
+  if (is_dir_writable(external_shared)) {
+    g_shared_output_root = external_shared;
+  } else {
+    const std::string fallback = g_app_files_dir + "/lilith_os";
+    std::error_code ec;
+    std::filesystem::create_directories(fallback, ec);
+    ::chmod(fallback.c_str(), 0755);
+    g_shared_output_root = fallback;
+  }
+}
+
+std::string get_shared_output_root() {
+  std::lock_guard<std::mutex> lock(g_shared_root_mu);
+  if (!g_shared_output_root.empty()) return g_shared_output_root;
+  const std::string fallback = g_app_files_dir + "/lilith_os";
+  std::error_code ec;
+  std::filesystem::create_directories(fallback, ec);
+  return fallback;
+}
 
 // Keeps active llama_model/llama_context, mmproj vision projector path, LuaJIT VM, KV prefix hash, and SoulMatrix handles hot across turns
 class ResidentRuntime {
@@ -1597,8 +1727,8 @@ class ResidentRuntime {
     } else if (lower.find("gemma-4-e4b") != std::string::npos) {
       hints.push_back("mmproj-Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-f16.gguf");
     }
-    const std::string stem = fs::path(model_id).filename().string();
-    if (!stem.empty()) hints.push_back("mmproj-" + stem);
+    const std::string fname = fs::path(model_id).filename().string();
+    if (!fname.empty()) hints.push_back("mmproj-" + fname);
 
     for (const auto& dir : model_search_dirs()) {
       for (const auto& hint : hints) {
@@ -1606,7 +1736,33 @@ class ResidentRuntime {
         if (fs::exists(candidate)) return candidate;
       }
     }
-    return {};
+
+    // Fallback: scan model search directories for any mmproj-*.gguf matching model family tokens
+    const auto id_tokens = tokenize_ascii(fs::path(model_id).stem().string());
+    std::string best_path;
+    int best_score = 0;
+    std::error_code ec;
+    for (const auto& dir : model_search_dirs()) {
+      if (!fs::exists(dir, ec)) continue;
+      for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string cand_name = to_lower_copy(entry.path().filename().string());
+        if (cand_name.rfind("mmproj", 0) != 0 || cand_name.size() < 5 ||
+            cand_name.compare(cand_name.size() - 5, 5, ".gguf") != 0) {
+          continue;
+        }
+        int score = 0;
+        for (const auto& tok : id_tokens) {
+          if (tok == "gguf" || tok == "q4" || tok == "q8" || tok == "bf16" || tok == "f16") continue;
+          if (cand_name.find(tok) != std::string::npos) ++score;
+        }
+        if (score > best_score) {
+          best_score = score;
+          best_path = entry.path().string();
+        }
+      }
+    }
+    return best_score >= 2 ? best_path : std::string{};
   }
 
   bool ensure_llama_ready(
@@ -1941,6 +2097,8 @@ class DirectiveEngine {
         {"mode", req.mode},
         {"reasoning_mode", req.reasoningMode},
         {"swarm_mode", req.swarmMode},
+        {"active_project_name", req.activeProjectName},
+        {"workspace_root", req.workspaceRoot},
         {"banter", req.soulBanterEnabled && !banter_suppressed},
         {"soul_blend", soul_blend},
         {"wit_style", wit_style},
@@ -1969,6 +2127,7 @@ class DirectiveEngine {
         "Identity: {{ bot_name }}\\n"
         "{{ bot_prompt }}\\n"
         "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}\\n"
+        "{% if active_project_name != \"\" or workspace_root != \"\" %}Active-Project: {{ active_project_name }} | WorkspaceRoot: {{ workspace_root }}\\n{% endif %}"
         "Soul={{ soul_blend }}\\n"
         "Wit-Style={{ wit_style }}\\n"
         "{% if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & uncensored offline wit allowed)\\n{% endif %}"
@@ -2082,6 +2241,11 @@ void execute_infer_task(
   for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
     enriched_req.ragSnippets.push_back(tool_doc);
   }
+  if (!req.workspaceRoot.empty()) {
+    for (const auto& proj_doc : memory::query_workspace_rag(req.workspaceRoot, req.prompt, 4)) {
+      enriched_req.ragSnippets.push_back(proj_doc);
+    }
+  }
 
   // Optional Internet read via cpr + user-gated Android Screen / WebView actions via Harness Accessibility bridge
   const std::string lower_prompt = to_lower_copy(req.prompt);
@@ -2125,6 +2289,9 @@ void execute_infer_task(
             "TASK_HEARTBEAT",
             "DeviceAction [" + action_kind + "] approved=" + (act_res.approved ? "true" : "false") +
                 " ok=" + (act_res.ok ? "true" : "false") + " -> " + act_res.observation));
+        if (!act_res.screenshotPath.empty() && act_res.screenshotPath != dump_res.screenshotPath) {
+          enriched_req.ragSnippets.push_back("Post-Action Screenshot: " + act_res.screenshotPath);
+        }
         if (!act_res.observation.empty()) {
           enriched_req.ragSnippets.push_back("Action Execution Result: " + act_res.observation);
         }
@@ -2163,14 +2330,16 @@ void execute_infer_task(
     ResidentRuntime::instance().unload_llm_for_heavy_task();
     const std::string sd_model_path = ResidentRuntime::resolve_image_model_path(req.modelId, req.prompt);
     const std::string sd_prompt = clean_sd_prompt(req.prompt);
-    std::filesystem::create_directories("/tmp/lilith_os/generated");
+    const std::string gen_dir = get_shared_output_root() + "/generated";
+    std::filesystem::create_directories(gen_dir);
+    ::chmod(gen_dir.c_str(), 0755);
     std::string safe_id;
     safe_id.reserve(req.requestId.size());
     for (unsigned char c : req.requestId) {
       if (std::isalnum(c) || c == '-' || c == '_') safe_id.push_back(static_cast<char>(c));
     }
     if (safe_id.empty()) safe_id = "preview";
-    const std::string out_png = "/tmp/lilith_os/generated/" + safe_id + ".png";
+    const std::string out_png = gen_dir + "/" + safe_id + ".png";
 
     emit_ndjson(uds::encode_task_event(
         "TASK_HEARTBEAT",
@@ -2248,6 +2417,7 @@ void execute_infer_task(
 
     const std::string resolved_label =
         sd_model_path.empty() ? "stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf / anything-v5.q4_1.gguf" : sd_model_path;
+    if (synthesized) ::chmod(out_png.c_str(), 0644);
 
     emit_ndjson(uds::encode_image_generated(req.requestId, resolved_label, out_png, 512, 512, sd_prompt));
     nlohmann::json sd_tab = {
@@ -2279,7 +2449,10 @@ void execute_infer_task(
     ResidentRuntime::instance().unload_llm_for_heavy_task();
     std::string avatar_path = ResidentRuntime::resolve_avatar_model_path(req.prompt);
     if (avatar_path.empty()) avatar_path = "/storage/emulated/0/Download/vrm models/crimson_empress.glb";
-    const std::string out_glb = "/tmp/lilith_os/avatars/rigged_avatar.glb";
+    const std::string avatar_dir = get_shared_output_root() + "/avatars";
+    std::filesystem::create_directories(avatar_dir);
+    ::chmod(avatar_dir.c_str(), 0755);
+    const std::string out_glb = avatar_dir + "/rigged_avatar.glb";
 
     emit_ndjson(uds::encode_task_event(
         "TASK_HEARTBEAT",
@@ -2299,8 +2472,10 @@ void execute_infer_task(
           emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
         },
         lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
     lua_vm.hot_swap_plugin("plugins/blender_avatar_wrapper.lua");
     const std::string out = lua_vm.invoke_command("blender.autorig", avatar_path, out_glb);
+    if (std::filesystem::exists(out_glb)) ::chmod(out_glb.c_str(), 0644);
     coalescer.push("[Blender Avatar Rig] " + avatar_path + " -> " + out_glb + "\\n" + out + "\\n");
 
     soul->save_rapport_lmdb(req.activeBotName);
@@ -2316,16 +2491,21 @@ void execute_infer_task(
     if (lower_prompt.find("--doctool") != std::string::npos) mode_flag = "--doctool";
     else if (lower_prompt.find("export") != std::string::npos) mode_flag = "--export-pack";
 
+    const std::string project_dir =
+        req.workspaceRoot.empty() ? std::string("/workspace/godot_avatar_stage") : req.workspaceRoot;
+
     std::unique_lock<std::mutex> lua_lock;
     auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
         [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
           emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
         },
         lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
     lua_vm.hot_swap_plugin("plugins/godot_cli_wrapper.lua");
-    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Godot 4 Headless CLI -> " + mode_flag));
-    const std::string out = lua_vm.invoke_command("godot.run", "/workspace/godot_avatar_stage", mode_flag);
+    emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Godot 4 Headless CLI -> " + mode_flag + " (" + project_dir + ")"));
+    const std::string out = lua_vm.invoke_command("godot.run", project_dir, mode_flag);
     coalescer.push("[Godot 4 CLI " + mode_flag + "]\\n" + out + "\\n");
+    if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
 
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
@@ -2342,12 +2522,15 @@ void execute_infer_task(
           emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
         },
         lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
 
     if (req.mode == "REA") {
       lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
-      emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching morluto/rea via persistent Proot worker"));
-      const std::string out = lua_vm.invoke_command("rea.analyze", "/workspace/samples/libtarget.so", "cfg-decompile");
+      const std::string rea_target = find_rea_target_in_workspace(req.workspaceRoot);
+      emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching morluto/rea inside workspace -> " + rea_target));
+      const std::string out = lua_vm.invoke_command("rea.analyze", rea_target, "cfg-decompile");
       coalescer.push(out + "\\n");
+      if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
     } else {
       lua_vm.hot_swap_plugin("plugins/craft_anything_wrapper.lua");
       if (req.swarmMode == "Hybrid" || req.swarmMode == "Parallel") {
@@ -2365,9 +2548,20 @@ void execute_infer_task(
           }
         }
       }
-      emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching storytold/craft-anything via Proot worker"));
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "Dispatching storytold/craft-anything" +
+              (req.workspaceRoot.empty() ? std::string("") : (" in " + req.workspaceRoot))));
       const std::string out = lua_vm.invoke_command("craft.run", req.prompt, "true");
       coalescer.push(out + "\\n");
+      if (!req.workspaceRoot.empty()) {
+        const std::string manifest_rel = "craft_manifest.json";
+        if (!resolve_safe_workspace_path(req.workspaceRoot, manifest_rel).empty() && !out.empty()) {
+          emit_ndjson(uds::encode_workspace_write(manifest_rel, out));
+        } else {
+          emit_ndjson(uds::encode_workspace_refresh());
+        }
+      }
     }
   } else {
     llama_model_params verifier_params = llama_model_default_params();
@@ -3047,6 +3241,82 @@ std::vector<std::string> query_tool_rag(
   return out;
 }
 
+std::vector<std::string> query_workspace_rag(
+    const std::string& workspace_root,
+    const std::string& prompt,
+    size_t limit) {
+  namespace fs = std::filesystem;
+  std::vector<std::string> out;
+  if (limit == 0 || workspace_root.empty()) return out;
+  std::error_code ec;
+  if (!fs::exists(workspace_root, ec)) return out;
+
+  std::string low = prompt;
+  std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  std::vector<std::string> terms;
+  std::string cur;
+  for (unsigned char ch : low) {
+    if (std::isalnum(ch) || ch == '_') {
+      cur.push_back(static_cast<char>(ch));
+    } else if (!cur.empty()) {
+      if (cur.size() >= 3) terms.push_back(cur);
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 3) terms.push_back(cur);
+
+  struct ScoredSnippet {
+    int score;
+    std::string text;
+  };
+  std::vector<ScoredSnippet> hits;
+
+  size_t files_scanned = 0;
+  for (fs::recursive_directory_iterator it(workspace_root, fs::directory_options::skip_permission_denied, ec);
+       it != fs::recursive_directory_iterator();
+       it.increment(ec)) {
+    if (ec || files_scanned >= 96) break;
+    const std::string name = it->path().filename().string();
+    // Explicitly skip .lilith_project.json Harness metadata and build/vcs directories
+    if (it->is_directory(ec)) {
+      if (name == ".git" || name == "build" || name == ".gradle" || name == "node_modules" || name == "target") {
+        it.disable_recursion_pending();
+      }
+      continue;
+    }
+    if (!it->is_regular_file(ec) || name == ".lilith_project.json") continue;
+    const auto sz = it->file_size(ec);
+    if (ec || sz == 0 || sz > 262144) continue;
+    ++files_scanned;
+
+    std::ifstream ifs(it->path());
+    if (!ifs.is_open()) continue;
+    std::string content(std::min<size_t>(static_cast<size_t>(sz), 2048), '\\0');
+    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+    content.resize(static_cast<size_t>(ifs.gcount()));
+
+    const std::string rel = fs::relative(it->path(), workspace_root, ec).string();
+    std::string hay = to_lower_copy(rel + " " + content);
+    int score = 1;
+    for (const auto& t : terms) {
+      if (hay.find(t) != std::string::npos) score += 2;
+    }
+    std::string compact = content.substr(0, 220);
+    std::replace(compact.begin(), compact.end(), '\\n', ' ');
+    hits.push_back({score, "[Project File · " + (rel.empty() ? name : rel) + "] " + compact});
+  }
+
+  const size_t n = std::min(limit, hits.size());
+  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
+                    [](const ScoredSnippet& a, const ScoredSnippet& b) { return a.score > b.score; });
+  for (size_t i = 0; i < n; ++i) {
+    out.push_back(std::move(hits[i].text));
+  }
+  return out;
+}
+
 }  // namespace lilith::memory
 `,
   },
@@ -3123,6 +3393,9 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
   lua_newtable(impl_->L);
   lua_setfield(impl_->L, -2, "_commands");
 
+  lua_pushstring(impl_->L, "");
+  lua_setfield(impl_->L, -2, "workspace");
+
   lua_setglobal(impl_->L, "ctx");
 }
 
@@ -3135,6 +3408,13 @@ CordisLuaVm::~CordisLuaVm() {
 
 void CordisLuaVm::set_tab_callback(TabSchemaCallback on_tab) {
   impl_->on_tab = std::move(on_tab);
+}
+
+void CordisLuaVm::set_workspace(const std::string& workspace_root) {
+  lua_getglobal(impl_->L, "ctx");
+  lua_pushstring(impl_->L, workspace_root.c_str());
+  lua_setfield(impl_->L, -2, "workspace");
+  lua_pop(impl_->L, 1);
 }
 
 const std::string& CordisLuaVm::active_plugin() const noexcept {
@@ -3285,7 +3565,11 @@ function plugin.apply(ctx)
   ctx.tab("REA Binary Inspector", TAB_SCHEMA)
 
   ctx.command("rea.analyze", function(target_path, pass_mode)
-    local cmd = string.format(
+    local prefix = ""
+    if ctx.workspace and ctx.workspace ~= "" then
+      prefix = string.format("cd %q && ", ctx.workspace)
+    end
+    local cmd = prefix .. string.format(
       "node /opt/lilith/rea/dist/cli.js --target %q --pass %q --json",
       target_path,
       pass_mode or "cfg-decompile"
@@ -3328,7 +3612,11 @@ function plugin.apply(ctx)
   ctx.tab("Craft Anything Synthesizer", TAB_SCHEMA)
 
   ctx.command("craft.run", function(spec, verify)
-    local cmd = string.format(
+    local prefix = ""
+    if ctx.workspace and ctx.workspace ~= "" then
+      prefix = string.format("cd %q && ", ctx.workspace)
+    end
+    local cmd = prefix .. string.format(
       "/opt/lilith/bin/craft-anything --spec %q --format json",
       spec
     )
@@ -3383,7 +3671,7 @@ function plugin.apply(ctx)
   ctx.tab("Blender Avatar Auto-Rigger", TAB_SCHEMA)
 
   ctx.command("blender.autorig", function(input_path, out_glb)
-    local out_target = (out_glb and out_glb ~= "") and out_glb or "/tmp/lilith_os/avatars/rigged_avatar.glb"
+    local out_target = (out_glb and out_glb ~= "") and out_glb or "/storage/emulated/0/Download/LilithOS/avatars/rigged_avatar.glb"
     local cmd = string.format(
       "blender --background --factory-startup --python /opt/lilith/scripts/blender_avatar_rig.py -- %q %q",
       input_path,
@@ -3430,7 +3718,7 @@ local TAB_SCHEMA = [[
   "fields": [
     { "id": "projectDir", "type": "text", "label": "Godot Project Path", "value": "/workspace/godot_avatar_stage" },
     { "id": "cliPass", "type": "select", "label": "Headless Action", "value": "--check-only", "options": ["--check-only", "--doctool", "--export-pack", "--quit"] },
-    { "id": "exportTarget", "type": "text", "label": "Output / Script Arg", "value": "/tmp/lilith_os/godot_build.pck" },
+    { "id": "exportTarget", "type": "text", "label": "Output / Script Arg", "value": "/storage/emulated/0/Download/LilithOS/godot_build.pck" },
     { "id": "runGodot", "type": "action", "label": "Invoke Godot Headless" }
   ]
 }
@@ -3447,11 +3735,13 @@ function plugin.apply(ctx)
   ctx.tab("Godot 4 Headless CLI", TAB_SCHEMA)
 
   ctx.command("godot.run", function(project_dir, mode_flag)
-    local proj = (project_dir and project_dir ~= "") and project_dir or "/workspace/godot_avatar_stage"
+    local default_proj = (ctx.workspace and ctx.workspace ~= "") and ctx.workspace or "/workspace/godot_avatar_stage"
+    local proj = (project_dir and project_dir ~= "") and project_dir or default_proj
     local mapped = SAFE_FLAGS[mode_flag] or "--check-only --quit"
+    local pck_out = proj .. "/godot_build.pck"
     local cmd
     if mode_flag == "--export-pack" then
-      cmd = string.format("/opt/lilith/bin/godot --headless --path %q %s /tmp/lilith_os/godot_build.pck", proj, mapped)
+      cmd = string.format("/opt/lilith/bin/godot --headless --path %q %s %q", proj, mapped, pck_out)
     elseif mode_flag == "--doctool" then
       cmd = "/opt/lilith/bin/godot --headless " .. mapped
     else
@@ -3732,6 +4022,45 @@ def build_humanoid_armature(meshes) -> object:
     return arm_obj
 
 
+def ensure_base_idle_animation(arm_obj) -> bool:
+    """Guarantees an idle/talk skeletal clip at animation index 0 for Android Filament 3D playback."""
+    if arm_obj is None:
+        return False
+    if arm_obj.animation_data and (arm_obj.animation_data.action or len(arm_obj.animation_data.nla_tracks) > 0):
+        return False
+
+    arm_obj.animation_data_create()
+    action = bpy.data.actions.new(name="LilithIdleTalk")
+    arm_obj.animation_data.action = action
+
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 60
+
+    sway_bones = [
+        ("Spine", 0, 0.025),
+        ("Chest", 0, 0.020),
+        ("Head", 0, 0.035),
+        ("Head", 2, 0.025),
+    ]
+    for bone_name, axis, amp in sway_bones:
+        pbone = arm_obj.pose.bones.get(bone_name)
+        if not pbone:
+            continue
+        pbone.rotation_mode = "XYZ"
+        for frame, sign in ((1, 0.0), (15, 1.0), (30, 0.0), (45, -1.0), (60, 0.0)):
+            pbone.rotation_euler[axis] = sign * amp
+            pbone.keyframe_insert(data_path="rotation_euler", index=axis, frame=frame)
+
+    track = arm_obj.animation_data.nla_tracks.new()
+    track.name = "BaseIdleTrack0"
+    strip = track.strips.new(action.name, 1, action)
+    strip.action_frame_start = 1
+    strip.action_frame_end = 60
+    arm_obj.animation_data.action = None
+    return True
+
+
 def main() -> None:
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     if len(argv) < 2:
@@ -3754,26 +4083,54 @@ def main() -> None:
         if armatures:
             renamed = sum(normalize_existing_armature(a) for a in armatures)
             bone_count = sum(len(a.data.bones) for a in armatures)
+            primary_arm = armatures[0]
             mode = "retargeted"
         else:
             if not meshes:
                 print(json.dumps({"status": "error", "error": "Imported scene has no meshes"}))
                 sys.exit(1)
-            arm_obj = build_humanoid_armature(meshes)
-            renamed = len(arm_obj.data.bones)
+            primary_arm = build_humanoid_armature(meshes)
+            renamed = len(primary_arm.data.bones)
             bone_count = renamed
             mode = "autorigged"
 
-        os.makedirs(os.path.dirname(os.path.abspath(out_glb)), exist_ok=True)
-        bpy.ops.export_scene.gltf(filepath=out_glb, export_format="GLB", export_skins=True)
+        added_base_anim = ensure_base_idle_animation(primary_arm)
+
+        # Pack external textures so the exported .glb is 100% self-contained for Android Filament
+        try:
+            bpy.ops.file.pack_all()
+        except Exception:
+            pass
+
+        out_abs = os.path.abspath(out_glb)
+        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+        bpy.ops.export_scene.gltf(
+            filepath=out_abs,
+            export_format="GLB",
+            export_image_format="AUTO",
+            export_skins=True,
+            export_animations=True,
+            export_nla_strips=True,
+        )
+
+        # Verify GLB binary header ('glTF') and mark world-readable for Android Harness UID
+        with open(out_abs, "rb") as gf:
+            magic = gf.read(4)
+        if magic != b"glTF":
+            print(json.dumps({"status": "error", "error": f"Exported file lacks GLB binary magic header: {out_abs}"}))
+            sys.exit(1)
+        os.chmod(out_abs, 0o644)
+
         print(json.dumps({
             "status": "ok",
             "mode": mode,
             "input": resolved,
-            "output": out_glb,
+            "output": out_abs,
             "meshes": len(meshes),
             "bones": bone_count,
             "normalizedBones": renamed,
+            "addedBaseAnimation": added_base_anim,
+            "glbBinaryVerified": True,
         }))
 
 

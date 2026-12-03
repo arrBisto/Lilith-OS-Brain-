@@ -24,7 +24,11 @@ function plugin.apply(ctx)
   ctx.tab("Craft Anything Synthesizer", TAB_SCHEMA)
 
   ctx.command("craft.run", function(spec, verify)
-    local cmd = string.format(
+    local prefix = ""
+    if ctx.workspace and ctx.workspace ~= "" then
+      prefix = string.format("cd %q && ", ctx.workspace)
+    end
+    local cmd = prefix .. string.format(
       "/opt/lilith/bin/craft-anything --spec %q --format json",
       spec
     )
