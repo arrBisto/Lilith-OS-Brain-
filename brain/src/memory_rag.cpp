@@ -2,6 +2,16 @@
 
 #include <lmdb.h>
 #include <sqlite3.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#if defined(__has_include)
+#  if __has_include(<mimalloc.h>)
+#    define LILITH_HAS_MIMALLOC_HEADER 1
+#    include <mimalloc.h>
+#  endif
+#endif
 #if defined(LILITH_ENABLE_SQLITE_VEC) && defined(__has_include)
 #  if __has_include(<sqlite-vec.h>)
 #    define LILITH_HAS_SQLITE_VEC_HEADER 1
@@ -23,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -256,6 +267,25 @@ std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
 void ShortTermMemoryBuffer::clear_session(const std::string& session_key) {
   std::lock_guard<std::mutex> lock(state().mu);
   state().sessions.erase(session_key);
+}
+
+size_t ShortTermMemoryBuffer::prune_idle_sessions(int64_t max_idle_ms) {
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  std::lock_guard<std::mutex> lock(state().mu);
+  size_t erased = 0;
+  for (auto it = state().sessions.begin(); it != state().sessions.end();) {
+    const auto& dq = it->second;
+    const bool stale = dq.empty() || (now_ms - dq.back().timestampMs > max_idle_ms);
+    if (stale) {
+      it = state().sessions.erase(it);
+      ++erased;
+    } else {
+      ++it;
+    }
+  }
+  return erased;
 }
 
 void warmup_sqlite_wal(const std::string& sqlite_path) {
@@ -802,133 +832,312 @@ std::vector<std::string> MemoryRouter::recall_relevant(
 SleepConsolidationStats SleepConsolidator::run_idle_pass(
     const std::string& sqlite_path,
     const std::function<bool()>& should_abort,
-    size_t max_batch) const {
+    size_t max_batch,
+    bool device_charging,
+    const std::string& runtime_root) const {
   SleepConsolidationStats stats;
-  if (should_abort() || !std::filesystem::exists(sqlite_path)) return stats;
+  if (should_abort()) return stats;
 
-  // Lightweight SQLite WAL pass (<4 MB RSS): never maps GGUF or MiniLM weights during background idle
-  std::unique_lock<std::mutex> lock;
-  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
-  if (!db) return stats;
+  namespace fs = std::filesystem;
 
-  struct EpisodeRow {
-    int64_t id = 0;
-    std::string slotKey;
-    std::string botName;
-    std::string fullText;
-  };
-  std::vector<EpisodeRow> candidates;
-  HippocampusCompressor comp;
-
-  sqlite3_stmt* sel = nullptr;
-  if (sqlite3_prepare_v2(
-          db,
-          "SELECT id, slot_key, bot_name, fact, zstd_blob FROM memories "
-          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 "
-          "AND (salience >= 0.70 OR access_count >= 2) "
-          "ORDER BY slot_key ASC, id ASC LIMIT ?;",
-          -1,
-          &sel,
-          nullptr) == SQLITE_OK) {
-    sqlite3_bind_int(sel, 1, static_cast<int>(max_batch));
-    while (sqlite3_step(sel) == SQLITE_ROW) {
-      if (should_abort()) {
-        stats.abortedEarly = true;
-        break;
-      }
-      const int64_t id = sqlite3_column_int64(sel, 0);
-      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
-      const char* bot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 2));
-      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 3));
-      const void* z_ptr = sqlite3_column_blob(sel, 4);
-      const int z_bytes = sqlite3_column_bytes(sel, 4);
-      std::string text = comp.decompress_episode(z_ptr, static_cast<size_t>(std::max(0, z_bytes)));
-      if (text.empty() && fact_c) text = fact_c;
-      candidates.push_back({id, slot_c ? slot_c : "general", bot_c ? bot_c : "global", text});
-    }
-    sqlite3_finalize(sel);
-  }
-
-  // Group consecutive episodes sharing a non-general slot_key and merge into one dense Long-Term memory
-  if (!stats.abortedEarly && !candidates.empty()) {
-    sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    sqlite3_stmt* upd = nullptr;
-    sqlite3_stmt* arch = nullptr;
-    const bool upd_ok = sqlite3_prepare_v2(
-        db,
-        "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
-        "fact = ?, embedding_blob = ?, consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
-        -1,
-        &upd,
-        nullptr) == SQLITE_OK;
-    const bool arch_ok = sqlite3_prepare_v2(
-        db,
-        "UPDATE memories SET archived = 1, consolidated = 1, superseded_by = ? WHERE id = ?;",
-        -1,
-        &arch,
-        nullptr) == SQLITE_OK;
-
-    if (upd_ok && arch_ok) {
-      size_t i = 0;
-      while (i < candidates.size()) {
-        if (should_abort()) {
-          stats.abortedEarly = true;
-          break;
+  // 1. Self-heal SQLite integrity, FTS5 desyncs, missing embeddings & orphaned vec0 entries
+  if (fs::exists(sqlite_path)) {
+    std::unique_lock<std::mutex> lock;
+    sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+    if (db) {
+      bool quick_ok = true;
+      sqlite3_stmt* qc = nullptr;
+      if (sqlite3_prepare_v2(db, "PRAGMA quick_check(1);", -1, &qc, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(qc) == SQLITE_ROW) {
+          const char* res = reinterpret_cast<const char*>(sqlite3_column_text(qc, 0));
+          quick_ok = (res != nullptr && std::string(res) == "ok");
         }
-        size_t j = i + 1;
-        std::string merged_text = candidates[i].fullText;
-        while (j < candidates.size() &&
-               candidates[j].slotKey != "general" &&
-               candidates[j].slotKey == candidates[i].slotKey &&
-               candidates[j].botName == candidates[i].botName) {
-          if (merged_text.size() + candidates[j].fullText.size() < 420) {
-            merged_text += " | " + candidates[j].fullText;
+        sqlite3_finalize(qc);
+      }
+      if (!quick_ok) {
+        sqlite3_exec(db, "REINDEX;", nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "INSERT INTO memories_fts(memories_fts) VALUES('rebuild');", nullptr, nullptr, nullptr);
+        ++stats.healedRows;
+      }
+
+      // Backfill any rows missing 384-d vectors (e.g. migrated from older schema or interrupted write)
+      sqlite3_stmt* missing = nullptr;
+      std::vector<std::pair<int64_t, std::string>> backfill;
+      if (sqlite3_prepare_v2(
+              db,
+              "SELECT id, fact FROM memories WHERE archived = 0 AND (embedding_blob IS NULL OR length(embedding_blob) = 0) LIMIT 24;",
+              -1,
+              &missing,
+              nullptr) == SQLITE_OK) {
+        while (sqlite3_step(missing) == SQLITE_ROW) {
+          const int64_t id = sqlite3_column_int64(missing, 0);
+          const char* fc = reinterpret_cast<const char*>(sqlite3_column_text(missing, 1));
+          if (fc) backfill.emplace_back(id, fc);
+        }
+        sqlite3_finalize(missing);
+      }
+      if (!backfill.empty() && !should_abort()) {
+        sqlite3_stmt* fix = nullptr;
+        if (sqlite3_prepare_v2(db, "UPDATE memories SET embedding_blob = ? WHERE id = ?;", -1, &fix, nullptr) == SQLITE_OK) {
+          for (const auto& [bid, bfact] : backfill) {
+            const Eigen::VectorXf vec = compute_384d_embedding(bfact);
+            sqlite3_bind_blob(fix, 1, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(fix, 2, bid);
+            if (sqlite3_step(fix) == SQLITE_DONE) ++stats.healedRows;
+            sqlite3_reset(fix);
           }
-          ++j;
+          sqlite3_finalize(fix);
         }
+      }
 
-        const Eigen::VectorXf vec = compute_384d_embedding(merged_text);
-        sqlite3_bind_text(upd, 1, merged_text.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_blob(upd, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(upd, 3, candidates[i].id);
-        if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
-        sqlite3_reset(upd);
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+      sqlite3_exec(
+          db,
+          "DELETE FROM memories_vec WHERE memory_id NOT IN (SELECT id FROM memories WHERE archived = 0);",
+          nullptr,
+          nullptr,
+          nullptr);
+      stats.healedRows += static_cast<size_t>(std::max(0, sqlite3_changes(db)));
+#endif
 
-        for (size_t k = i + 1; k < j; ++k) {
-          sqlite3_bind_int64(arch, 1, candidates[i].id);
-          sqlite3_bind_int64(arch, 2, candidates[k].id);
-          sqlite3_step(arch);
-          sqlite3_reset(arch);
+      // 2. Consolidate high-salience / frequently-recalled Hippocampus episodes into Long-Term RAG
+      struct EpisodeRow {
+        int64_t id = 0;
+        std::string slotKey;
+        std::string botName;
+        std::string fullText;
+      };
+      std::vector<EpisodeRow> candidates;
+      HippocampusCompressor comp;
+
+      sqlite3_stmt* sel = nullptr;
+      if (sqlite3_prepare_v2(
+              db,
+              "SELECT id, slot_key, bot_name, fact, zstd_blob FROM memories "
+              "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 "
+              "AND (salience >= 0.70 OR access_count >= 2) "
+              "ORDER BY slot_key ASC, id ASC LIMIT ?;",
+              -1,
+              &sel,
+              nullptr) == SQLITE_OK) {
+        sqlite3_bind_int(sel, 1, static_cast<int>(max_batch));
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+          if (should_abort()) {
+            stats.abortedEarly = true;
+            break;
+          }
+          const int64_t id = sqlite3_column_int64(sel, 0);
+          const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
+          const char* bot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 2));
+          const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 3));
+          const void* z_ptr = sqlite3_column_blob(sel, 4);
+          const int z_bytes = sqlite3_column_bytes(sel, 4);
+          std::string text = comp.decompress_episode(z_ptr, static_cast<size_t>(std::max(0, z_bytes)));
+          if (text.empty() && fact_c) text = fact_c;
+          candidates.push_back({id, slot_c ? slot_c : "general", bot_c ? bot_c : "global", text});
         }
-        i = j;
+        sqlite3_finalize(sel);
+      }
+
+      if (!stats.abortedEarly && !candidates.empty()) {
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        sqlite3_stmt* upd = nullptr;
+        sqlite3_stmt* arch = nullptr;
+        const bool upd_ok = sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
+            "fact = ?, embedding_blob = ?, consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
+            -1,
+            &upd,
+            nullptr) == SQLITE_OK;
+        const bool arch_ok = sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET archived = 1, consolidated = 1, superseded_by = ? WHERE id = ?;",
+            -1,
+            &arch,
+            nullptr) == SQLITE_OK;
+
+        if (upd_ok && arch_ok) {
+          size_t i = 0;
+          while (i < candidates.size()) {
+            if (should_abort()) {
+              stats.abortedEarly = true;
+              break;
+            }
+            size_t j = i + 1;
+            std::string merged_text = candidates[i].fullText;
+            while (j < candidates.size() &&
+                   candidates[j].slotKey != "general" &&
+                   candidates[j].slotKey == candidates[i].slotKey &&
+                   candidates[j].botName == candidates[i].botName) {
+              if (merged_text.size() + candidates[j].fullText.size() < 420) {
+                merged_text += " | " + candidates[j].fullText;
+              }
+              ++j;
+            }
+
+            const Eigen::VectorXf vec = compute_384d_embedding(merged_text);
+            sqlite3_bind_text(upd, 1, merged_text.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_blob(upd, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(upd, 3, candidates[i].id);
+            if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
+            sqlite3_reset(upd);
+
+            for (size_t k = i + 1; k < j; ++k) {
+              sqlite3_bind_int64(arch, 1, candidates[i].id);
+              sqlite3_bind_int64(arch, 2, candidates[k].id);
+              sqlite3_step(arch);
+              sqlite3_reset(arch);
+            }
+            i = j;
+          }
+        }
+        if (upd) sqlite3_finalize(upd);
+        if (arch) sqlite3_finalize(arch);
+
+        if (stats.abortedEarly) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          stats.promotedCount = 0;
+        } else {
+          sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        }
+      }
+
+      if (!stats.abortedEarly) {
+        sqlite3_exec(
+            db,
+            "DELETE FROM memories WHERE (archived = 1 AND created_at < datetime('now', '-14 days')) "
+            "OR (salience < 0.45 AND access_count = 0 AND created_at < datetime('now', '-7 days'));",
+            nullptr,
+            nullptr,
+            nullptr);
+        stats.prunedCount = static_cast<size_t>(std::max(0, sqlite3_changes(db)));
+        sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
+
+        // Self-heal WAL bloat: truncate if WAL exceeds 16 MB or when device is charging
+        std::error_code wal_ec;
+        const auto wal_bytes = fs::exists(sqlite_path + "-wal", wal_ec) ? fs::file_size(sqlite_path + "-wal", wal_ec) : 0;
+        const int ckpt_mode = (device_charging || wal_bytes > (16ULL * 1024ULL * 1024ULL))
+                                  ? SQLITE_CHECKPOINT_TRUNCATE
+                                  : SQLITE_CHECKPOINT_PASSIVE;
+        sqlite3_wal_checkpoint_v2(db, nullptr, ckpt_mode, nullptr, nullptr);
+        if (device_charging) {
+          sqlite3_exec(db, "PRAGMA incremental_vacuum(64);", nullptr, nullptr, nullptr);
+        }
+      }
+
+      sqlite3_db_release_memory(db);
+    }
+  }
+
+  // 3. LMDB stale reader-lock recovery (prevents Android killed PIDs from blocking Soul/Gotcha writes)
+  if (!should_abort()) {
+    const std::string lmdb_dir = runtime_root + "/soul_lmdb";
+    std::error_code ec;
+    if (fs::exists(lmdb_dir, ec)) {
+      MDB_env* env = nullptr;
+      if (mdb_env_create(&env) == 0 && env) {
+        mdb_env_set_mapsize(env, 16ULL * 1024ULL * 1024ULL);
+        if (mdb_env_open(env, lmdb_dir.c_str(), 0, 0600) == 0) {
+          int dead = 0;
+          if (mdb_reader_check(env, &dead) == 0 && dead > 0) {
+            stats.clearedStaleLocks = static_cast<size_t>(dead);
+          }
+          mdb_env_sync(env, 0);
+        }
+        mdb_env_close(env);
       }
     }
-    if (upd) sqlite3_finalize(upd);
-    if (arch) sqlite3_finalize(arch);
+  }
 
-    if (stats.abortedEarly) {
-      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
-      stats.promotedCount = 0;
-    } else {
-      sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+  // 4. Trim RAM short-term session history (>2h idle) + LRU-evict oversized KV cache (>256 MB) & stale temp artifacts
+  (void)ShortTermMemoryBuffer::instance().prune_idle_sessions(7200000);
+
+  if (!should_abort()) {
+    std::error_code ec;
+    const std::string kv_dir = runtime_root + "/kv_cache";
+    if (fs::exists(kv_dir, ec)) {
+      struct KvFile {
+        fs::path path;
+        uintmax_t size;
+        fs::file_time_type mtime;
+      };
+      std::vector<KvFile> kv_files;
+      uintmax_t total_kv_bytes = 0;
+      for (const auto& entry : fs::directory_iterator(kv_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const uintmax_t sz = entry.file_size(ec);
+        total_kv_bytes += sz;
+        kv_files.push_back({entry.path(), sz, entry.last_write_time(ec)});
+      }
+      constexpr uintmax_t kMaxKvCacheBytes = 256ULL * 1024ULL * 1024ULL;
+      if (total_kv_bytes > kMaxKvCacheBytes) {
+        std::sort(kv_files.begin(), kv_files.end(), [](const KvFile& a, const KvFile& b) {
+          return a.mtime < b.mtime;
+        });
+        for (const auto& kf : kv_files) {
+          if (total_kv_bytes <= (192ULL * 1024ULL * 1024ULL)) break;
+          if (fs::remove(kf.path, ec)) {
+            total_kv_bytes -= kf.size;
+            ++stats.cleanedFiles;
+          }
+        }
+      }
+    }
+
+    const std::string gen_dir = runtime_root + "/generated";
+    if (fs::exists(gen_dir, ec)) {
+      const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+      for (const auto& entry : fs::directory_iterator(gen_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.last_write_time(ec) < cutoff) {
+          if (fs::remove(entry.path(), ec)) ++stats.cleanedFiles;
+        }
+      }
     }
   }
 
-  if (!stats.abortedEarly) {
-    // Prune archived history (>14 days) AND expired low-salience never-recalled episodes (>7 days)
-    sqlite3_exec(
-        db,
-        "DELETE FROM memories WHERE (archived = 1 AND created_at < datetime('now', '-14 days')) "
-        "OR (salience < 0.45 AND access_count = 0 AND created_at < datetime('now', '-7 days'));",
-        nullptr,
-        nullptr,
-        nullptr);
-    stats.prunedCount = static_cast<size_t>(sqlite3_changes(db));
-    sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
-    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  // 5. Probe Proot worker health & auto-restart Maths daemon if socket fell asleep while charging
+  if (!should_abort()) {
+    auto ping_sock = [](const char* path) {
+      const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      if (fd < 0) return false;
+      struct timeval tv{0, 250000};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      sockaddr_un addr{};
+      addr.sun_family = AF_UNIX;
+      std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+      const bool ok = (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+      ::close(fd);
+      return ok;
+    };
+    const bool proot_ok = ping_sock("/tmp/lilith_proot_worker.sock");
+    const bool maths_ok = ping_sock("/tmp/lilith_maths_daemon.sock");
+    stats.workerHealthy = proot_ok && maths_ok;
+    if (proot_ok && !maths_ok && device_charging) {
+      const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      if (fd >= 0) {
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+          const char* cmd = "nohup python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &
+";
+          ::send(fd, cmd, std::strlen(cmd), 0);
+          stats.workerHealthy = true;
+        }
+        ::close(fd);
+      }
+    }
   }
 
-  sqlite3_db_release_memory(db);
+  // 6. Release fragmented native mimalloc arenas back to Android OS cleanly
+#if defined(LILITH_HAS_MIMALLOC_HEADER)
+  mi_collect(true);
+  stats.heapTrimmed = true;
+#endif
+
   return stats;
 }
 
@@ -1038,7 +1247,7 @@ std::vector<std::string> query_workspace_rag(
 
   auto extract_symbol_chunks = [](const std::string& source) -> std::vector<std::string> {
     static const RE2 kDeclRx(
-        "(?:^|\n)\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\s+auto)\b[^\n]{0,100}");
+        "(?:^|\\n)\\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\\s+auto)\\b[^\\n]{0,100}");
     std::vector<std::string> blocks;
     re2::StringPiece sp(source);
     std::istringstream iss(source);

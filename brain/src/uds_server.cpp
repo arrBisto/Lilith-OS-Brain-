@@ -137,6 +137,7 @@ void UdsServer::sleep_consolidation_loop() {
 
     core::pin_thread_cluster(core::CoreCluster::LittleCores, false);
     memory::SleepConsolidator consolidator;
+    const bool charging = device_charging_.load(std::memory_order_relaxed);
     auto stats = consolidator.run_idle_pass(
         fallback_dir_ + "/memory.db",
         [this]() {
@@ -145,11 +146,26 @@ void UdsServer::sleep_consolidation_loop() {
                  active_infer_tasks_.load(std::memory_order_relaxed) > 0 ||
                  read_mem_available_mb() < kMinMemAvailableMb;
         },
-        10);
+        10,
+        charging,
+        fallback_dir_);
 
-    if (stats.promotedCount > 0 || stats.prunedCount > 0) {
-      spdlog::info("SleepConsolidator (LITTLE cores): promoted={} pruned={} aborted={}",
-                   stats.promotedCount, stats.prunedCount, stats.abortedEarly);
+    if (!stats.abortedEarly) {
+      core::wake_warmup_after_sleep();
+    }
+
+    if (stats.promotedCount > 0 || stats.prunedCount > 0 || stats.healedRows > 0 ||
+        stats.clearedStaleLocks > 0 || stats.cleanedFiles > 0 || !stats.workerHealthy) {
+      spdlog::info(
+          "SleepConsolidator (LITTLE): promoted={} pruned={} healed={} lmdbLocks={} cleanedFiles={} heapTrimmed={} workerOk={} aborted={}",
+          stats.promotedCount,
+          stats.prunedCount,
+          stats.healedRows,
+          stats.clearedStaleLocks,
+          stats.cleanedFiles,
+          stats.heapTrimmed,
+          stats.workerHealthy,
+          stats.abortedEarly);
     }
   }
 }

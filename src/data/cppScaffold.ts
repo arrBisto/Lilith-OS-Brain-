@@ -628,6 +628,7 @@ enum class CoreCluster { BigCores, LittleCores };
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled);
+void wake_warmup_after_sleep();
 void set_shared_output_root(const std::string& app_files_dir);
 std::string get_shared_output_root();
 
@@ -684,6 +685,7 @@ class ShortTermMemoryBuffer {
       size_t max_turns = 8,
       size_t max_chars = 3600) const;
   void clear_session(const std::string& session_key);
+  size_t prune_idle_sessions(int64_t max_idle_ms = 7200000);
 
  private:
   ShortTermMemoryBuffer() = default;
@@ -694,6 +696,11 @@ class ShortTermMemoryBuffer {
 struct SleepConsolidationStats {
   size_t promotedCount = 0;
   size_t prunedCount = 0;
+  size_t healedRows = 0;
+  size_t clearedStaleLocks = 0;
+  size_t cleanedFiles = 0;
+  bool workerHealthy = true;
+  bool heapTrimmed = false;
   bool abortedEarly = false;
 };
 
@@ -723,7 +730,9 @@ class SleepConsolidator {
   SleepConsolidationStats run_idle_pass(
       const std::string& sqlite_path,
       const std::function<bool()>& should_abort,
-      size_t max_batch = 10) const;
+      size_t max_batch = 10,
+      bool device_charging = false,
+      const std::string& runtime_root = "/tmp/lilith_os") const;
 };
 
 std::vector<std::string> query_tool_rag(
@@ -789,16 +798,29 @@ class MathsEngine {
   double numerical_derivative(const std::string& expression, double x_val, double h = 1e-5) const;
   double numerical_integral(const std::string& expression, double a, double b, int panels = 64) const;
   double solve_root_newton(const std::string& expression, double initial_guess, int max_iter = 24) const;
+  double solve_root_brent(const std::string& expression, double a, double b, double tol = 1e-10, int max_iter = 64) const;
+
+  EvalResult solve_quadratic_with_steps(double a, double b, double c) const;
+  EvalResult solve_polynomial_companion(const std::vector<double>& coeffs_desc) const;
+  EvalResult solve_modular_pow(const std::string& base_dec, const std::string& exp_dec, const std::string& mod_dec) const;
+  EvalResult solve_mod_inverse(const std::string& a_dec, const std::string& mod_dec) const;
+  EvalResult factor_integer_steps(uint64_t n) const;
+  EvalResult solve_crt_steps(const std::vector<std::pair<int64_t, int64_t>>& congruences) const;
 
   std::string solve_linear_system(const std::vector<std::vector<double>>& a, const std::vector<double>& b) const;
   std::string kinematics_projectile(double speed_mps, double angle_deg, double g = 9.80665) const;
   EvalResult convert_units(double val, const std::string& from_unit, const std::string& to_unit) const;
 
-  // Reverse Engineering (REA) binary, ARM64 & crypto toolkit
+  // Reverse Engineering (REA) binary, ARM64, entropy & cipher/crypto toolkit
   EvalResult inspect_binary_value(uint64_t val) const;
   EvalResult decode_arm64_offset(uint64_t pc, int64_t imm, bool is_adrp) const;
   double shannon_entropy(const std::vector<uint8_t>& bytes) const;
   std::string identify_crypto_magic(uint32_t magic) const;
+  EvalResult scan_blob_entropy(const std::string& file_path, size_t window_size = 256) const;
+  EvalResult auto_decipher(const std::string& input) const;
+  EvalResult identify_and_verify_hash(const std::string& hash_or_jwt, const std::string& candidate = "") const;
+  EvalResult encrypt_xchacha20_argon2(const std::string& plaintext, const std::string& passphrase) const;
+  EvalResult decrypt_xchacha20_argon2(const std::string& b64_blob, const std::string& passphrase) const;
 
   // Games & Game Physics solvers (GLM + tinygltf)
   EvalResult inspect_gltf_budget(const std::string& gltf_or_glb_path) const;
@@ -814,7 +836,10 @@ class MathsEngine {
   EvalResult android_dp_to_px(double dp, const std::string& density_bucket = "xxhdpi") const;
   EvalResult parse_cidr_subnet(const std::string& cidr) const;
 
-  std::string evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op = "simplify") const;
+  std::string evaluate_sympy_proot(
+      const std::string& sympy_expr,
+      const std::string& op = "simplify",
+      const std::string& vars = "x") const;
   EvalResult try_pre_llm_solve(const std::string& prompt) const;
 
  private:
@@ -1386,6 +1411,7 @@ void UdsServer::sleep_consolidation_loop() {
 
     core::pin_thread_cluster(core::CoreCluster::LittleCores, false);
     memory::SleepConsolidator consolidator;
+    const bool charging = device_charging_.load(std::memory_order_relaxed);
     auto stats = consolidator.run_idle_pass(
         fallback_dir_ + "/memory.db",
         [this]() {
@@ -1394,11 +1420,26 @@ void UdsServer::sleep_consolidation_loop() {
                  active_infer_tasks_.load(std::memory_order_relaxed) > 0 ||
                  read_mem_available_mb() < kMinMemAvailableMb;
         },
-        10);
+        10,
+        charging,
+        fallback_dir_);
 
-    if (stats.promotedCount > 0 || stats.prunedCount > 0) {
-      spdlog::info("SleepConsolidator (LITTLE cores): promoted={} pruned={} aborted={}",
-                   stats.promotedCount, stats.prunedCount, stats.abortedEarly);
+    if (!stats.abortedEarly) {
+      core::wake_warmup_after_sleep();
+    }
+
+    if (stats.promotedCount > 0 || stats.prunedCount > 0 || stats.healedRows > 0 ||
+        stats.clearedStaleLocks > 0 || stats.cleanedFiles > 0 || !stats.workerHealthy) {
+      spdlog::info(
+          "SleepConsolidator (LITTLE): promoted={} pruned={} healed={} lmdbLocks={} cleanedFiles={} heapTrimmed={} workerOk={} aborted={}",
+          stats.promotedCount,
+          stats.prunedCount,
+          stats.healedRows,
+          stats.clearedStaleLocks,
+          stats.cleanedFiles,
+          stats.heapTrimmed,
+          stats.workerHealthy,
+          stats.abortedEarly);
     }
   }
 }
@@ -2350,6 +2391,16 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
   pin_thread_cluster(CoreCluster::BigCores, thermal_throttled);
   ResidentRuntime::instance().warm_voice_path(bot_name, model_id, thermal_throttled);
   memory::warmup_sqlite_wal();
+}
+
+void wake_warmup_after_sleep() {
+  memory::warmup_sqlite_wal();
+  // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
+  const char* grimoire_path = "/opt/lilith/grimoire/grimoire.bin";
+  if (std::filesystem::exists(grimoire_path)) {
+    maths::MathsEngine::instance().load_grimoire(grimoire_path);
+  }
+  (void)ResidentRuntime::instance().get_or_load_soul("Lilith");
 }
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled) {
@@ -3712,6 +3763,16 @@ void execute_infer_task(
 
 #include <lmdb.h>
 #include <sqlite3.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#if defined(__has_include)
+#  if __has_include(<mimalloc.h>)
+#    define LILITH_HAS_MIMALLOC_HEADER 1
+#    include <mimalloc.h>
+#  endif
+#endif
 #if defined(LILITH_ENABLE_SQLITE_VEC) && defined(__has_include)
 #  if __has_include(<sqlite-vec.h>)
 #    define LILITH_HAS_SQLITE_VEC_HEADER 1
@@ -3733,6 +3794,7 @@ void execute_infer_task(
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -3966,6 +4028,25 @@ std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
 void ShortTermMemoryBuffer::clear_session(const std::string& session_key) {
   std::lock_guard<std::mutex> lock(state().mu);
   state().sessions.erase(session_key);
+}
+
+size_t ShortTermMemoryBuffer::prune_idle_sessions(int64_t max_idle_ms) {
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  std::lock_guard<std::mutex> lock(state().mu);
+  size_t erased = 0;
+  for (auto it = state().sessions.begin(); it != state().sessions.end();) {
+    const auto& dq = it->second;
+    const bool stale = dq.empty() || (now_ms - dq.back().timestampMs > max_idle_ms);
+    if (stale) {
+      it = state().sessions.erase(it);
+      ++erased;
+    } else {
+      ++it;
+    }
+  }
+  return erased;
 }
 
 void warmup_sqlite_wal(const std::string& sqlite_path) {
@@ -4512,133 +4593,311 @@ std::vector<std::string> MemoryRouter::recall_relevant(
 SleepConsolidationStats SleepConsolidator::run_idle_pass(
     const std::string& sqlite_path,
     const std::function<bool()>& should_abort,
-    size_t max_batch) const {
+    size_t max_batch,
+    bool device_charging,
+    const std::string& runtime_root) const {
   SleepConsolidationStats stats;
-  if (should_abort() || !std::filesystem::exists(sqlite_path)) return stats;
+  if (should_abort()) return stats;
 
-  // Lightweight SQLite WAL pass (<4 MB RSS): never maps GGUF or MiniLM weights during background idle
-  std::unique_lock<std::mutex> lock;
-  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
-  if (!db) return stats;
+  namespace fs = std::filesystem;
 
-  struct EpisodeRow {
-    int64_t id = 0;
-    std::string slotKey;
-    std::string botName;
-    std::string fullText;
-  };
-  std::vector<EpisodeRow> candidates;
-  HippocampusCompressor comp;
-
-  sqlite3_stmt* sel = nullptr;
-  if (sqlite3_prepare_v2(
-          db,
-          "SELECT id, slot_key, bot_name, fact, zstd_blob FROM memories "
-          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 "
-          "AND (salience >= 0.70 OR access_count >= 2) "
-          "ORDER BY slot_key ASC, id ASC LIMIT ?;",
-          -1,
-          &sel,
-          nullptr) == SQLITE_OK) {
-    sqlite3_bind_int(sel, 1, static_cast<int>(max_batch));
-    while (sqlite3_step(sel) == SQLITE_ROW) {
-      if (should_abort()) {
-        stats.abortedEarly = true;
-        break;
-      }
-      const int64_t id = sqlite3_column_int64(sel, 0);
-      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
-      const char* bot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 2));
-      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 3));
-      const void* z_ptr = sqlite3_column_blob(sel, 4);
-      const int z_bytes = sqlite3_column_bytes(sel, 4);
-      std::string text = comp.decompress_episode(z_ptr, static_cast<size_t>(std::max(0, z_bytes)));
-      if (text.empty() && fact_c) text = fact_c;
-      candidates.push_back({id, slot_c ? slot_c : "general", bot_c ? bot_c : "global", text});
-    }
-    sqlite3_finalize(sel);
-  }
-
-  // Group consecutive episodes sharing a non-general slot_key and merge into one dense Long-Term memory
-  if (!stats.abortedEarly && !candidates.empty()) {
-    sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    sqlite3_stmt* upd = nullptr;
-    sqlite3_stmt* arch = nullptr;
-    const bool upd_ok = sqlite3_prepare_v2(
-        db,
-        "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
-        "fact = ?, embedding_blob = ?, consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
-        -1,
-        &upd,
-        nullptr) == SQLITE_OK;
-    const bool arch_ok = sqlite3_prepare_v2(
-        db,
-        "UPDATE memories SET archived = 1, consolidated = 1, superseded_by = ? WHERE id = ?;",
-        -1,
-        &arch,
-        nullptr) == SQLITE_OK;
-
-    if (upd_ok && arch_ok) {
-      size_t i = 0;
-      while (i < candidates.size()) {
-        if (should_abort()) {
-          stats.abortedEarly = true;
-          break;
+  // 1. Self-heal SQLite integrity, FTS5 desyncs, missing embeddings & orphaned vec0 entries
+  if (fs::exists(sqlite_path)) {
+    std::unique_lock<std::mutex> lock;
+    sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+    if (db) {
+      bool quick_ok = true;
+      sqlite3_stmt* qc = nullptr;
+      if (sqlite3_prepare_v2(db, "PRAGMA quick_check(1);", -1, &qc, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(qc) == SQLITE_ROW) {
+          const char* res = reinterpret_cast<const char*>(sqlite3_column_text(qc, 0));
+          quick_ok = (res != nullptr && std::string(res) == "ok");
         }
-        size_t j = i + 1;
-        std::string merged_text = candidates[i].fullText;
-        while (j < candidates.size() &&
-               candidates[j].slotKey != "general" &&
-               candidates[j].slotKey == candidates[i].slotKey &&
-               candidates[j].botName == candidates[i].botName) {
-          if (merged_text.size() + candidates[j].fullText.size() < 420) {
-            merged_text += " | " + candidates[j].fullText;
+        sqlite3_finalize(qc);
+      }
+      if (!quick_ok) {
+        sqlite3_exec(db, "REINDEX;", nullptr, nullptr, nullptr);
+        sqlite3_exec(db, "INSERT INTO memories_fts(memories_fts) VALUES('rebuild');", nullptr, nullptr, nullptr);
+        ++stats.healedRows;
+      }
+
+      // Backfill any rows missing 384-d vectors (e.g. migrated from older schema or interrupted write)
+      sqlite3_stmt* missing = nullptr;
+      std::vector<std::pair<int64_t, std::string>> backfill;
+      if (sqlite3_prepare_v2(
+              db,
+              "SELECT id, fact FROM memories WHERE archived = 0 AND (embedding_blob IS NULL OR length(embedding_blob) = 0) LIMIT 24;",
+              -1,
+              &missing,
+              nullptr) == SQLITE_OK) {
+        while (sqlite3_step(missing) == SQLITE_ROW) {
+          const int64_t id = sqlite3_column_int64(missing, 0);
+          const char* fc = reinterpret_cast<const char*>(sqlite3_column_text(missing, 1));
+          if (fc) backfill.emplace_back(id, fc);
+        }
+        sqlite3_finalize(missing);
+      }
+      if (!backfill.empty() && !should_abort()) {
+        sqlite3_stmt* fix = nullptr;
+        if (sqlite3_prepare_v2(db, "UPDATE memories SET embedding_blob = ? WHERE id = ?;", -1, &fix, nullptr) == SQLITE_OK) {
+          for (const auto& [bid, bfact] : backfill) {
+            const Eigen::VectorXf vec = compute_384d_embedding(bfact);
+            sqlite3_bind_blob(fix, 1, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(fix, 2, bid);
+            if (sqlite3_step(fix) == SQLITE_DONE) ++stats.healedRows;
+            sqlite3_reset(fix);
           }
-          ++j;
+          sqlite3_finalize(fix);
         }
+      }
 
-        const Eigen::VectorXf vec = compute_384d_embedding(merged_text);
-        sqlite3_bind_text(upd, 1, merged_text.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_blob(upd, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(upd, 3, candidates[i].id);
-        if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
-        sqlite3_reset(upd);
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+      sqlite3_exec(
+          db,
+          "DELETE FROM memories_vec WHERE memory_id NOT IN (SELECT id FROM memories WHERE archived = 0);",
+          nullptr,
+          nullptr,
+          nullptr);
+      stats.healedRows += static_cast<size_t>(std::max(0, sqlite3_changes(db)));
+#endif
 
-        for (size_t k = i + 1; k < j; ++k) {
-          sqlite3_bind_int64(arch, 1, candidates[i].id);
-          sqlite3_bind_int64(arch, 2, candidates[k].id);
-          sqlite3_step(arch);
-          sqlite3_reset(arch);
+      // 2. Consolidate high-salience / frequently-recalled Hippocampus episodes into Long-Term RAG
+      struct EpisodeRow {
+        int64_t id = 0;
+        std::string slotKey;
+        std::string botName;
+        std::string fullText;
+      };
+      std::vector<EpisodeRow> candidates;
+      HippocampusCompressor comp;
+
+      sqlite3_stmt* sel = nullptr;
+      if (sqlite3_prepare_v2(
+              db,
+              "SELECT id, slot_key, bot_name, fact, zstd_blob FROM memories "
+              "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 "
+              "AND (salience >= 0.70 OR access_count >= 2) "
+              "ORDER BY slot_key ASC, id ASC LIMIT ?;",
+              -1,
+              &sel,
+              nullptr) == SQLITE_OK) {
+        sqlite3_bind_int(sel, 1, static_cast<int>(max_batch));
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+          if (should_abort()) {
+            stats.abortedEarly = true;
+            break;
+          }
+          const int64_t id = sqlite3_column_int64(sel, 0);
+          const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
+          const char* bot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 2));
+          const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 3));
+          const void* z_ptr = sqlite3_column_blob(sel, 4);
+          const int z_bytes = sqlite3_column_bytes(sel, 4);
+          std::string text = comp.decompress_episode(z_ptr, static_cast<size_t>(std::max(0, z_bytes)));
+          if (text.empty() && fact_c) text = fact_c;
+          candidates.push_back({id, slot_c ? slot_c : "general", bot_c ? bot_c : "global", text});
         }
-        i = j;
+        sqlite3_finalize(sel);
+      }
+
+      if (!stats.abortedEarly && !candidates.empty()) {
+        sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+        sqlite3_stmt* upd = nullptr;
+        sqlite3_stmt* arch = nullptr;
+        const bool upd_ok = sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
+            "fact = ?, embedding_blob = ?, consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
+            -1,
+            &upd,
+            nullptr) == SQLITE_OK;
+        const bool arch_ok = sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET archived = 1, consolidated = 1, superseded_by = ? WHERE id = ?;",
+            -1,
+            &arch,
+            nullptr) == SQLITE_OK;
+
+        if (upd_ok && arch_ok) {
+          size_t i = 0;
+          while (i < candidates.size()) {
+            if (should_abort()) {
+              stats.abortedEarly = true;
+              break;
+            }
+            size_t j = i + 1;
+            std::string merged_text = candidates[i].fullText;
+            while (j < candidates.size() &&
+                   candidates[j].slotKey != "general" &&
+                   candidates[j].slotKey == candidates[i].slotKey &&
+                   candidates[j].botName == candidates[i].botName) {
+              if (merged_text.size() + candidates[j].fullText.size() < 420) {
+                merged_text += " | " + candidates[j].fullText;
+              }
+              ++j;
+            }
+
+            const Eigen::VectorXf vec = compute_384d_embedding(merged_text);
+            sqlite3_bind_text(upd, 1, merged_text.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_blob(upd, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(upd, 3, candidates[i].id);
+            if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
+            sqlite3_reset(upd);
+
+            for (size_t k = i + 1; k < j; ++k) {
+              sqlite3_bind_int64(arch, 1, candidates[i].id);
+              sqlite3_bind_int64(arch, 2, candidates[k].id);
+              sqlite3_step(arch);
+              sqlite3_reset(arch);
+            }
+            i = j;
+          }
+        }
+        if (upd) sqlite3_finalize(upd);
+        if (arch) sqlite3_finalize(arch);
+
+        if (stats.abortedEarly) {
+          sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
+          stats.promotedCount = 0;
+        } else {
+          sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+        }
+      }
+
+      if (!stats.abortedEarly) {
+        sqlite3_exec(
+            db,
+            "DELETE FROM memories WHERE (archived = 1 AND created_at < datetime('now', '-14 days')) "
+            "OR (salience < 0.45 AND access_count = 0 AND created_at < datetime('now', '-7 days'));",
+            nullptr,
+            nullptr,
+            nullptr);
+        stats.prunedCount = static_cast<size_t>(std::max(0, sqlite3_changes(db)));
+        sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
+
+        // Self-heal WAL bloat: truncate if WAL exceeds 16 MB or when device is charging
+        std::error_code wal_ec;
+        const auto wal_bytes = fs::exists(sqlite_path + "-wal", wal_ec) ? fs::file_size(sqlite_path + "-wal", wal_ec) : 0;
+        const int ckpt_mode = (device_charging || wal_bytes > (16ULL * 1024ULL * 1024ULL))
+                                  ? SQLITE_CHECKPOINT_TRUNCATE
+                                  : SQLITE_CHECKPOINT_PASSIVE;
+        sqlite3_wal_checkpoint_v2(db, nullptr, ckpt_mode, nullptr, nullptr);
+        if (device_charging) {
+          sqlite3_exec(db, "PRAGMA incremental_vacuum(64);", nullptr, nullptr, nullptr);
+        }
+      }
+
+      sqlite3_db_release_memory(db);
+    }
+  }
+
+  // 3. LMDB stale reader-lock recovery (prevents Android killed PIDs from blocking Soul/Gotcha writes)
+  if (!should_abort()) {
+    const std::string lmdb_dir = runtime_root + "/soul_lmdb";
+    std::error_code ec;
+    if (fs::exists(lmdb_dir, ec)) {
+      MDB_env* env = nullptr;
+      if (mdb_env_create(&env) == 0 && env) {
+        mdb_env_set_mapsize(env, 16ULL * 1024ULL * 1024ULL);
+        if (mdb_env_open(env, lmdb_dir.c_str(), 0, 0600) == 0) {
+          int dead = 0;
+          if (mdb_reader_check(env, &dead) == 0 && dead > 0) {
+            stats.clearedStaleLocks = static_cast<size_t>(dead);
+          }
+          mdb_env_sync(env, 0);
+        }
+        mdb_env_close(env);
       }
     }
-    if (upd) sqlite3_finalize(upd);
-    if (arch) sqlite3_finalize(arch);
+  }
 
-    if (stats.abortedEarly) {
-      sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
-      stats.promotedCount = 0;
-    } else {
-      sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr);
+  // 4. Trim RAM short-term session history (>2h idle) + LRU-evict oversized KV cache (>256 MB) & stale temp artifacts
+  (void)ShortTermMemoryBuffer::instance().prune_idle_sessions(7200000);
+
+  if (!should_abort()) {
+    std::error_code ec;
+    const std::string kv_dir = runtime_root + "/kv_cache";
+    if (fs::exists(kv_dir, ec)) {
+      struct KvFile {
+        fs::path path;
+        uintmax_t size;
+        fs::file_time_type mtime;
+      };
+      std::vector<KvFile> kv_files;
+      uintmax_t total_kv_bytes = 0;
+      for (const auto& entry : fs::directory_iterator(kv_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const uintmax_t sz = entry.file_size(ec);
+        total_kv_bytes += sz;
+        kv_files.push_back({entry.path(), sz, entry.last_write_time(ec)});
+      }
+      constexpr uintmax_t kMaxKvCacheBytes = 256ULL * 1024ULL * 1024ULL;
+      if (total_kv_bytes > kMaxKvCacheBytes) {
+        std::sort(kv_files.begin(), kv_files.end(), [](const KvFile& a, const KvFile& b) {
+          return a.mtime < b.mtime;
+        });
+        for (const auto& kf : kv_files) {
+          if (total_kv_bytes <= (192ULL * 1024ULL * 1024ULL)) break;
+          if (fs::remove(kf.path, ec)) {
+            total_kv_bytes -= kf.size;
+            ++stats.cleanedFiles;
+          }
+        }
+      }
+    }
+
+    const std::string gen_dir = runtime_root + "/generated";
+    if (fs::exists(gen_dir, ec)) {
+      const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+      for (const auto& entry : fs::directory_iterator(gen_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        if (entry.last_write_time(ec) < cutoff) {
+          if (fs::remove(entry.path(), ec)) ++stats.cleanedFiles;
+        }
+      }
     }
   }
 
-  if (!stats.abortedEarly) {
-    // Prune archived history (>14 days) AND expired low-salience never-recalled episodes (>7 days)
-    sqlite3_exec(
-        db,
-        "DELETE FROM memories WHERE (archived = 1 AND created_at < datetime('now', '-14 days')) "
-        "OR (salience < 0.45 AND access_count = 0 AND created_at < datetime('now', '-7 days'));",
-        nullptr,
-        nullptr,
-        nullptr);
-    stats.prunedCount = static_cast<size_t>(sqlite3_changes(db));
-    sqlite3_exec(db, "PRAGMA optimize;", nullptr, nullptr, nullptr);
-    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  // 5. Probe Proot worker health & auto-restart Maths daemon if socket fell asleep while charging
+  if (!should_abort()) {
+    auto ping_sock = [](const char* path) {
+      const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      if (fd < 0) return false;
+      struct timeval tv{0, 250000};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      sockaddr_un addr{};
+      addr.sun_family = AF_UNIX;
+      std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+      const bool ok = (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+      ::close(fd);
+      return ok;
+    };
+    const bool proot_ok = ping_sock("/tmp/lilith_proot_worker.sock");
+    const bool maths_ok = ping_sock("/tmp/lilith_maths_daemon.sock");
+    stats.workerHealthy = proot_ok && maths_ok;
+    if (proot_ok && !maths_ok && device_charging) {
+      const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      if (fd >= 0) {
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+          const char* cmd = "nohup python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &\n";
+          ::send(fd, cmd, std::strlen(cmd), 0);
+          stats.workerHealthy = true;
+        }
+        ::close(fd);
+      }
+    }
   }
 
-  sqlite3_db_release_memory(db);
+  // 6. Release fragmented native mimalloc arenas back to Android OS cleanly
+#if defined(LILITH_HAS_MIMALLOC_HEADER)
+  mi_collect(true);
+  stats.heapTrimmed = true;
+#endif
+
   return stats;
 }
 
@@ -4748,7 +5007,7 @@ std::vector<std::string> query_workspace_rag(
 
   auto extract_symbol_chunks = [](const std::string& source) -> std::vector<std::string> {
     static const RE2 kDeclRx(
-        "(?:^|\\n)\\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\\s+auto)\\b[^\\n]{0,100}");
+        "(?:^|\\\\n)\\\\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\\\\s+auto)\\\\b[^\\\\n]{0,100}");
     std::vector<std::string> blocks;
     re2::StringPiece sp(source);
     std::istringstream iss(source);
@@ -4873,6 +5132,32 @@ struct CordisLuaVm::Impl {
     lua_pop(L, 1);
     return 0;
   }
+
+  static int lua_maths_solve(lua_State* L) {
+    const char* expr = luaL_checkstring(L, 1);
+    const auto res = maths::MathsEngine::instance().try_pre_llm_solve(expr);
+    if (res.ok) {
+      lua_pushstring(L, res.latexOrSummary.c_str());
+    } else {
+      const auto ev = maths::MathsEngine::instance().evaluate_scalar_with_svg(expr);
+      lua_pushstring(L, ev.ok ? ev.latexOrSummary.c_str() : "Expression error");
+    }
+    return 1;
+  }
+
+  static int lua_maths_decipher(lua_State* L) {
+    const char* input = luaL_checkstring(L, 1);
+    const auto res = maths::MathsEngine::instance().auto_decipher(input);
+    lua_pushstring(L, res.ok ? res.latexOrSummary.c_str() : "No decipher match");
+    return 1;
+  }
+
+  static int lua_maths_entropy_scan(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    const auto res = maths::MathsEngine::instance().scan_blob_entropy(path);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
 };
 
 CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl>()) {
@@ -4896,6 +5181,15 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
 
   lua_newtable(impl_->L);
   lua_setfield(impl_->L, -2, "_commands");
+
+  lua_newtable(impl_->L);
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_solve);
+  lua_setfield(impl_->L, -2, "solve");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_decipher);
+  lua_setfield(impl_->L, -2, "decipher");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_entropy_scan);
+  lua_setfield(impl_->L, -2, "entropy_scan");
+  lua_setfield(impl_->L, -2, "maths");
 
   lua_pushstring(impl_->L, "");
   lua_setfield(impl_->L, -2, "workspace");
@@ -5280,13 +5574,202 @@ return plugin
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Persistent Proot Kali Worker Daemon
+# Persistent Proot Kali Worker Daemon + Warm SymPy/SciPy/Z3/gmpy2 Maths Daemon
 # Start once inside Proot: proot-distro login kali -- bash /opt/lilith/scripts/proot_worker.sh
 SOCK_PATH="/tmp/lilith_proot_worker.sock"
-rm -f "$SOCK_PATH"
+MATH_SOCK="/tmp/lilith_maths_daemon.sock"
+rm -f "$SOCK_PATH" "$MATH_SOCK"
+
+if [ -f "/opt/lilith/scripts/proot_maths_daemon.py" ]; then
+  python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &
+fi
 
 echo "Starting Lilith persistent Proot worker on $SOCK_PATH..."
 exec socat UNIX-LISTEN:"$SOCK_PATH",fork,reuseaddr EXEC:"/bin/bash -s"
+`,
+  },
+  {
+    path: 'scripts/proot_maths_daemon.py',
+    language: 'python',
+    subsystem: '04 · Persistent Warm SymPy / SciPy / Z3 / gmpy2 Daemon',
+    summary: 'Keeps SymPy, SciPy, Z3-Solver, and gmpy2 pre-loaded on /tmp/lilith_maths_daemon.sock for <15ms symbolic calculus, step-by-step derivations, SMT solving, and RSA/number theory.',
+    content: `#!/usr/bin/env python3
+"""Persistent warm symbolic maths, step-by-step algebra, Z3 SMT, and gmpy2 daemon."""
+import json
+import os
+import socket
+import threading
+import sympy as sp
+
+try:
+    import gmpy2
+except Exception:
+    gmpy2 = None
+
+try:
+    import z3
+except Exception:
+    z3 = None
+
+SOCK_PATH = "/tmp/lilith_maths_daemon.sock"
+
+
+def build_steps(expr_obj, sym, op):
+    steps = [f"Input: {sp.sstr(expr_obj)}"]
+    if op == "diff":
+        deriv = sp.diff(expr_obj, sym)
+        steps.append(f"Apply differentiation rules wrt {sym}: d/d{sym}({expr_obj}) = {deriv}")
+        simp = sp.simplify(deriv)
+        if simp != deriv:
+            steps.append(f"Simplify: {simp}")
+        return steps, simp
+    if op == "integrate":
+        integ = sp.integrate(expr_obj, sym)
+        steps.append(f"Antiderivative wrt {sym}: ∫({expr_obj}) d{sym} = {integ} + C")
+        simp = sp.simplify(integ)
+        if simp != integ:
+            steps.append(f"Simplify: {simp} + C")
+        return steps, simp
+    if op == "factor":
+        fac = sp.factor(expr_obj)
+        steps.append(f"Factor polynomial: {fac}")
+        return steps, fac
+    if op == "solve" or op == "steps":
+        poly = sp.Poly(expr_obj, sym) if expr_obj.is_polynomial(sym) else None
+        if poly is not None and poly.degree() == 2:
+            a, b, c = poly.all_coeffs()
+            disc = sp.simplify(b**2 - 4 * a * c)
+            steps.append(f"Quadratic coefficients: a={a}, b={b}, c={c}")
+            steps.append(f"Discriminant Δ = b² - 4ac = ({b})² - 4({a})({c}) = {disc}")
+            roots = sp.solve(expr_obj, sym)
+            steps.append(f"Quadratic formula ({sym} = (-b ± √Δ)/(2a)) -> {roots}")
+            return steps, roots
+        fac = sp.factor(expr_obj)
+        if fac != expr_obj:
+            steps.append(f"Factored form: {fac} = 0")
+        sols = sp.solve(expr_obj, sym)
+        steps.append(f"Exact solutions for {sym}: {sols}")
+        return steps, sols
+    res = sp.simplify(expr_obj)
+    steps.append(f"Simplified: {res}")
+    return steps, res
+
+
+def handle_request(payload: dict) -> str:
+    op = str(payload.get("op", "simplify")).strip().lower()
+    raw_expr = str(payload.get("expr", "")).strip()
+    var_names = [v.strip() for v in str(payload.get("vars", "x")).split(",") if v.strip().isidentifier()]
+    if not var_names:
+        var_names = ["x"]
+    local_syms = {name: sp.Symbol(name) for name in var_names}
+    primary = local_syms[var_names[0]]
+
+    if op == "z3_solve":
+        if z3 is None:
+            return "z3-solver not installed in Proot"
+        # Safe linear/modular system format: comma-separated equations over Int/BitVec vars
+        eqs = [e.strip() for e in raw_expr.split(";") if e.strip()]
+        solver = z3.Solver()
+        z3_vars = {name: z3.Int(name) for name in var_names}
+        allowed = dict(z3_vars)
+        for eq in eqs:
+            if "==" in eq:
+                lhs, rhs = eq.split("==", 1)
+                solver.add(eval(lhs, {"__builtins__": {}}, allowed) == eval(rhs, {"__builtins__": {}}, allowed))
+            elif "!=" in eq:
+                lhs, rhs = eq.split("!=", 1)
+                solver.add(eval(lhs, {"__builtins__": {}}, allowed) != eval(rhs, {"__builtins__": {}}, allowed))
+            elif "<=" in eq:
+                lhs, rhs = eq.split("<=", 1)
+                solver.add(eval(lhs, {"__builtins__": {}}, allowed) <= eval(rhs, {"__builtins__": {}}, allowed))
+            elif ">=" in eq:
+                lhs, rhs = eq.split(">=", 1)
+                solver.add(eval(lhs, {"__builtins__": {}}, allowed) >= eval(rhs, {"__builtins__": {}}, allowed))
+        if solver.check() == z3.sat:
+            model = solver.model()
+            return "Z3 SAT: " + ", ".join(f"{d.name()}={model[d]}" for d in model.decls())
+        return "Z3 UNSAT"
+
+    if op == "rsa_crack" and gmpy2 is not None:
+        # Payload "n,e,c" for small-e or Fermat factorization
+        parts = [int(p.strip(), 0) for p in raw_expr.split(",") if p.strip()]
+        if len(parts) >= 3:
+            n, e, c = parts[0], parts[1], parts[2]
+            if e <= 17:
+                root, exact = gmpy2.iroot(c, e)
+                if exact:
+                    return f"Small-e (e={e}) exact root m={int(root)}"
+            a = gmpy2.isqrt(n) + 1
+            for _ in range(50000):
+                b2 = a * a - n
+                b, exact = gmpy2.isqrt_rem(b2)
+                if exact == 0:
+                    p, q = int(a - b), int(a + b)
+                    phi = (p - 1) * (q - 1)
+                    d = int(gmpy2.invert(e, phi))
+                    m = int(pow(c, d, n))
+                    return f"Fermat factor: p={p}, q={q}, d={d}, m={m}"
+                a += 1
+        return "RSA quick-check found no small-e or close-prime factor"
+
+    if "=" in raw_expr and "==" not in raw_expr:
+        lhs, rhs = raw_expr.split("=", 1)
+        expr_obj = sp.sympify(lhs, locals=local_syms) - sp.sympify(rhs, locals=local_syms)
+    else:
+        expr_obj = sp.sympify(raw_expr, locals=local_syms)
+
+    if op in ("steps", "solve", "diff", "integrate", "factor"):
+        steps, res = build_steps(expr_obj, primary, op)
+        return " | ".join(steps) + f" => Result: {res}"
+    if op == "expand":
+        return str(sp.expand(expr_obj))
+    if op == "series":
+        return str(sp.series(expr_obj, primary, 0, 6))
+    if op == "dsolve":
+        f = sp.Function("y")(primary)
+        return str(sp.dsolve(expr_obj, f))
+    return str(sp.simplify(expr_obj))
+
+
+def serve_client(conn: socket.socket):
+    try:
+        chunks = []
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\\n" in data:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return
+        payload = json.loads(raw)
+        resp = handle_request(payload)
+        conn.sendall((resp + "\\n").encode("utf-8"))
+    except Exception as exc:
+        try:
+            conn.sendall((f"MathsDaemon error: {exc}\\n").encode("utf-8"))
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+def main():
+    if os.path.exists(SOCK_PATH):
+        os.unlink(SOCK_PATH)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK_PATH)
+    os.chmod(SOCK_PATH, 0o666)
+    srv.listen(16)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=serve_client, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
 `,
   },
   {
@@ -5308,9 +5791,9 @@ echo "[1/7] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team 
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
   git curl ca-certificates unzip socat nodejs npm python3 python3-pip \\
-  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev
+  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev
 
-pip3 install --no-cache-dir sympy scipy
+pip3 install --no-cache-dir sympy scipy z3-solver gmpy2
 
 echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image, cacert)..."
 curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true
@@ -5866,11 +6349,17 @@ if __name__ == "__main__":
 
 #include <exprtk.hpp>
 #include <Eigen/Dense>
+#include <Eigen/Eigenvalues>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <nlohmann/json.hpp>
 #include <re2/re2.h>
+#include <sodium.h>
+#if defined(LILITH_HAS_OPENSSL)
+#  include <openssl/evp.h>
+#  include <openssl/hmac.h>
+#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -5880,14 +6369,17 @@ if __name__ == "__main__":
 #include <bitset>
 #include <cctype>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -6019,7 +6511,7 @@ std::string fmt_num(double v) {
   return os.str();
 }
 
-// Ultra-fast zero-allocation character guard: keeps normal voice chat at 0.00ms maths overhead
+// Ultra-fast zero-allocation character guard: keeps normal voice chat at 0.00ms maths/crypto overhead
 bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
   for (unsigned char ch : prompt) {
     if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '/' || ch == '^' || ch == '=') {
@@ -6027,7 +6519,419 @@ bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
     }
   }
   return prompt.find("glb") != std::string::npos || prompt.find("gltf") != std::string::npos ||
-         prompt.find("hex") != std::string::npos || prompt.find("spring") != std::string::npos;
+         prompt.find("hex") != std::string::npos || prompt.find("spring") != std::string::npos ||
+         prompt.find("decipher") != std::string::npos || prompt.find("decode") != std::string::npos ||
+         prompt.find("decrypt") != std::string::npos || prompt.find("encrypt") != std::string::npos ||
+         prompt.find("cipher") != std::string::npos || prompt.find("caesar") != std::string::npos ||
+         prompt.find("vigenere") != std::string::npos || prompt.find("rot13") != std::string::npos ||
+         prompt.find("xor") != std::string::npos || prompt.find("base64") != std::string::npos ||
+         prompt.find("hash") != std::string::npos || prompt.find("jwt") != std::string::npos ||
+         prompt.find("entropy") != std::string::npos || prompt.find("factor") != std::string::npos ||
+         prompt.find("sympy") != std::string::npos || prompt.find("z3") != std::string::npos ||
+         prompt.find("differentiate") != std::string::npos || prompt.find("integrate") != std::string::npos;
+}
+
+// Compact arbitrary-precision unsigned BigInt (base-2^32 limbs) for exact RSA/CRT/modpow math
+struct BigUInt {
+  std::vector<uint32_t> limbs;  // little-endian base 2^32
+
+  BigUInt() = default;
+  explicit BigUInt(uint64_t v) {
+    while (v > 0) {
+      limbs.push_back(static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+      v >>= 32;
+    }
+  }
+
+  void trim() {
+    while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+  }
+
+  bool is_zero() const noexcept { return limbs.empty(); }
+
+  int cmp(const BigUInt& o) const noexcept {
+    if (limbs.size() != o.limbs.size()) return limbs.size() < o.limbs.size() ? -1 : 1;
+    for (size_t i = limbs.size(); i-- > 0;) {
+      if (limbs[i] != o.limbs[i]) return limbs[i] < o.limbs[i] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  static BigUInt add(const BigUInt& a, const BigUInt& b) {
+    BigUInt res;
+    const size_t n = std::max(a.limbs.size(), b.limbs.size());
+    res.limbs.resize(n, 0);
+    uint64_t carry = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const uint64_t va = i < a.limbs.size() ? a.limbs[i] : 0;
+      const uint64_t vb = i < b.limbs.size() ? b.limbs[i] : 0;
+      const uint64_t sum = va + vb + carry;
+      res.limbs[i] = static_cast<uint32_t>(sum & 0xFFFFFFFFULL);
+      carry = sum >> 32;
+    }
+    if (carry) res.limbs.push_back(static_cast<uint32_t>(carry));
+    res.trim();
+    return res;
+  }
+
+  static BigUInt sub(const BigUInt& a, const BigUInt& b) {
+    BigUInt res;
+    res.limbs.resize(a.limbs.size(), 0);
+    int64_t borrow = 0;
+    for (size_t i = 0; i < a.limbs.size(); ++i) {
+      const int64_t va = static_cast<int64_t>(a.limbs[i]);
+      const int64_t vb = i < b.limbs.size() ? static_cast<int64_t>(b.limbs[i]) : 0;
+      int64_t cur = va - vb - borrow;
+      if (cur < 0) {
+        cur += (1LL << 32);
+        borrow = 1;
+      } else {
+        borrow = 0;
+      }
+      res.limbs[i] = static_cast<uint32_t>(cur);
+    }
+    res.trim();
+    return res;
+  }
+
+  static BigUInt mul(const BigUInt& a, const BigUInt& b) {
+    if (a.is_zero() || b.is_zero()) return BigUInt{};
+    BigUInt res;
+    res.limbs.assign(a.limbs.size() + b.limbs.size(), 0);
+    for (size_t i = 0; i < a.limbs.size(); ++i) {
+      uint64_t carry = 0;
+      for (size_t j = 0; j < b.limbs.size(); ++j) {
+        const uint64_t cur = res.limbs[i + j] + static_cast<uint64_t>(a.limbs[i]) * b.limbs[j] + carry;
+        res.limbs[i + j] = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        carry = cur >> 32;
+      }
+      if (carry) res.limbs[i + b.limbs.size()] += static_cast<uint32_t>(carry);
+    }
+    res.trim();
+    return res;
+  }
+
+  static void div_mod(const BigUInt& a, const BigUInt& b, BigUInt& q, BigUInt& r) {
+    q.limbs.clear();
+    r.limbs.clear();
+    if (b.is_zero()) return;
+    if (a.cmp(b) < 0) {
+      r = a;
+      return;
+    }
+    q.limbs.assign(a.limbs.size(), 0);
+    for (size_t li = a.limbs.size(); li-- > 0;) {
+      for (int bit = 31; bit >= 0; --bit) {
+        // r = (r << 1) | bit
+        uint32_t carry = (a.limbs[li] >> bit) & 1U;
+        for (size_t k = 0; k < r.limbs.size(); ++k) {
+          const uint32_t next_c = (r.limbs[k] >> 31) & 1U;
+          r.limbs[k] = (r.limbs[k] << 1) | carry;
+          carry = next_c;
+        }
+        if (carry) r.limbs.push_back(carry);
+        r.trim();
+        if (r.cmp(b) >= 0) {
+          r = sub(r, b);
+          q.limbs[li] |= (1U << bit);
+        }
+      }
+    }
+    q.trim();
+    r.trim();
+  }
+
+  static BigUInt mod(const BigUInt& a, const BigUInt& m) {
+    BigUInt q, r;
+    div_mod(a, m, q, r);
+    return r;
+  }
+
+  static BigUInt pow_mod(BigUInt base, const BigUInt& exp, const BigUInt& mod_n) {
+    if (mod_n.is_zero()) return BigUInt{};
+    BigUInt result(1);
+    base = mod(base, mod_n);
+    for (size_t li = 0; li < exp.limbs.size(); ++li) {
+      const uint32_t w = exp.limbs[li];
+      const int top = (li + 1 == exp.limbs.size()) ? (31 - __builtin_clz(w)) : 31;
+      for (int bit = 0; bit <= top; ++bit) {
+        if ((w >> bit) & 1U) result = mod(mul(result, base), mod_n);
+        base = mod(mul(base, base), mod_n);
+      }
+    }
+    return result;
+  }
+
+  static BigUInt from_dec(const std::string& s) {
+    BigUInt res;
+    BigUInt ten(10);
+    for (unsigned char ch : s) {
+      if (ch < '0' || ch > '9') continue;
+      res = add(mul(res, ten), BigUInt(static_cast<uint64_t>(ch - '0')));
+    }
+    return res;
+  }
+
+  std::string to_dec() const {
+    if (is_zero()) return "0";
+    BigUInt tmp = *this;
+    BigUInt billion(1000000000ULL);
+    std::vector<uint32_t> chunks;
+    while (!tmp.is_zero()) {
+      BigUInt q, r;
+      div_mod(tmp, billion, q, r);
+      chunks.push_back(r.limbs.empty() ? 0U : r.limbs[0]);
+      tmp = std::move(q);
+    }
+    std::ostringstream os;
+    os << chunks.back();
+    for (size_t i = chunks.size() - 1; i-- > 0;) {
+      os << std::setw(9) << std::setfill('0') << chunks[i];
+    }
+    return os.str();
+  }
+};
+
+uint64_t mul_mod_u64(uint64_t a, uint64_t b, uint64_t m) {
+  return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % m);
+}
+
+uint64_t pow_mod_u64(uint64_t base, uint64_t exp, uint64_t m) {
+  uint64_t res = 1 % m;
+  base %= m;
+  while (exp > 0) {
+    if (exp & 1ULL) res = mul_mod_u64(res, base, m);
+    base = mul_mod_u64(base, base, m);
+    exp >>= 1;
+  }
+  return res;
+}
+
+bool is_prime_u64(uint64_t n) {
+  if (n < 2) return false;
+  for (uint64_t p : {2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 13ULL, 17ULL, 19ULL, 23ULL, 29ULL, 31ULL, 37ULL}) {
+    if (n == p) return true;
+    if (n % p == 0) return false;
+  }
+  uint64_t d = n - 1;
+  int s = 0;
+  while ((d & 1ULL) == 0) {
+    d >>= 1;
+    ++s;
+  }
+  for (uint64_t a : {2ULL, 325ULL, 9375ULL, 28178ULL, 450775ULL, 9780504ULL, 1795265022ULL}) {
+    if (a % n == 0) continue;
+    uint64_t x = pow_mod_u64(a, d, n);
+    if (x == 1 || x == n - 1) continue;
+    bool comp = true;
+    for (int r = 1; r < s; ++r) {
+      x = mul_mod_u64(x, x, n);
+      if (x == n - 1) {
+        comp = false;
+        break;
+      }
+    }
+    if (comp) return false;
+  }
+  return true;
+}
+
+uint64_t pollard_rho_u64(uint64_t n) {
+  if ((n & 1ULL) == 0) return 2;
+  for (uint64_t c = 1; c < 64; ++c) {
+    uint64_t x = 2;
+    uint64_t y = 2;
+    uint64_t d = 1;
+    auto f = [&](uint64_t v) { return (mul_mod_u64(v, v, n) + c) % n; };
+    while (d == 1) {
+      x = f(x);
+      y = f(f(y));
+      const uint64_t diff = x > y ? (x - y) : (y - x);
+      d = std::gcd(diff, n);
+    }
+    if (d != n && d > 1) return d;
+  }
+  return n;
+}
+
+void factor_u64_rec(uint64_t n, std::vector<uint64_t>& out) {
+  if (n <= 1) return;
+  if (is_prime_u64(n)) {
+    out.push_back(n);
+    return;
+  }
+  const uint64_t d = pollard_rho_u64(n);
+  if (d == n) {
+    out.push_back(n);
+    return;
+  }
+  factor_u64_rec(d, out);
+  factor_u64_rec(n / d, out);
+}
+
+std::string to_hex_lower(const uint8_t* data, size_t len) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; ++i) {
+    out.push_back(kHex[(data[i] >> 4) & 0xF]);
+    out.push_back(kHex[data[i] & 0xF]);
+  }
+  return out;
+}
+
+bool hex_decode(const std::string& in, std::string& out) {
+  std::string clean;
+  for (unsigned char c : in) {
+    if (std::isspace(c)) continue;
+    if (!std::isxdigit(c)) return false;
+    clean.push_back(static_cast<char>(c));
+  }
+  if (clean.size() < 4 || (clean.size() % 2) != 0) return false;
+  out.clear();
+  for (size_t i = 0; i < clean.size(); i += 2) {
+    auto hex_val = [](char ch) -> int {
+      if (ch >= '0' && ch <= '9') return ch - '0';
+      if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+      return ch - 'A' + 10;
+    };
+    out.push_back(static_cast<char>((hex_val(clean[i]) << 4) | hex_val(clean[i + 1])));
+  }
+  return true;
+}
+
+bool base64_decode_any(const std::string& in, std::string& out) {
+  std::array<int, 256> tbl{};
+  tbl.fill(-1);
+  for (int i = 0; i < 26; ++i) {
+    tbl[static_cast<size_t>('A' + i)] = i;
+    tbl[static_cast<size_t>('a' + i)] = i + 26;
+  }
+  for (int i = 0; i < 10; ++i) tbl[static_cast<size_t>('0' + i)] = i + 52;
+  tbl[static_cast<size_t>('+')] = 62;
+  tbl[static_cast<size_t>('-')] = 62;
+  tbl[static_cast<size_t>('/')] = 63;
+  tbl[static_cast<size_t>('_')] = 63;
+
+  out.clear();
+  int val = 0;
+  int valb = -8;
+  size_t valid_chars = 0;
+  for (unsigned char c : in) {
+    if (std::isspace(c) || c == '=') continue;
+    const int d = tbl[c];
+    if (d == -1) return false;
+    ++valid_chars;
+    val = (val << 6) + d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<char>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return valid_chars >= 4 && !out.empty();
+}
+
+bool base32_decode(const std::string& in, std::string& out) {
+  out.clear();
+  int buffer = 0;
+  int bits = 0;
+  size_t valid = 0;
+  for (unsigned char ch : in) {
+    if (std::isspace(ch) || ch == '=') continue;
+    int v = -1;
+    if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+    else if (ch >= 'a' && ch <= 'z') v = ch - 'a';
+    else if (ch >= '2' && ch <= '7') v = 26 + (ch - '2');
+    else return false;
+    ++valid;
+    buffer = (buffer << 5) | v;
+    bits += 5;
+    if (bits >= 8) {
+      out.push_back(static_cast<char>((buffer >> (bits - 8)) & 0xFF));
+      bits -= 8;
+    }
+  }
+  return valid >= 8 && !out.empty();
+}
+
+bool url_decode(const std::string& in, std::string& out) {
+  if (in.find('%') == std::string::npos) return false;
+  out.clear();
+  bool changed = false;
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size() &&
+        std::isxdigit(static_cast<unsigned char>(in[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(in[i + 2]))) {
+      unsigned int byte = 0;
+      std::sscanf(in.substr(i + 1, 2).c_str(), "%x", &byte);
+      out.push_back(static_cast<char>(byte));
+      i += 2;
+      changed = true;
+    } else {
+      out.push_back(in[i]);
+    }
+  }
+  return changed;
+}
+
+bool binary_bits_decode(const std::string& in, std::string& out) {
+  std::string bits;
+  for (unsigned char c : in) {
+    if (c == '0' || c == '1') bits.push_back(static_cast<char>(c));
+    else if (!std::isspace(c)) return false;
+  }
+  if (bits.size() < 16 || (bits.size() % 8) != 0) return false;
+  out.clear();
+  for (size_t i = 0; i < bits.size(); i += 8) {
+    uint8_t byte = 0;
+    for (size_t b = 0; b < 8; ++b) byte = static_cast<uint8_t>((byte << 1) | (bits[i + b] - '0'));
+    out.push_back(static_cast<char>(byte));
+  }
+  return true;
+}
+
+double score_english_text(std::string_view s) {
+  if (s.empty()) return -1e9;
+  static constexpr std::array<double, 26> kFreq = {
+      0.0817, 0.0149, 0.0278, 0.0425, 0.1270, 0.0223, 0.0202, 0.0609, 0.0697,
+      0.0015, 0.0077, 0.0403, 0.0241, 0.0675, 0.0751, 0.0193, 0.0010, 0.0599,
+      0.0633, 0.0906, 0.0276, 0.0098, 0.0236, 0.0015, 0.0197, 0.0007};
+  double score = 0.0;
+  size_t printable = 0;
+  size_t alpha = 0;
+  for (unsigned char c : s) {
+    if (c >= 32 && c <= 126) ++printable;
+    else if (c == '\\n' || c == '\\t') ++printable;
+    else score -= 6.0;
+
+    if (c == ' ') score += 1.8;
+    else if (c >= 'a' && c <= 'z') {
+      ++alpha;
+      score += 1.0 + kFreq[static_cast<size_t>(c - 'a')] * 14.0;
+    } else if (c >= 'A' && c <= 'Z') {
+      ++alpha;
+      score += 0.8 + kFreq[static_cast<size_t>(c - 'A')] * 12.0;
+    } else if (c >= '0' && c <= '9') {
+      score += 0.3;
+    } else if (c == ',' || c == '.' || c == '\\'' || c == '!' || c == '?' || c == ':') {
+      score += 0.4;
+    } else if (c != ' ') {
+      score -= 0.7;
+    }
+  }
+  if (static_cast<double>(printable) / static_cast<double>(s.size()) < 0.85) return -1e6;
+  return score / static_cast<double>(s.size()) + (alpha > 0 ? 0.5 : -2.0);
+}
+
+std::string caesar_shift(std::string_view in, int shift) {
+  std::string out(in);
+  const int k = ((shift % 26) + 26) % 26;
+  for (char& ch : out) {
+    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>('a' + (ch - 'a' + k) % 26);
+    else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>('A' + (ch - 'A' + k) % 26);
+  }
+  return out;
 }
 
 }  // namespace
@@ -6365,6 +7269,468 @@ double MathsEngine::shannon_entropy(const std::vector<uint8_t>& bytes) const {
   return h;
 }
 
+double MathsEngine::solve_root_brent(const std::string& expression, double a, double b, double tol, int max_iter) const {
+  auto compiled = ExprCache::instance().get_or_compile(expression);
+  if (!compiled) return std::numeric_limits<double>::quiet_NaN();
+  std::lock_guard<std::mutex> lock(compiled->eval_mu);
+  auto f = [&](double xv) {
+    compiled->x = xv;
+    return compiled->expr.value();
+  };
+  double fa = f(a);
+  double fb = f(b);
+  if (!std::isfinite(fa) || !std::isfinite(fb) || fa * fb > 0.0) {
+    return solve_root_newton(expression, 0.5 * (a + b), max_iter);
+  }
+  if (std::abs(fa) < std::abs(fb)) {
+    std::swap(a, b);
+    std::swap(fa, fb);
+  }
+  double c = a, fc = fa, d = b - a, e = d;
+  for (int iter = 0; iter < max_iter; ++iter) {
+    if (std::abs(fb) < tol || std::abs(b - a) < tol) return b;
+    if (std::abs(fa - fc) > 1e-14 && std::abs(fb - fc) > 1e-14) {
+      const double s = (a * fb * fc) / ((fa - fb) * (fa - fc)) +
+                       (b * fa * fc) / ((fb - fa) * (fb - fc)) +
+                       (c * fa * fb) / ((fc - fa) * (fc - fb));
+      if (s > std::min((3.0 * a + b) / 4.0, b) && s < std::max((3.0 * a + b) / 4.0, b)) {
+        d = s - b;
+      } else {
+        d = 0.5 * (a - b);
+      }
+    } else {
+      d = (std::abs(fa - fb) > 1e-14) ? (-fb * (b - a) / (fb - fa)) : 0.5 * (a - b);
+    }
+    (void)e;
+    double nb = b + d;
+    double fnb = f(nb);
+    if (!std::isfinite(fnb)) nb = 0.5 * (a + b), fnb = f(nb);
+    c = b;
+    fc = fb;
+    if (fa * fnb < 0.0) {
+      b = nb;
+      fb = fnb;
+    } else {
+      a = nb;
+      fa = fnb;
+    }
+    if (std::abs(fa) < std::abs(fb)) {
+      std::swap(a, b);
+      std::swap(fa, fb);
+    }
+  }
+  return b;
+}
+
+EvalResult MathsEngine::solve_quadratic_with_steps(double a, double b, double c) const {
+  if (std::abs(a) < 1e-12) {
+    if (std::abs(b) < 1e-12) return {false, 0.0, "", "Degenerate equation (a=0, b=0)", "", ""};
+    const double x = -c / b;
+    std::ostringstream os;
+    os << "Linear step: " << fmt_num(b) << "*x + (" << fmt_num(c) << ") = 0 => x = " << fmt_num(x);
+    return {true, x, "root", os.str(), "", ""};
+  }
+  const double disc = b * b - 4.0 * a * c;
+  std::ostringstream os;
+  os << "Step 1 (Coefficients): a=" << fmt_num(a) << ", b=" << fmt_num(b) << ", c=" << fmt_num(c)
+     << " | Step 2 (Discriminant): Δ = b² - 4ac = " << fmt_num(disc);
+  if (disc >= 0.0) {
+    const double sd = std::sqrt(disc);
+    const double x1 = (-b + sd) / (2.0 * a);
+    const double x2 = (-b - sd) / (2.0 * a);
+    os << " | Step 3 (Formula): x = (-b ± √Δ)/(2a) => x1=" << fmt_num(x1) << ", x2=" << fmt_num(x2);
+    return {true, x1, "roots", os.str(), "", ""};
+  }
+  const double real_p = -b / (2.0 * a);
+  const double imag_p = std::sqrt(-disc) / (2.0 * a);
+  os << " | Step 3 (Complex roots): x = " << fmt_num(real_p) << " ± " << fmt_num(imag_p) << "i";
+  return {true, real_p, "complex_roots", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_polynomial_companion(const std::vector<double>& coeffs_desc) const {
+  if (coeffs_desc.size() < 2 || std::abs(coeffs_desc[0]) < 1e-12) return {};
+  const size_t deg = coeffs_desc.size() - 1;
+  if (deg == 2) return solve_quadratic_with_steps(coeffs_desc[0], coeffs_desc[1], coeffs_desc[2]);
+
+  Eigen::MatrixXd comp = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(deg), static_cast<Eigen::Index>(deg));
+  for (size_t i = 1; i < deg; ++i) {
+    comp(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(i - 1)) = 1.0;
+  }
+  const double lead = coeffs_desc[0];
+  for (size_t i = 0; i < deg; ++i) {
+    comp(0, static_cast<Eigen::Index>(i)) = -coeffs_desc[i + 1] / lead;
+  }
+  Eigen::EigenSolver<Eigen::MatrixXd> es(comp, false);
+  if (es.info() != Eigen::Success) return {};
+  const auto& vals = es.eigenvalues();
+  std::ostringstream os;
+  os << "Companion Matrix Eigenvalue Roots (degree " << deg << "): [";
+  double first_real = 0.0;
+  for (Eigen::Index i = 0; i < vals.size(); ++i) {
+    if (i > 0) os << ", ";
+    const double re = vals(i).real();
+    const double im = vals(i).imag();
+    if (i == 0) first_real = re;
+    if (std::abs(im) < 1e-8) os << fmt_num(re);
+    else os << fmt_num(re) << (im >= 0 ? "+" : "-") << fmt_num(std::abs(im)) << "i";
+  }
+  os << "]";
+  return {true, first_real, "roots", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_modular_pow(
+    const std::string& base_dec,
+    const std::string& exp_dec,
+    const std::string& mod_dec) const {
+  const BigUInt b = BigUInt::from_dec(base_dec);
+  const BigUInt e = BigUInt::from_dec(exp_dec);
+  const BigUInt m = BigUInt::from_dec(mod_dec);
+  if (m.is_zero()) return {false, 0.0, "mod", "Modulus cannot be zero", "", ""};
+  const BigUInt ans = BigUInt::pow_mod(b, e, m);
+  const std::string dec = ans.to_dec();
+  std::ostringstream os;
+  os << "Exact BigInt Square-and-Multiply: (" << base_dec << "^" << exp_dec << ") mod " << mod_dec << " = " << dec;
+  return {true, std::strtod(dec.c_str(), nullptr), "mod", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_mod_inverse(const std::string& a_dec, const std::string& mod_dec) const {
+  const uint64_t a0 = std::strtoull(a_dec.c_str(), nullptr, 10);
+  const uint64_t m0 = std::strtoull(mod_dec.c_str(), nullptr, 10);
+  if (m0 <= 1) return {};
+  int64_t r0 = static_cast<int64_t>(m0);
+  int64_t r1 = static_cast<int64_t>(a0 % m0);
+  int64_t t0 = 0;
+  int64_t t1 = 1;
+  while (r1 != 0) {
+    const int64_t q = r0 / r1;
+    const int64_t nr = r0 - q * r1;
+    const int64_t nt = t0 - q * t1;
+    r0 = r1;
+    r1 = nr;
+    t0 = t1;
+    t1 = nt;
+  }
+  if (r0 != 1) {
+    return {true, 0.0, "modinv", "No inverse: gcd(" + a_dec + ", " + mod_dec + ") = " + std::to_string(r0), "", ""};
+  }
+  const int64_t inv = (t0 % static_cast<int64_t>(m0) + static_cast<int64_t>(m0)) % static_cast<int64_t>(m0);
+  std::ostringstream os;
+  os << "Extended GCD: " << a_dec << "^(-1) mod " << mod_dec << " = " << inv
+     << " (check: (" << a_dec << " * " << inv << ") mod " << mod_dec << " = 1)";
+  return {true, static_cast<double>(inv), "modinv", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::factor_integer_steps(uint64_t n) const {
+  if (n < 2) return {false, 0.0, "factor", "Integer must be >= 2", "", ""};
+  std::vector<uint64_t> facs;
+  factor_u64_rec(n, facs);
+  std::sort(facs.begin(), facs.end());
+  std::ostringstream os;
+  os << "Miller-Rabin + Pollard Rho Factorization of " << n << " = ";
+  for (size_t i = 0; i < facs.size(); ++i) {
+    if (i > 0) os << " * ";
+    os << facs[i];
+  }
+  if (facs.size() == 1) os << " (PRIME)";
+  return {true, static_cast<double>(facs.front()), "factors", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_crt_steps(const std::vector<std::pair<int64_t, int64_t>>& congruences) const {
+  if (congruences.empty()) return {};
+  int64_t x = congruences[0].first;
+  int64_t m = congruences[0].second;
+  if (m <= 0) return {};
+  x = ((x % m) + m) % m;
+  for (size_t i = 1; i < congruences.size(); ++i) {
+    const int64_t a2 = congruences[i].first;
+    const int64_t m2 = congruences[i].second;
+    if (m2 <= 0) return {};
+    const int64_t g = std::gcd(m, m2);
+    if ((a2 - x) % g != 0) {
+      return {true, 0.0, "crt", "CRT inconsistent system (no solution)", "", ""};
+    }
+    const int64_t mod_step = m2 / g;
+    int64_t r0 = mod_step, r1 = ((m / g) % mod_step + mod_step) % mod_step, t0 = 0, t1 = 1;
+    while (r1 != 0) {
+      const int64_t q = r0 / r1;
+      const int64_t nr = r0 - q * r1;
+      const int64_t nt = t0 - q * t1;
+      r0 = r1; r1 = nr; t0 = t1; t1 = nt;
+    }
+    const int64_t inv = ((t0 % mod_step) + mod_step) % mod_step;
+    const int64_t k = ((((a2 - x) / g) % mod_step + mod_step) % mod_step * inv) % mod_step;
+    x += m * k;
+    m *= mod_step;
+    x = ((x % m) + m) % m;
+  }
+  std::ostringstream os;
+  os << "Chinese Remainder Theorem: x ≡ " << x << " (mod " << m << ")";
+  return {true, static_cast<double>(x), "crt", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::auto_decipher(const std::string& input) const {
+  if (input.empty()) return {};
+  std::string current = input;
+  while (!current.empty() && std::isspace(static_cast<unsigned char>(current.back()))) current.pop_back();
+  while (!current.empty() && std::isspace(static_cast<unsigned char>(current.front()))) current.erase(current.begin());
+
+  std::vector<std::string> trace;
+  for (int layer = 0; layer < 5; ++layer) {
+    std::string decoded;
+    if (url_decode(current, decoded) && decoded != current) {
+      trace.push_back("URL-Decode -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (binary_bits_decode(current, decoded)) {
+      trace.push_back("8-bit Binary -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (hex_decode(current, decoded) && score_english_text(decoded) > -50.0) {
+      trace.push_back("Hex -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (base64_decode_any(current, decoded) && score_english_text(decoded) > -50.0) {
+      trace.push_back("Base64 -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (base32_decode(current, decoded) && score_english_text(decoded) > -50.0) {
+      trace.push_back("Base32 -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    break;
+  }
+
+  // Try Classical Caesar/ROT-N and Single-Byte XOR frequency attacks on text/hex payloads
+  const double base_score = score_english_text(current);
+  double best_rot_score = base_score;
+  int best_rot = 0;
+  std::string best_rot_text;
+  for (int shift = 1; shift < 26; ++shift) {
+    std::string cand = caesar_shift(current, shift);
+    const double sc = score_english_text(cand);
+    if (sc > best_rot_score + 0.15) {
+      best_rot_score = sc;
+      best_rot = shift;
+      best_rot_text = std::move(cand);
+    }
+  }
+
+  std::string xor_src = current;
+  std::string hex_raw;
+  if (hex_decode(current, hex_raw)) xor_src = hex_raw;
+
+  double best_xor_score = base_score;
+  uint8_t best_xor_key = 0;
+  std::string best_xor_text;
+  if (xor_src.size() >= 6) {
+    for (int key = 1; key <= 255; ++key) {
+      std::string cand = xor_src;
+      for (char& ch : cand) ch = static_cast<char>(static_cast<uint8_t>(ch) ^ static_cast<uint8_t>(key));
+      const double sc = score_english_text(cand);
+      if (sc > best_xor_score + 0.35) {
+        best_xor_score = sc;
+        best_xor_key = static_cast<uint8_t>(key);
+        best_xor_text = std::move(cand);
+      }
+    }
+  }
+
+  if (!best_xor_text.empty() && best_xor_score >= best_rot_score) {
+    trace.push_back("Single-Byte XOR (key=0x" + to_hex_lower(&best_xor_key, 1) + ") -> " + best_xor_text);
+    current = best_xor_text;
+  } else if (!best_rot_text.empty()) {
+    trace.push_back("Caesar/ROT+" + std::to_string(best_rot) + " -> " + best_rot_text);
+    current = best_rot_text;
+  }
+
+  if (trace.empty()) return {};
+  std::ostringstream os;
+  os << "Auto-Decipher (" << trace.size() << " layer(s)): ";
+  for (size_t i = 0; i < trace.size(); ++i) {
+    if (i > 0) os << " || ";
+    os << trace[i];
+  }
+  return {true, static_cast<double>(trace.size()), "decipher", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::identify_and_verify_hash(const std::string& hash_or_jwt, const std::string& candidate) const {
+  if (hash_or_jwt.empty()) return {};
+  // 1. JWT Header.Payload.Sig decoder
+  const size_t d1 = hash_or_jwt.find('.');
+  const size_t d2 = (d1 == std::string::npos) ? std::string::npos : hash_or_jwt.find('.', d1 + 1);
+  if (d1 != std::string::npos && d2 != std::string::npos) {
+    std::string hdr, pay;
+    if (base64_decode_any(hash_or_jwt.substr(0, d1), hdr) &&
+        base64_decode_any(hash_or_jwt.substr(d1 + 1, d2 - d1 - 1), pay)) {
+      return {true, 1.0, "jwt", "JWT Decoded -> Header: " + hdr + " | Payload: " + pay, "", ""};
+    }
+  }
+
+  bool all_hex = !hash_or_jwt.empty();
+  for (unsigned char c : hash_or_jwt) {
+    if (!std::isxdigit(c)) {
+      all_hex = false;
+      break;
+    }
+  }
+
+  std::string kind = "Unknown";
+  if (hash_or_jwt.rfind("$argon2id$", 0) == 0) kind = "Argon2id";
+  else if (hash_or_jwt.rfind("$2a$", 0) == 0 || hash_or_jwt.rfind("$2b$", 0) == 0 || hash_or_jwt.rfind("$2y$", 0) == 0) kind = "bcrypt";
+  else if (all_hex && hash_or_jwt.size() == 32) kind = "MD5 / NTLM (128-bit)";
+  else if (all_hex && hash_or_jwt.size() == 40) kind = "SHA-1 (160-bit)";
+  else if (all_hex && hash_or_jwt.size() == 64) kind = "SHA-256 / BLAKE2s-256 (256-bit)";
+  else if (all_hex && hash_or_jwt.size() == 128) kind = "SHA-512 / BLAKE2b-512 (512-bit)";
+
+  std::string verify_note;
+  if (!candidate.empty()) {
+    uint8_t b2[32]{};
+    crypto_generichash(b2, sizeof(b2), reinterpret_cast<const unsigned char*>(candidate.data()), candidate.size(), nullptr, 0);
+    const std::string b2_hex = to_hex_lower(b2, sizeof(b2));
+#if defined(LILITH_HAS_OPENSSL)
+    uint8_t s256[32]{};
+    unsigned int s_len = 0;
+    EVP_Digest(candidate.data(), candidate.size(), s256, &s_len, EVP_sha256(), nullptr);
+    const std::string s256_hex = to_hex_lower(s256, s_len);
+    const std::string low_h = to_lower_ascii(hash_or_jwt);
+    if (low_h == s256_hex) verify_note = " | VERIFIED MATCH (SHA-256)";
+    else if (low_h == b2_hex) verify_note = " | VERIFIED MATCH (BLAKE2b-256)";
+    else verify_note = " | Mismatch vs candidate";
+#else
+    if (to_lower_ascii(hash_or_jwt) == b2_hex) verify_note = " | VERIFIED MATCH (BLAKE2b-256)";
+#endif
+  }
+
+  return {true, static_cast<double>(hash_or_jwt.size() * 4), "hash", "Hash Type: " + kind + verify_note, "", ""};
+}
+
+EvalResult MathsEngine::encrypt_xchacha20_argon2(const std::string& plaintext, const std::string& passphrase) const {
+  if (sodium_init() < 0 || plaintext.empty() || passphrase.empty()) return {};
+  std::vector<uint8_t> salt(crypto_pwhash_SALTBYTES);
+  std::vector<uint8_t> nonce(crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  randombytes_buf(salt.data(), salt.size());
+  randombytes_buf(nonce.data(), nonce.size());
+
+  uint8_t key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES]{};
+  if (crypto_pwhash(
+          key,
+          sizeof(key),
+          passphrase.data(),
+          passphrase.size(),
+          salt.data(),
+          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+          crypto_pwhash_MEMLIMIT_INTERACTIVE,
+          crypto_pwhash_ALG_ARGON2ID13) != 0) {
+    return {};
+  }
+
+  std::vector<uint8_t> ct(plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+  unsigned long long ct_len = 0;
+  crypto_aead_xchacha20poly1305_ietf_encrypt(
+      ct.data(),
+      &ct_len,
+      reinterpret_cast<const unsigned char*>(plaintext.data()),
+      plaintext.size(),
+      nullptr,
+      0,
+      nullptr,
+      nonce.data(),
+      key);
+  sodium_memzero(key, sizeof(key));
+
+  std::string packed;
+  packed.append(reinterpret_cast<const char*>(salt.data()), salt.size());
+  packed.append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
+  packed.append(reinterpret_cast<const char*>(ct.data()), static_cast<size_t>(ct_len));
+  const std::string b64 = base64_encode(packed);
+  return {true, static_cast<double>(ct_len), "xchacha20", "XChaCha20-Poly1305 (Argon2id): " + b64, "", ""};
+}
+
+EvalResult MathsEngine::decrypt_xchacha20_argon2(const std::string& b64_blob, const std::string& passphrase) const {
+  std::string packed;
+  if (sodium_init() < 0 || passphrase.empty() || !base64_decode_any(b64_blob, packed)) return {};
+  const size_t min_len = crypto_pwhash_SALTBYTES + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES +
+                         crypto_aead_xchacha20poly1305_ietf_ABYTES;
+  if (packed.size() < min_len) return {};
+
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(packed.data());
+  const uint8_t* salt = p;
+  const uint8_t* nonce = p + crypto_pwhash_SALTBYTES;
+  const uint8_t* ct = nonce + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+  const size_t ct_len = packed.size() - crypto_pwhash_SALTBYTES - crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+
+  uint8_t key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES]{};
+  if (crypto_pwhash(
+          key,
+          sizeof(key),
+          passphrase.data(),
+          passphrase.size(),
+          salt,
+          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+          crypto_pwhash_MEMLIMIT_INTERACTIVE,
+          crypto_pwhash_ALG_ARGON2ID13) != 0) {
+    return {};
+  }
+
+  std::string pt(ct_len, '\\0');
+  unsigned long long pt_len = 0;
+  const int rc = crypto_aead_xchacha20poly1305_ietf_decrypt(
+      reinterpret_cast<unsigned char*>(pt.data()),
+      &pt_len,
+      nullptr,
+      ct,
+      ct_len,
+      nullptr,
+      0,
+      nonce,
+      key);
+  sodium_memzero(key, sizeof(key));
+  if (rc != 0) return {false, 0.0, "xchacha20", "Decryption failed (wrong passphrase or tampered ciphertext)", "", ""};
+  pt.resize(static_cast<size_t>(pt_len));
+  return {true, static_cast<double>(pt_len), "plaintext", "Decrypted XChaCha20-Poly1305: " + pt, "", ""};
+}
+
+EvalResult MathsEngine::scan_blob_entropy(const std::string& file_path, size_t window_size) const {
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) return {false, 0.0, "entropy", "Cannot open file: " + file_path, "", ""};
+  const size_t w = std::max<size_t>(64, std::min<size_t>(window_size, 4096));
+  std::vector<uint8_t> buf(w);
+  size_t offset = 0;
+  size_t high_entropy_blocks = 0;
+  double max_h = 0.0;
+  double sum_h = 0.0;
+  size_t blocks = 0;
+  size_t first_high_off = 0;
+
+  while (ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(w)) || ifs.gcount() > 0) {
+    const size_t got = static_cast<size_t>(ifs.gcount());
+    if (got < 32) break;
+    std::vector<uint8_t> slice(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
+    const double h = shannon_entropy(slice);
+    sum_h += h;
+    max_h = std::max(max_h, h);
+    if (h >= 7.2) {
+      if (high_entropy_blocks == 0) first_high_off = offset;
+      ++high_entropy_blocks;
+    }
+    ++blocks;
+    offset += got;
+    if (blocks >= 4096) break;
+  }
+  if (blocks == 0) return {};
+  const double avg_h = sum_h / static_cast<double>(blocks);
+  std::ostringstream os;
+  os << "Entropy Scan (" << file_path << "): windows=" << blocks << ", avg=" << fmt_num(avg_h)
+     << " b/B, max=" << fmt_num(max_h) << " b/B, packed/encrypted(H>=7.2)=" << high_entropy_blocks;
+  if (high_entropy_blocks > 0) os << " (first @ 0x" << std::hex << first_high_off << std::dec << ")";
+  return {true, max_h, "bits/byte", os.str(), "", ""};
+}
+
 EvalResult MathsEngine::inspect_gltf_budget(const std::string& gltf_or_glb_path) const {
   tinygltf::Model model;
   tinygltf::TinyGLTF loader;
@@ -6502,8 +7868,42 @@ EvalResult MathsEngine::parse_cidr_subnet(const std::string& cidr) const {
   return {true, static_cast<double>(hosts), "hosts", os.str(), "", ""};
 }
 
-std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op) const {
-  // Base64-encode expression and transmit directly over persistent AF_UNIX worker socket (zero shell injection)
+std::string MathsEngine::evaluate_sympy_proot(
+    const std::string& sympy_expr,
+    const std::string& op,
+    const std::string& vars) const {
+  auto send_and_read = [](const char* sock_path, const std::string& payload) -> std::string {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return {};
+    struct timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return {};
+    }
+    ::send(fd, payload.data(), payload.size(), 0);
+    ::shutdown(fd, SHUT_WR);
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+      out.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    while (!out.empty() && (out.back() == '\\n' || out.back() == '\\r')) out.pop_back();
+    return out;
+  };
+
+  // 1. Prefer <15ms persistent warm SymPy/SciPy/Z3/gmpy2 daemon
+  nlohmann::json req = {{"op", op}, {"expr", sympy_expr}, {"vars", vars}};
+  std::string warm = send_and_read("/tmp/lilith_maths_daemon.sock", req.dump() + "\\n");
+  if (!warm.empty()) return warm;
+
+  // 2. Fallback to general Proot worker socket
   const std::string b64_expr = base64_encode(sympy_expr);
   const std::string b64_op = base64_encode(op);
   const std::string worker_cmd =
@@ -6513,34 +7913,8 @@ std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, con
       "x=sp.Symbol('x'); "
       "res={'simplify':sp.simplify,'diff':lambda e:sp.diff(e,x),'integrate':lambda e:sp.integrate(e,x),'solve':lambda e:sp.solve(e,x)}.get(op,sp.simplify)(expr); "
       "print(res)\\"\\n";
-
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) return "Socket creation failed";
-
-  struct timeval tv{2, 0};  // 2s hard guard against pathological symbolic integrals
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
-
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
-    return "Proot SymPy worker offline (/tmp/lilith_proot_worker.sock)";
-  }
-
-  ::send(fd, worker_cmd.data(), worker_cmd.size(), 0);
-  ::shutdown(fd, SHUT_WR);
-
-  std::string out;
-  char buf[512];
-  ssize_t n = 0;
-  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
-    out.append(buf, static_cast<size_t>(n));
-  }
-  ::close(fd);
-  return out.empty() ? "SymPy returned empty result or timed out" : out;
+  std::string cold = send_and_read("/tmp/lilith_proot_worker.sock", worker_cmd);
+  return cold.empty() ? "Proot Maths/SymPy worker offline (/tmp/lilith_maths_daemon.sock)" : cold;
 }
 
 EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
@@ -6555,12 +7929,75 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
 
   EvalResult out;
 
+  // 0a. Auto-Decipher / Decode (Base64, Base32, Hex, URL, Binary, Caesar/ROT-N, XOR frequency cracker)
+  {
+    std::string cipher_payload;
+    static const RE2 kDecipherRx("(?i)(?:decipher|decode|crack cipher|caesar|rot13|base64|xor)\\\\s+(?:this|text|:)?\\\\s*([^\\\\n]{4,240})");
+    if (RE2::PartialMatch(prompt, kDecipherRx, &cipher_payload)) {
+      out = auto_decipher(cipher_payload);
+    }
+  }
+
+  // 0b. JWT / Hash Classifier & Verifier
+  if (!out.ok) {
+    std::string jwt_tok;
+    static const RE2 kJwtRx("(eyJ[A-Za-z0-9_-]{4,}\\\\.[A-Za-z0-9_-]{4,}\\\\.[A-Za-z0-9_-]*)");
+    if (RE2::PartialMatch(prompt, kJwtRx, &jwt_tok)) {
+      out = identify_and_verify_hash(jwt_tok);
+    } else {
+      std::string hash_tok;
+      static const RE2 kHashRx("(?i)(?:identify hash|hash)\\\\s+([0-9a-fA-F]{32,128}|\\\\$argon2id\\\\$[^\\\\s]+|\\\\$2[aby]\\\\$[^\\\\s]+)");
+      if (RE2::PartialMatch(prompt, kHashRx, &hash_tok)) {
+        out = identify_and_verify_hash(hash_tok);
+      }
+    }
+  }
+
+  // 0c. Native libsodium XChaCha20-Poly1305 + Argon2id Encrypt/Decrypt
+  if (!out.ok) {
+    std::string pt, key_str;
+    static const RE2 kEncRx("(?i)encrypt\\\\s+\\\"([^\\\"]{1,512})\\\"\\\\s+(?:with|key|passphrase)\\\\s+([^\\\\s]{2,128})");
+    static const RE2 kDecRx("(?i)decrypt\\\\s+([A-Za-z0-9+/=]{16,1024})\\\\s+(?:with|key|passphrase)\\\\s+([^\\\\s]{2,128})");
+    if (RE2::PartialMatch(prompt, kEncRx, &pt, &key_str)) {
+      out = encrypt_xchacha20_argon2(pt, key_str);
+    } else if (RE2::PartialMatch(prompt, kDecRx, &pt, &key_str)) {
+      out = decrypt_xchacha20_argon2(pt, key_str);
+    }
+  }
+
+  // 0d. Binary / APK / ELF sliding-window entropy scanner
+  if (!out.ok) {
+    std::string bin_path;
+    static const RE2 kEntRx("(?i)entropy\\\\s+(?:scan\\\\s+)?([A-Za-z0-9_./\\\\-]+)");
+    if (RE2::PartialMatch(prompt, kEntRx, &bin_path)) {
+      out = scan_blob_entropy(bin_path);
+    }
+  }
+
+  // 0e. Number theory & step-by-step algebra (powmod, modinv, factor, quadratic, warm SymPy/Z3)
+  if (!out.ok) {
+    std::string a_str, e_str, m_str;
+    static const RE2 kPowModRx("(?i)powmod\\\\(\\\\s*(\\\\d+)\\\\s*,\\\\s*(\\\\d+)\\\\s*,\\\\s*(\\\\d+)\\\\s*\\\\)");
+    static const RE2 kModInvRx("(?i)modinv\\\\(\\\\s*(\\\\d+)\\\\s*,\\\\s*(\\\\d+)\\\\s*\\\\)");
+    static const RE2 kFactorRx("(?i)factor\\\\s+(\\\\d{2,19})\\\\b");
+    uint64_t fac_n = 0;
+    if (RE2::PartialMatch(prompt, kPowModRx, &a_str, &e_str, &m_str)) {
+      out = solve_modular_pow(a_str, e_str, m_str);
+    } else if (RE2::PartialMatch(prompt, kModInvRx, &a_str, &m_str)) {
+      out = solve_mod_inverse(a_str, m_str);
+    } else if (RE2::PartialMatch(prompt, kFactorRx, &fac_n)) {
+      out = factor_integer_steps(fac_n);
+    }
+  }
+
   // 1. Hex / binary / IEEE-754 / page-align reverse engineering check (e.g., 0x9e3779b9)
-  std::string hex_str;
-  static const RE2 kHexRx("0[xX]([0-9a-fA-F]{1,16})");
-  if (RE2::PartialMatch(prompt, kHexRx, &hex_str)) {
-    uint64_t val = std::strtoull(hex_str.c_str(), nullptr, 16);
-    out = inspect_binary_value(val);
+  if (!out.ok) {
+    std::string hex_str;
+    static const RE2 kHexRx("0[xX]([0-9a-fA-F]{1,16})");
+    if (RE2::PartialMatch(prompt, kHexRx, &hex_str)) {
+      uint64_t val = std::strtoull(hex_str.c_str(), nullptr, 16);
+      out = inspect_binary_value(val);
+    }
   }
 
   // 2. glTF / GLB 3D asset budget inspection
@@ -6624,7 +8061,29 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 8. ExprTK formula & asymptote-safe SVG graph
+  // 8. Symbolic / Step-by-Step Proot Daemon (differentiate, integrate, z3, sympy, steps for equation)
+  if (!out.ok) {
+    std::string sym_expr;
+    static const RE2 kDiffRx("(?i)(?:differentiate|derivative of)\\\\s+([^\\\\n]{2,120})");
+    static const RE2 kIntegRx("(?i)(?:integrate|integral of)\\\\s+([^\\\\n]{2,120})");
+    static const RE2 kStepsEqRx("(?i)(?:solve|steps for|sympy)\\\\s+([^\\\\n]{2,120}=[^\\\\n]{1,60})");
+    static const RE2 kZ3Rx("(?i)z3\\\\s+([^\\\\n]{3,160})");
+    if (RE2::PartialMatch(prompt, kDiffRx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "diff");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "symbolic", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kIntegRx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "integrate");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "symbolic", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kZ3Rx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "z3_solve", "x,y,z");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "z3", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kStepsEqRx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "steps");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "steps", ans, "", ""};
+    }
+  }
+
+  // 9. ExprTK formula & asymptote-safe SVG graph
   if (!out.ok) {
     std::string formula_expr;
     static const RE2 kCalcRx("(?i)(?:calculate|evaluate|solve|plot|graph|what is)\\\\s+([0-9a-zA-Z_+\\\\-*/^().,\\\\s]{3,80})");

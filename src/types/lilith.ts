@@ -188,7 +188,7 @@ export interface RagSnippet {
 
 export interface ScaffoldFile {
   path: string;
-  language: 'cpp' | 'cmake' | 'lua' | 'bash' | 'json';
+  language: 'cpp' | 'cmake' | 'lua' | 'bash' | 'json' | 'python';
   subsystem: string;
   summary: string;
   content: string;

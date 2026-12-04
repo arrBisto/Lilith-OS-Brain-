@@ -735,6 +735,16 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
   memory::warmup_sqlite_wal();
 }
 
+void wake_warmup_after_sleep() {
+  memory::warmup_sqlite_wal();
+  // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
+  const char* grimoire_path = "/opt/lilith/grimoire/grimoire.bin";
+  if (std::filesystem::exists(grimoire_path)) {
+    maths::MathsEngine::instance().load_grimoire(grimoire_path);
+  }
+  (void)ResidentRuntime::instance().get_or_load_soul("Lilith");
+}
+
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled) {
   cpu_set_t cpuset;
   CPU_ZERO(&cpuset);

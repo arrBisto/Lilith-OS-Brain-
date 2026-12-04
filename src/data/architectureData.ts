@@ -24,9 +24,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Memory, Knowledge & Self-Improvement',
     layer: 'Memory & Knowledge',
     summary:
-      'Three-tier Biological Memory: sliding in-RAM ShortTermMemoryBuffer, zstd-backed Hippocampus episode consolidation, and SQLite FTS5 BM25 + 384-d sqlite-vec RRF hybrid recall with Ebbinghaus recency decay, access-frequency boost, deduplication, and bot/workspace isolation.',
-    components: ['ShortTermMemoryBuffer (RAM)', 'SQLite FTS5 + 384-d RRF Hybrid', 'Hippocampus Zstd Consolidator', 'Tree-sitter AST Workspace RAG', 'LMDB Gotcha KV'],
-    constraints: ['Reinforce matching facts instead of duplicating', 'Scope memories by bot_name and workspace_id', 'Merge & prune low-salience episodes during idle sleep'],
+      'Three-tier Biological Memory: sliding in-RAM ShortTermMemoryBuffer with idle session pruning, zstd-backed Hippocampus self-healing sleep consolidation (SQLite quick_check, FTS5/vec0 repair, LMDB stale reader cleanup, WAL/KV pruning, mimalloc collection, wake warmup), and SQLite FTS5 BM25 + 384-d sqlite-vec RRF hybrid recall.',
+    components: ['ShortTermMemoryBuffer (RAM)', 'SQLite FTS5 + 384-d RRF Hybrid', 'Self-Healing Sleep Consolidator', 'Tree-sitter AST Workspace RAG', 'LMDB Gotcha KV'],
+    constraints: ['Run PRAGMA quick_check & FTS5/vec0 repair in idle sleep', 'Clear stale LMDB reader locks and prune >256MB KV caches', 'Re-warm Grimoire, Soul Matrix, and WAL buffers on wake'],
     targetSection: 'memory',
   },
   {
@@ -35,20 +35,20 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Plugin & Tool Ecosystem (REA & Craft)',
     layer: 'Plugins & Sandbox',
     summary:
-      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, and Proot Kali CLI wrappers for REA and Craft Anything.',
-    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'ARM64 .so Bridge', 'ctx.tab Schema Emitter', 'REA Proot Wrapper', 'Craft Anything Wrapper'],
-    constraints: ['Never compile Node.js REA or Rust Craft Anything into APK', 'Install exclusively inside Proot Kali Linux', 'Capture stdout/stderr via Lua CLI wrappers'],
+      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths C++ solver/cipher/entropy hooks, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, and Proot Kali CLI wrappers for REA and Craft Anything.',
+    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'ctx.maths Cipher/Solver Bridge', 'ARM64 .so Bridge', 'ctx.tab Schema Emitter', 'REA & Craft Proot Wrappers'],
+    constraints: ['Never compile Node.js REA or Rust Craft Anything into APK', 'Install exclusively inside Proot Kali Linux', 'Expose fast C++ decipher/entropy/math hooks via ctx.maths'],
     targetSection: 'plugins',
   },
   {
     id: 'maths',
     index: '04',
-    title: 'Maths & Physics Engine',
+    title: 'Maths, Physics & Crypto Engine',
     layer: 'Memory & Knowledge',
     summary:
-      'mmap-loaded Symbol & Formula Grimoire, domain-specific RAG (Game Physics, Astrophysics, Calculus), ExprTK fast evaluator, SymPy/SciPy via Proot Python, and SVG/JSON plot generation.',
-    components: ['mmap Formula Grimoire', 'Domain RAG Index', 'ExprTK Evaluator', 'SymPy/SciPy Proot Bridge', 'SVG/JSON Plotter'],
-    constraints: ['Evaluate algebraic expressions in <1ms with ExprTK', 'Route symbolic integrals/ODEs to Proot Python', 'Return deterministic SVG/JSON chart payloads'],
+      'mmap Symbol Grimoire, ExprTK + Brent/Eigen companion root solvers, exact BigUInt number theory (powmod, modinv, CRT, Pollard-Rho), libsodium/OpenSSL Auto-Decipher (Base64/32/Hex/ROT/XOR), XChaCha20-Argon2id crypto, ELF/APK sliding-window entropy scanner, and <15ms warm Proot SymPy/SciPy/Z3/gmpy2 daemon.',
+    components: ['BigInt & Step-by-Step Solvers', 'Auto-Decipher & XChaCha20-Argon2id', 'ELF/APK Entropy Scanner', 'Warm SymPy/Z3/gmpy2 Daemon', 'ExprTK & SVG/JSON Plotter'],
+    constraints: ['Evaluate scalar/cipher tasks natively in <1ms before LLM decode', 'Keep SymPy/SciPy/Z3/gmpy2 warm on /tmp/lilith_maths_daemon.sock', 'Verify hashes, JWTs, and binary entropy without Python startup lag'],
     targetSection: 'labs',
   },
   {

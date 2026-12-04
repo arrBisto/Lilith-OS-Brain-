@@ -12,9 +12,9 @@ echo "[1/7] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team 
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   git curl ca-certificates unzip socat nodejs npm python3 python3-pip \
-  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev
+  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev
 
-pip3 install --no-cache-dir sympy scipy
+pip3 install --no-cache-dir sympy scipy z3-solver gmpy2
 
 echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image, cacert)..."
 curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true

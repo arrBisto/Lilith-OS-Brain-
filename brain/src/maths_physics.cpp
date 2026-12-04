@@ -9,11 +9,17 @@
 
 #include <exprtk.hpp>
 #include <Eigen/Dense>
+#include <Eigen/Eigenvalues>
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <nlohmann/json.hpp>
 #include <re2/re2.h>
+#include <sodium.h>
+#if defined(LILITH_HAS_OPENSSL)
+#  include <openssl/evp.h>
+#  include <openssl/hmac.h>
+#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -23,14 +29,17 @@
 #include <bitset>
 #include <cctype>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -162,7 +171,7 @@ std::string fmt_num(double v) {
   return os.str();
 }
 
-// Ultra-fast zero-allocation character guard: keeps normal voice chat at 0.00ms maths overhead
+// Ultra-fast zero-allocation character guard: keeps normal voice chat at 0.00ms maths/crypto overhead
 bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
   for (unsigned char ch : prompt) {
     if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '/' || ch == '^' || ch == '=') {
@@ -170,7 +179,419 @@ bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
     }
   }
   return prompt.find("glb") != std::string::npos || prompt.find("gltf") != std::string::npos ||
-         prompt.find("hex") != std::string::npos || prompt.find("spring") != std::string::npos;
+         prompt.find("hex") != std::string::npos || prompt.find("spring") != std::string::npos ||
+         prompt.find("decipher") != std::string::npos || prompt.find("decode") != std::string::npos ||
+         prompt.find("decrypt") != std::string::npos || prompt.find("encrypt") != std::string::npos ||
+         prompt.find("cipher") != std::string::npos || prompt.find("caesar") != std::string::npos ||
+         prompt.find("vigenere") != std::string::npos || prompt.find("rot13") != std::string::npos ||
+         prompt.find("xor") != std::string::npos || prompt.find("base64") != std::string::npos ||
+         prompt.find("hash") != std::string::npos || prompt.find("jwt") != std::string::npos ||
+         prompt.find("entropy") != std::string::npos || prompt.find("factor") != std::string::npos ||
+         prompt.find("sympy") != std::string::npos || prompt.find("z3") != std::string::npos ||
+         prompt.find("differentiate") != std::string::npos || prompt.find("integrate") != std::string::npos;
+}
+
+// Compact arbitrary-precision unsigned BigInt (base-2^32 limbs) for exact RSA/CRT/modpow math
+struct BigUInt {
+  std::vector<uint32_t> limbs;  // little-endian base 2^32
+
+  BigUInt() = default;
+  explicit BigUInt(uint64_t v) {
+    while (v > 0) {
+      limbs.push_back(static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+      v >>= 32;
+    }
+  }
+
+  void trim() {
+    while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+  }
+
+  bool is_zero() const noexcept { return limbs.empty(); }
+
+  int cmp(const BigUInt& o) const noexcept {
+    if (limbs.size() != o.limbs.size()) return limbs.size() < o.limbs.size() ? -1 : 1;
+    for (size_t i = limbs.size(); i-- > 0;) {
+      if (limbs[i] != o.limbs[i]) return limbs[i] < o.limbs[i] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  static BigUInt add(const BigUInt& a, const BigUInt& b) {
+    BigUInt res;
+    const size_t n = std::max(a.limbs.size(), b.limbs.size());
+    res.limbs.resize(n, 0);
+    uint64_t carry = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const uint64_t va = i < a.limbs.size() ? a.limbs[i] : 0;
+      const uint64_t vb = i < b.limbs.size() ? b.limbs[i] : 0;
+      const uint64_t sum = va + vb + carry;
+      res.limbs[i] = static_cast<uint32_t>(sum & 0xFFFFFFFFULL);
+      carry = sum >> 32;
+    }
+    if (carry) res.limbs.push_back(static_cast<uint32_t>(carry));
+    res.trim();
+    return res;
+  }
+
+  static BigUInt sub(const BigUInt& a, const BigUInt& b) {
+    BigUInt res;
+    res.limbs.resize(a.limbs.size(), 0);
+    int64_t borrow = 0;
+    for (size_t i = 0; i < a.limbs.size(); ++i) {
+      const int64_t va = static_cast<int64_t>(a.limbs[i]);
+      const int64_t vb = i < b.limbs.size() ? static_cast<int64_t>(b.limbs[i]) : 0;
+      int64_t cur = va - vb - borrow;
+      if (cur < 0) {
+        cur += (1LL << 32);
+        borrow = 1;
+      } else {
+        borrow = 0;
+      }
+      res.limbs[i] = static_cast<uint32_t>(cur);
+    }
+    res.trim();
+    return res;
+  }
+
+  static BigUInt mul(const BigUInt& a, const BigUInt& b) {
+    if (a.is_zero() || b.is_zero()) return BigUInt{};
+    BigUInt res;
+    res.limbs.assign(a.limbs.size() + b.limbs.size(), 0);
+    for (size_t i = 0; i < a.limbs.size(); ++i) {
+      uint64_t carry = 0;
+      for (size_t j = 0; j < b.limbs.size(); ++j) {
+        const uint64_t cur = res.limbs[i + j] + static_cast<uint64_t>(a.limbs[i]) * b.limbs[j] + carry;
+        res.limbs[i + j] = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        carry = cur >> 32;
+      }
+      if (carry) res.limbs[i + b.limbs.size()] += static_cast<uint32_t>(carry);
+    }
+    res.trim();
+    return res;
+  }
+
+  static void div_mod(const BigUInt& a, const BigUInt& b, BigUInt& q, BigUInt& r) {
+    q.limbs.clear();
+    r.limbs.clear();
+    if (b.is_zero()) return;
+    if (a.cmp(b) < 0) {
+      r = a;
+      return;
+    }
+    q.limbs.assign(a.limbs.size(), 0);
+    for (size_t li = a.limbs.size(); li-- > 0;) {
+      for (int bit = 31; bit >= 0; --bit) {
+        // r = (r << 1) | bit
+        uint32_t carry = (a.limbs[li] >> bit) & 1U;
+        for (size_t k = 0; k < r.limbs.size(); ++k) {
+          const uint32_t next_c = (r.limbs[k] >> 31) & 1U;
+          r.limbs[k] = (r.limbs[k] << 1) | carry;
+          carry = next_c;
+        }
+        if (carry) r.limbs.push_back(carry);
+        r.trim();
+        if (r.cmp(b) >= 0) {
+          r = sub(r, b);
+          q.limbs[li] |= (1U << bit);
+        }
+      }
+    }
+    q.trim();
+    r.trim();
+  }
+
+  static BigUInt mod(const BigUInt& a, const BigUInt& m) {
+    BigUInt q, r;
+    div_mod(a, m, q, r);
+    return r;
+  }
+
+  static BigUInt pow_mod(BigUInt base, const BigUInt& exp, const BigUInt& mod_n) {
+    if (mod_n.is_zero()) return BigUInt{};
+    BigUInt result(1);
+    base = mod(base, mod_n);
+    for (size_t li = 0; li < exp.limbs.size(); ++li) {
+      const uint32_t w = exp.limbs[li];
+      const int top = (li + 1 == exp.limbs.size()) ? (31 - __builtin_clz(w)) : 31;
+      for (int bit = 0; bit <= top; ++bit) {
+        if ((w >> bit) & 1U) result = mod(mul(result, base), mod_n);
+        base = mod(mul(base, base), mod_n);
+      }
+    }
+    return result;
+  }
+
+  static BigUInt from_dec(const std::string& s) {
+    BigUInt res;
+    BigUInt ten(10);
+    for (unsigned char ch : s) {
+      if (ch < '0' || ch > '9') continue;
+      res = add(mul(res, ten), BigUInt(static_cast<uint64_t>(ch - '0')));
+    }
+    return res;
+  }
+
+  std::string to_dec() const {
+    if (is_zero()) return "0";
+    BigUInt tmp = *this;
+    BigUInt billion(1000000000ULL);
+    std::vector<uint32_t> chunks;
+    while (!tmp.is_zero()) {
+      BigUInt q, r;
+      div_mod(tmp, billion, q, r);
+      chunks.push_back(r.limbs.empty() ? 0U : r.limbs[0]);
+      tmp = std::move(q);
+    }
+    std::ostringstream os;
+    os << chunks.back();
+    for (size_t i = chunks.size() - 1; i-- > 0;) {
+      os << std::setw(9) << std::setfill('0') << chunks[i];
+    }
+    return os.str();
+  }
+};
+
+uint64_t mul_mod_u64(uint64_t a, uint64_t b, uint64_t m) {
+  return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % m);
+}
+
+uint64_t pow_mod_u64(uint64_t base, uint64_t exp, uint64_t m) {
+  uint64_t res = 1 % m;
+  base %= m;
+  while (exp > 0) {
+    if (exp & 1ULL) res = mul_mod_u64(res, base, m);
+    base = mul_mod_u64(base, base, m);
+    exp >>= 1;
+  }
+  return res;
+}
+
+bool is_prime_u64(uint64_t n) {
+  if (n < 2) return false;
+  for (uint64_t p : {2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 13ULL, 17ULL, 19ULL, 23ULL, 29ULL, 31ULL, 37ULL}) {
+    if (n == p) return true;
+    if (n % p == 0) return false;
+  }
+  uint64_t d = n - 1;
+  int s = 0;
+  while ((d & 1ULL) == 0) {
+    d >>= 1;
+    ++s;
+  }
+  for (uint64_t a : {2ULL, 325ULL, 9375ULL, 28178ULL, 450775ULL, 9780504ULL, 1795265022ULL}) {
+    if (a % n == 0) continue;
+    uint64_t x = pow_mod_u64(a, d, n);
+    if (x == 1 || x == n - 1) continue;
+    bool comp = true;
+    for (int r = 1; r < s; ++r) {
+      x = mul_mod_u64(x, x, n);
+      if (x == n - 1) {
+        comp = false;
+        break;
+      }
+    }
+    if (comp) return false;
+  }
+  return true;
+}
+
+uint64_t pollard_rho_u64(uint64_t n) {
+  if ((n & 1ULL) == 0) return 2;
+  for (uint64_t c = 1; c < 64; ++c) {
+    uint64_t x = 2;
+    uint64_t y = 2;
+    uint64_t d = 1;
+    auto f = [&](uint64_t v) { return (mul_mod_u64(v, v, n) + c) % n; };
+    while (d == 1) {
+      x = f(x);
+      y = f(f(y));
+      const uint64_t diff = x > y ? (x - y) : (y - x);
+      d = std::gcd(diff, n);
+    }
+    if (d != n && d > 1) return d;
+  }
+  return n;
+}
+
+void factor_u64_rec(uint64_t n, std::vector<uint64_t>& out) {
+  if (n <= 1) return;
+  if (is_prime_u64(n)) {
+    out.push_back(n);
+    return;
+  }
+  const uint64_t d = pollard_rho_u64(n);
+  if (d == n) {
+    out.push_back(n);
+    return;
+  }
+  factor_u64_rec(d, out);
+  factor_u64_rec(n / d, out);
+}
+
+std::string to_hex_lower(const uint8_t* data, size_t len) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; ++i) {
+    out.push_back(kHex[(data[i] >> 4) & 0xF]);
+    out.push_back(kHex[data[i] & 0xF]);
+  }
+  return out;
+}
+
+bool hex_decode(const std::string& in, std::string& out) {
+  std::string clean;
+  for (unsigned char c : in) {
+    if (std::isspace(c)) continue;
+    if (!std::isxdigit(c)) return false;
+    clean.push_back(static_cast<char>(c));
+  }
+  if (clean.size() < 4 || (clean.size() % 2) != 0) return false;
+  out.clear();
+  for (size_t i = 0; i < clean.size(); i += 2) {
+    auto hex_val = [](char ch) -> int {
+      if (ch >= '0' && ch <= '9') return ch - '0';
+      if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+      return ch - 'A' + 10;
+    };
+    out.push_back(static_cast<char>((hex_val(clean[i]) << 4) | hex_val(clean[i + 1])));
+  }
+  return true;
+}
+
+bool base64_decode_any(const std::string& in, std::string& out) {
+  std::array<int, 256> tbl{};
+  tbl.fill(-1);
+  for (int i = 0; i < 26; ++i) {
+    tbl[static_cast<size_t>('A' + i)] = i;
+    tbl[static_cast<size_t>('a' + i)] = i + 26;
+  }
+  for (int i = 0; i < 10; ++i) tbl[static_cast<size_t>('0' + i)] = i + 52;
+  tbl[static_cast<size_t>('+')] = 62;
+  tbl[static_cast<size_t>('-')] = 62;
+  tbl[static_cast<size_t>('/')] = 63;
+  tbl[static_cast<size_t>('_')] = 63;
+
+  out.clear();
+  int val = 0;
+  int valb = -8;
+  size_t valid_chars = 0;
+  for (unsigned char c : in) {
+    if (std::isspace(c) || c == '=') continue;
+    const int d = tbl[c];
+    if (d == -1) return false;
+    ++valid_chars;
+    val = (val << 6) + d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<char>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return valid_chars >= 4 && !out.empty();
+}
+
+bool base32_decode(const std::string& in, std::string& out) {
+  out.clear();
+  int buffer = 0;
+  int bits = 0;
+  size_t valid = 0;
+  for (unsigned char ch : in) {
+    if (std::isspace(ch) || ch == '=') continue;
+    int v = -1;
+    if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+    else if (ch >= 'a' && ch <= 'z') v = ch - 'a';
+    else if (ch >= '2' && ch <= '7') v = 26 + (ch - '2');
+    else return false;
+    ++valid;
+    buffer = (buffer << 5) | v;
+    bits += 5;
+    if (bits >= 8) {
+      out.push_back(static_cast<char>((buffer >> (bits - 8)) & 0xFF));
+      bits -= 8;
+    }
+  }
+  return valid >= 8 && !out.empty();
+}
+
+bool url_decode(const std::string& in, std::string& out) {
+  if (in.find('%') == std::string::npos) return false;
+  out.clear();
+  bool changed = false;
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size() &&
+        std::isxdigit(static_cast<unsigned char>(in[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(in[i + 2]))) {
+      unsigned int byte = 0;
+      std::sscanf(in.substr(i + 1, 2).c_str(), "%x", &byte);
+      out.push_back(static_cast<char>(byte));
+      i += 2;
+      changed = true;
+    } else {
+      out.push_back(in[i]);
+    }
+  }
+  return changed;
+}
+
+bool binary_bits_decode(const std::string& in, std::string& out) {
+  std::string bits;
+  for (unsigned char c : in) {
+    if (c == '0' || c == '1') bits.push_back(static_cast<char>(c));
+    else if (!std::isspace(c)) return false;
+  }
+  if (bits.size() < 16 || (bits.size() % 8) != 0) return false;
+  out.clear();
+  for (size_t i = 0; i < bits.size(); i += 8) {
+    uint8_t byte = 0;
+    for (size_t b = 0; b < 8; ++b) byte = static_cast<uint8_t>((byte << 1) | (bits[i + b] - '0'));
+    out.push_back(static_cast<char>(byte));
+  }
+  return true;
+}
+
+double score_english_text(std::string_view s) {
+  if (s.empty()) return -1e9;
+  static constexpr std::array<double, 26> kFreq = {
+      0.0817, 0.0149, 0.0278, 0.0425, 0.1270, 0.0223, 0.0202, 0.0609, 0.0697,
+      0.0015, 0.0077, 0.0403, 0.0241, 0.0675, 0.0751, 0.0193, 0.0010, 0.0599,
+      0.0633, 0.0906, 0.0276, 0.0098, 0.0236, 0.0015, 0.0197, 0.0007};
+  double score = 0.0;
+  size_t printable = 0;
+  size_t alpha = 0;
+  for (unsigned char c : s) {
+    if (c >= 32 && c <= 126) ++printable;
+    else if (c == '\n' || c == '\t') ++printable;
+    else score -= 6.0;
+
+    if (c == ' ') score += 1.8;
+    else if (c >= 'a' && c <= 'z') {
+      ++alpha;
+      score += 1.0 + kFreq[static_cast<size_t>(c - 'a')] * 14.0;
+    } else if (c >= 'A' && c <= 'Z') {
+      ++alpha;
+      score += 0.8 + kFreq[static_cast<size_t>(c - 'A')] * 12.0;
+    } else if (c >= '0' && c <= '9') {
+      score += 0.3;
+    } else if (c == ',' || c == '.' || c == '\'' || c == '!' || c == '?' || c == ':') {
+      score += 0.4;
+    } else if (c != ' ') {
+      score -= 0.7;
+    }
+  }
+  if (static_cast<double>(printable) / static_cast<double>(s.size()) < 0.85) return -1e6;
+  return score / static_cast<double>(s.size()) + (alpha > 0 ? 0.5 : -2.0);
+}
+
+std::string caesar_shift(std::string_view in, int shift) {
+  std::string out(in);
+  const int k = ((shift % 26) + 26) % 26;
+  for (char& ch : out) {
+    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>('a' + (ch - 'a' + k) % 26);
+    else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>('A' + (ch - 'A' + k) % 26);
+  }
+  return out;
 }
 
 }  // namespace
@@ -508,6 +929,468 @@ double MathsEngine::shannon_entropy(const std::vector<uint8_t>& bytes) const {
   return h;
 }
 
+double MathsEngine::solve_root_brent(const std::string& expression, double a, double b, double tol, int max_iter) const {
+  auto compiled = ExprCache::instance().get_or_compile(expression);
+  if (!compiled) return std::numeric_limits<double>::quiet_NaN();
+  std::lock_guard<std::mutex> lock(compiled->eval_mu);
+  auto f = [&](double xv) {
+    compiled->x = xv;
+    return compiled->expr.value();
+  };
+  double fa = f(a);
+  double fb = f(b);
+  if (!std::isfinite(fa) || !std::isfinite(fb) || fa * fb > 0.0) {
+    return solve_root_newton(expression, 0.5 * (a + b), max_iter);
+  }
+  if (std::abs(fa) < std::abs(fb)) {
+    std::swap(a, b);
+    std::swap(fa, fb);
+  }
+  double c = a, fc = fa, d = b - a, e = d;
+  for (int iter = 0; iter < max_iter; ++iter) {
+    if (std::abs(fb) < tol || std::abs(b - a) < tol) return b;
+    if (std::abs(fa - fc) > 1e-14 && std::abs(fb - fc) > 1e-14) {
+      const double s = (a * fb * fc) / ((fa - fb) * (fa - fc)) +
+                       (b * fa * fc) / ((fb - fa) * (fb - fc)) +
+                       (c * fa * fb) / ((fc - fa) * (fc - fb));
+      if (s > std::min((3.0 * a + b) / 4.0, b) && s < std::max((3.0 * a + b) / 4.0, b)) {
+        d = s - b;
+      } else {
+        d = 0.5 * (a - b);
+      }
+    } else {
+      d = (std::abs(fa - fb) > 1e-14) ? (-fb * (b - a) / (fb - fa)) : 0.5 * (a - b);
+    }
+    (void)e;
+    double nb = b + d;
+    double fnb = f(nb);
+    if (!std::isfinite(fnb)) nb = 0.5 * (a + b), fnb = f(nb);
+    c = b;
+    fc = fb;
+    if (fa * fnb < 0.0) {
+      b = nb;
+      fb = fnb;
+    } else {
+      a = nb;
+      fa = fnb;
+    }
+    if (std::abs(fa) < std::abs(fb)) {
+      std::swap(a, b);
+      std::swap(fa, fb);
+    }
+  }
+  return b;
+}
+
+EvalResult MathsEngine::solve_quadratic_with_steps(double a, double b, double c) const {
+  if (std::abs(a) < 1e-12) {
+    if (std::abs(b) < 1e-12) return {false, 0.0, "", "Degenerate equation (a=0, b=0)", "", ""};
+    const double x = -c / b;
+    std::ostringstream os;
+    os << "Linear step: " << fmt_num(b) << "*x + (" << fmt_num(c) << ") = 0 => x = " << fmt_num(x);
+    return {true, x, "root", os.str(), "", ""};
+  }
+  const double disc = b * b - 4.0 * a * c;
+  std::ostringstream os;
+  os << "Step 1 (Coefficients): a=" << fmt_num(a) << ", b=" << fmt_num(b) << ", c=" << fmt_num(c)
+     << " | Step 2 (Discriminant): Δ = b² - 4ac = " << fmt_num(disc);
+  if (disc >= 0.0) {
+    const double sd = std::sqrt(disc);
+    const double x1 = (-b + sd) / (2.0 * a);
+    const double x2 = (-b - sd) / (2.0 * a);
+    os << " | Step 3 (Formula): x = (-b ± √Δ)/(2a) => x1=" << fmt_num(x1) << ", x2=" << fmt_num(x2);
+    return {true, x1, "roots", os.str(), "", ""};
+  }
+  const double real_p = -b / (2.0 * a);
+  const double imag_p = std::sqrt(-disc) / (2.0 * a);
+  os << " | Step 3 (Complex roots): x = " << fmt_num(real_p) << " ± " << fmt_num(imag_p) << "i";
+  return {true, real_p, "complex_roots", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_polynomial_companion(const std::vector<double>& coeffs_desc) const {
+  if (coeffs_desc.size() < 2 || std::abs(coeffs_desc[0]) < 1e-12) return {};
+  const size_t deg = coeffs_desc.size() - 1;
+  if (deg == 2) return solve_quadratic_with_steps(coeffs_desc[0], coeffs_desc[1], coeffs_desc[2]);
+
+  Eigen::MatrixXd comp = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(deg), static_cast<Eigen::Index>(deg));
+  for (size_t i = 1; i < deg; ++i) {
+    comp(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(i - 1)) = 1.0;
+  }
+  const double lead = coeffs_desc[0];
+  for (size_t i = 0; i < deg; ++i) {
+    comp(0, static_cast<Eigen::Index>(i)) = -coeffs_desc[i + 1] / lead;
+  }
+  Eigen::EigenSolver<Eigen::MatrixXd> es(comp, false);
+  if (es.info() != Eigen::Success) return {};
+  const auto& vals = es.eigenvalues();
+  std::ostringstream os;
+  os << "Companion Matrix Eigenvalue Roots (degree " << deg << "): [";
+  double first_real = 0.0;
+  for (Eigen::Index i = 0; i < vals.size(); ++i) {
+    if (i > 0) os << ", ";
+    const double re = vals(i).real();
+    const double im = vals(i).imag();
+    if (i == 0) first_real = re;
+    if (std::abs(im) < 1e-8) os << fmt_num(re);
+    else os << fmt_num(re) << (im >= 0 ? "+" : "-") << fmt_num(std::abs(im)) << "i";
+  }
+  os << "]";
+  return {true, first_real, "roots", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_modular_pow(
+    const std::string& base_dec,
+    const std::string& exp_dec,
+    const std::string& mod_dec) const {
+  const BigUInt b = BigUInt::from_dec(base_dec);
+  const BigUInt e = BigUInt::from_dec(exp_dec);
+  const BigUInt m = BigUInt::from_dec(mod_dec);
+  if (m.is_zero()) return {false, 0.0, "mod", "Modulus cannot be zero", "", ""};
+  const BigUInt ans = BigUInt::pow_mod(b, e, m);
+  const std::string dec = ans.to_dec();
+  std::ostringstream os;
+  os << "Exact BigInt Square-and-Multiply: (" << base_dec << "^" << exp_dec << ") mod " << mod_dec << " = " << dec;
+  return {true, std::strtod(dec.c_str(), nullptr), "mod", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_mod_inverse(const std::string& a_dec, const std::string& mod_dec) const {
+  const uint64_t a0 = std::strtoull(a_dec.c_str(), nullptr, 10);
+  const uint64_t m0 = std::strtoull(mod_dec.c_str(), nullptr, 10);
+  if (m0 <= 1) return {};
+  int64_t r0 = static_cast<int64_t>(m0);
+  int64_t r1 = static_cast<int64_t>(a0 % m0);
+  int64_t t0 = 0;
+  int64_t t1 = 1;
+  while (r1 != 0) {
+    const int64_t q = r0 / r1;
+    const int64_t nr = r0 - q * r1;
+    const int64_t nt = t0 - q * t1;
+    r0 = r1;
+    r1 = nr;
+    t0 = t1;
+    t1 = nt;
+  }
+  if (r0 != 1) {
+    return {true, 0.0, "modinv", "No inverse: gcd(" + a_dec + ", " + mod_dec + ") = " + std::to_string(r0), "", ""};
+  }
+  const int64_t inv = (t0 % static_cast<int64_t>(m0) + static_cast<int64_t>(m0)) % static_cast<int64_t>(m0);
+  std::ostringstream os;
+  os << "Extended GCD: " << a_dec << "^(-1) mod " << mod_dec << " = " << inv
+     << " (check: (" << a_dec << " * " << inv << ") mod " << mod_dec << " = 1)";
+  return {true, static_cast<double>(inv), "modinv", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::factor_integer_steps(uint64_t n) const {
+  if (n < 2) return {false, 0.0, "factor", "Integer must be >= 2", "", ""};
+  std::vector<uint64_t> facs;
+  factor_u64_rec(n, facs);
+  std::sort(facs.begin(), facs.end());
+  std::ostringstream os;
+  os << "Miller-Rabin + Pollard Rho Factorization of " << n << " = ";
+  for (size_t i = 0; i < facs.size(); ++i) {
+    if (i > 0) os << " * ";
+    os << facs[i];
+  }
+  if (facs.size() == 1) os << " (PRIME)";
+  return {true, static_cast<double>(facs.front()), "factors", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::solve_crt_steps(const std::vector<std::pair<int64_t, int64_t>>& congruences) const {
+  if (congruences.empty()) return {};
+  int64_t x = congruences[0].first;
+  int64_t m = congruences[0].second;
+  if (m <= 0) return {};
+  x = ((x % m) + m) % m;
+  for (size_t i = 1; i < congruences.size(); ++i) {
+    const int64_t a2 = congruences[i].first;
+    const int64_t m2 = congruences[i].second;
+    if (m2 <= 0) return {};
+    const int64_t g = std::gcd(m, m2);
+    if ((a2 - x) % g != 0) {
+      return {true, 0.0, "crt", "CRT inconsistent system (no solution)", "", ""};
+    }
+    const int64_t mod_step = m2 / g;
+    int64_t r0 = mod_step, r1 = ((m / g) % mod_step + mod_step) % mod_step, t0 = 0, t1 = 1;
+    while (r1 != 0) {
+      const int64_t q = r0 / r1;
+      const int64_t nr = r0 - q * r1;
+      const int64_t nt = t0 - q * t1;
+      r0 = r1; r1 = nr; t0 = t1; t1 = nt;
+    }
+    const int64_t inv = ((t0 % mod_step) + mod_step) % mod_step;
+    const int64_t k = ((((a2 - x) / g) % mod_step + mod_step) % mod_step * inv) % mod_step;
+    x += m * k;
+    m *= mod_step;
+    x = ((x % m) + m) % m;
+  }
+  std::ostringstream os;
+  os << "Chinese Remainder Theorem: x ≡ " << x << " (mod " << m << ")";
+  return {true, static_cast<double>(x), "crt", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::auto_decipher(const std::string& input) const {
+  if (input.empty()) return {};
+  std::string current = input;
+  while (!current.empty() && std::isspace(static_cast<unsigned char>(current.back()))) current.pop_back();
+  while (!current.empty() && std::isspace(static_cast<unsigned char>(current.front()))) current.erase(current.begin());
+
+  std::vector<std::string> trace;
+  for (int layer = 0; layer < 5; ++layer) {
+    std::string decoded;
+    if (url_decode(current, decoded) && decoded != current) {
+      trace.push_back("URL-Decode -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (binary_bits_decode(current, decoded)) {
+      trace.push_back("8-bit Binary -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (hex_decode(current, decoded) && score_english_text(decoded) > -50.0) {
+      trace.push_back("Hex -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (base64_decode_any(current, decoded) && score_english_text(decoded) > -50.0) {
+      trace.push_back("Base64 -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    if (base32_decode(current, decoded) && score_english_text(decoded) > -50.0) {
+      trace.push_back("Base32 -> " + decoded);
+      current = std::move(decoded);
+      continue;
+    }
+    break;
+  }
+
+  // Try Classical Caesar/ROT-N and Single-Byte XOR frequency attacks on text/hex payloads
+  const double base_score = score_english_text(current);
+  double best_rot_score = base_score;
+  int best_rot = 0;
+  std::string best_rot_text;
+  for (int shift = 1; shift < 26; ++shift) {
+    std::string cand = caesar_shift(current, shift);
+    const double sc = score_english_text(cand);
+    if (sc > best_rot_score + 0.15) {
+      best_rot_score = sc;
+      best_rot = shift;
+      best_rot_text = std::move(cand);
+    }
+  }
+
+  std::string xor_src = current;
+  std::string hex_raw;
+  if (hex_decode(current, hex_raw)) xor_src = hex_raw;
+
+  double best_xor_score = base_score;
+  uint8_t best_xor_key = 0;
+  std::string best_xor_text;
+  if (xor_src.size() >= 6) {
+    for (int key = 1; key <= 255; ++key) {
+      std::string cand = xor_src;
+      for (char& ch : cand) ch = static_cast<char>(static_cast<uint8_t>(ch) ^ static_cast<uint8_t>(key));
+      const double sc = score_english_text(cand);
+      if (sc > best_xor_score + 0.35) {
+        best_xor_score = sc;
+        best_xor_key = static_cast<uint8_t>(key);
+        best_xor_text = std::move(cand);
+      }
+    }
+  }
+
+  if (!best_xor_text.empty() && best_xor_score >= best_rot_score) {
+    trace.push_back("Single-Byte XOR (key=0x" + to_hex_lower(&best_xor_key, 1) + ") -> " + best_xor_text);
+    current = best_xor_text;
+  } else if (!best_rot_text.empty()) {
+    trace.push_back("Caesar/ROT+" + std::to_string(best_rot) + " -> " + best_rot_text);
+    current = best_rot_text;
+  }
+
+  if (trace.empty()) return {};
+  std::ostringstream os;
+  os << "Auto-Decipher (" << trace.size() << " layer(s)): ";
+  for (size_t i = 0; i < trace.size(); ++i) {
+    if (i > 0) os << " || ";
+    os << trace[i];
+  }
+  return {true, static_cast<double>(trace.size()), "decipher", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::identify_and_verify_hash(const std::string& hash_or_jwt, const std::string& candidate) const {
+  if (hash_or_jwt.empty()) return {};
+  // 1. JWT Header.Payload.Sig decoder
+  const size_t d1 = hash_or_jwt.find('.');
+  const size_t d2 = (d1 == std::string::npos) ? std::string::npos : hash_or_jwt.find('.', d1 + 1);
+  if (d1 != std::string::npos && d2 != std::string::npos) {
+    std::string hdr, pay;
+    if (base64_decode_any(hash_or_jwt.substr(0, d1), hdr) &&
+        base64_decode_any(hash_or_jwt.substr(d1 + 1, d2 - d1 - 1), pay)) {
+      return {true, 1.0, "jwt", "JWT Decoded -> Header: " + hdr + " | Payload: " + pay, "", ""};
+    }
+  }
+
+  bool all_hex = !hash_or_jwt.empty();
+  for (unsigned char c : hash_or_jwt) {
+    if (!std::isxdigit(c)) {
+      all_hex = false;
+      break;
+    }
+  }
+
+  std::string kind = "Unknown";
+  if (hash_or_jwt.rfind("$argon2id$", 0) == 0) kind = "Argon2id";
+  else if (hash_or_jwt.rfind("$2a$", 0) == 0 || hash_or_jwt.rfind("$2b$", 0) == 0 || hash_or_jwt.rfind("$2y$", 0) == 0) kind = "bcrypt";
+  else if (all_hex && hash_or_jwt.size() == 32) kind = "MD5 / NTLM (128-bit)";
+  else if (all_hex && hash_or_jwt.size() == 40) kind = "SHA-1 (160-bit)";
+  else if (all_hex && hash_or_jwt.size() == 64) kind = "SHA-256 / BLAKE2s-256 (256-bit)";
+  else if (all_hex && hash_or_jwt.size() == 128) kind = "SHA-512 / BLAKE2b-512 (512-bit)";
+
+  std::string verify_note;
+  if (!candidate.empty()) {
+    uint8_t b2[32]{};
+    crypto_generichash(b2, sizeof(b2), reinterpret_cast<const unsigned char*>(candidate.data()), candidate.size(), nullptr, 0);
+    const std::string b2_hex = to_hex_lower(b2, sizeof(b2));
+#if defined(LILITH_HAS_OPENSSL)
+    uint8_t s256[32]{};
+    unsigned int s_len = 0;
+    EVP_Digest(candidate.data(), candidate.size(), s256, &s_len, EVP_sha256(), nullptr);
+    const std::string s256_hex = to_hex_lower(s256, s_len);
+    const std::string low_h = to_lower_ascii(hash_or_jwt);
+    if (low_h == s256_hex) verify_note = " | VERIFIED MATCH (SHA-256)";
+    else if (low_h == b2_hex) verify_note = " | VERIFIED MATCH (BLAKE2b-256)";
+    else verify_note = " | Mismatch vs candidate";
+#else
+    if (to_lower_ascii(hash_or_jwt) == b2_hex) verify_note = " | VERIFIED MATCH (BLAKE2b-256)";
+#endif
+  }
+
+  return {true, static_cast<double>(hash_or_jwt.size() * 4), "hash", "Hash Type: " + kind + verify_note, "", ""};
+}
+
+EvalResult MathsEngine::encrypt_xchacha20_argon2(const std::string& plaintext, const std::string& passphrase) const {
+  if (sodium_init() < 0 || plaintext.empty() || passphrase.empty()) return {};
+  std::vector<uint8_t> salt(crypto_pwhash_SALTBYTES);
+  std::vector<uint8_t> nonce(crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+  randombytes_buf(salt.data(), salt.size());
+  randombytes_buf(nonce.data(), nonce.size());
+
+  uint8_t key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES]{};
+  if (crypto_pwhash(
+          key,
+          sizeof(key),
+          passphrase.data(),
+          passphrase.size(),
+          salt.data(),
+          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+          crypto_pwhash_MEMLIMIT_INTERACTIVE,
+          crypto_pwhash_ALG_ARGON2ID13) != 0) {
+    return {};
+  }
+
+  std::vector<uint8_t> ct(plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+  unsigned long long ct_len = 0;
+  crypto_aead_xchacha20poly1305_ietf_encrypt(
+      ct.data(),
+      &ct_len,
+      reinterpret_cast<const unsigned char*>(plaintext.data()),
+      plaintext.size(),
+      nullptr,
+      0,
+      nullptr,
+      nonce.data(),
+      key);
+  sodium_memzero(key, sizeof(key));
+
+  std::string packed;
+  packed.append(reinterpret_cast<const char*>(salt.data()), salt.size());
+  packed.append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
+  packed.append(reinterpret_cast<const char*>(ct.data()), static_cast<size_t>(ct_len));
+  const std::string b64 = base64_encode(packed);
+  return {true, static_cast<double>(ct_len), "xchacha20", "XChaCha20-Poly1305 (Argon2id): " + b64, "", ""};
+}
+
+EvalResult MathsEngine::decrypt_xchacha20_argon2(const std::string& b64_blob, const std::string& passphrase) const {
+  std::string packed;
+  if (sodium_init() < 0 || passphrase.empty() || !base64_decode_any(b64_blob, packed)) return {};
+  const size_t min_len = crypto_pwhash_SALTBYTES + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES +
+                         crypto_aead_xchacha20poly1305_ietf_ABYTES;
+  if (packed.size() < min_len) return {};
+
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(packed.data());
+  const uint8_t* salt = p;
+  const uint8_t* nonce = p + crypto_pwhash_SALTBYTES;
+  const uint8_t* ct = nonce + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+  const size_t ct_len = packed.size() - crypto_pwhash_SALTBYTES - crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+
+  uint8_t key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES]{};
+  if (crypto_pwhash(
+          key,
+          sizeof(key),
+          passphrase.data(),
+          passphrase.size(),
+          salt,
+          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+          crypto_pwhash_MEMLIMIT_INTERACTIVE,
+          crypto_pwhash_ALG_ARGON2ID13) != 0) {
+    return {};
+  }
+
+  std::string pt(ct_len, '\0');
+  unsigned long long pt_len = 0;
+  const int rc = crypto_aead_xchacha20poly1305_ietf_decrypt(
+      reinterpret_cast<unsigned char*>(pt.data()),
+      &pt_len,
+      nullptr,
+      ct,
+      ct_len,
+      nullptr,
+      0,
+      nonce,
+      key);
+  sodium_memzero(key, sizeof(key));
+  if (rc != 0) return {false, 0.0, "xchacha20", "Decryption failed (wrong passphrase or tampered ciphertext)", "", ""};
+  pt.resize(static_cast<size_t>(pt_len));
+  return {true, static_cast<double>(pt_len), "plaintext", "Decrypted XChaCha20-Poly1305: " + pt, "", ""};
+}
+
+EvalResult MathsEngine::scan_blob_entropy(const std::string& file_path, size_t window_size) const {
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) return {false, 0.0, "entropy", "Cannot open file: " + file_path, "", ""};
+  const size_t w = std::max<size_t>(64, std::min<size_t>(window_size, 4096));
+  std::vector<uint8_t> buf(w);
+  size_t offset = 0;
+  size_t high_entropy_blocks = 0;
+  double max_h = 0.0;
+  double sum_h = 0.0;
+  size_t blocks = 0;
+  size_t first_high_off = 0;
+
+  while (ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(w)) || ifs.gcount() > 0) {
+    const size_t got = static_cast<size_t>(ifs.gcount());
+    if (got < 32) break;
+    std::vector<uint8_t> slice(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
+    const double h = shannon_entropy(slice);
+    sum_h += h;
+    max_h = std::max(max_h, h);
+    if (h >= 7.2) {
+      if (high_entropy_blocks == 0) first_high_off = offset;
+      ++high_entropy_blocks;
+    }
+    ++blocks;
+    offset += got;
+    if (blocks >= 4096) break;
+  }
+  if (blocks == 0) return {};
+  const double avg_h = sum_h / static_cast<double>(blocks);
+  std::ostringstream os;
+  os << "Entropy Scan (" << file_path << "): windows=" << blocks << ", avg=" << fmt_num(avg_h)
+     << " b/B, max=" << fmt_num(max_h) << " b/B, packed/encrypted(H>=7.2)=" << high_entropy_blocks;
+  if (high_entropy_blocks > 0) os << " (first @ 0x" << std::hex << first_high_off << std::dec << ")";
+  return {true, max_h, "bits/byte", os.str(), "", ""};
+}
+
 EvalResult MathsEngine::inspect_gltf_budget(const std::string& gltf_or_glb_path) const {
   tinygltf::Model model;
   tinygltf::TinyGLTF loader;
@@ -645,8 +1528,42 @@ EvalResult MathsEngine::parse_cidr_subnet(const std::string& cidr) const {
   return {true, static_cast<double>(hosts), "hosts", os.str(), "", ""};
 }
 
-std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op) const {
-  // Base64-encode expression and transmit directly over persistent AF_UNIX worker socket (zero shell injection)
+std::string MathsEngine::evaluate_sympy_proot(
+    const std::string& sympy_expr,
+    const std::string& op,
+    const std::string& vars) const {
+  auto send_and_read = [](const char* sock_path, const std::string& payload) -> std::string {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return {};
+    struct timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return {};
+    }
+    ::send(fd, payload.data(), payload.size(), 0);
+    ::shutdown(fd, SHUT_WR);
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+      out.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+  };
+
+  // 1. Prefer <15ms persistent warm SymPy/SciPy/Z3/gmpy2 daemon
+  nlohmann::json req = {{"op", op}, {"expr", sympy_expr}, {"vars", vars}};
+  std::string warm = send_and_read("/tmp/lilith_maths_daemon.sock", req.dump() + "\n");
+  if (!warm.empty()) return warm;
+
+  // 2. Fallback to general Proot worker socket
   const std::string b64_expr = base64_encode(sympy_expr);
   const std::string b64_op = base64_encode(op);
   const std::string worker_cmd =
@@ -656,34 +1573,8 @@ std::string MathsEngine::evaluate_sympy_proot(const std::string& sympy_expr, con
       "x=sp.Symbol('x'); "
       "res={'simplify':sp.simplify,'diff':lambda e:sp.diff(e,x),'integrate':lambda e:sp.integrate(e,x),'solve':lambda e:sp.solve(e,x)}.get(op,sp.simplify)(expr); "
       "print(res)\"\n";
-
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) return "Socket creation failed";
-
-  struct timeval tv{2, 0};  // 2s hard guard against pathological symbolic integrals
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
-
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
-    return "Proot SymPy worker offline (/tmp/lilith_proot_worker.sock)";
-  }
-
-  ::send(fd, worker_cmd.data(), worker_cmd.size(), 0);
-  ::shutdown(fd, SHUT_WR);
-
-  std::string out;
-  char buf[512];
-  ssize_t n = 0;
-  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
-    out.append(buf, static_cast<size_t>(n));
-  }
-  ::close(fd);
-  return out.empty() ? "SymPy returned empty result or timed out" : out;
+  std::string cold = send_and_read("/tmp/lilith_proot_worker.sock", worker_cmd);
+  return cold.empty() ? "Proot Maths/SymPy worker offline (/tmp/lilith_maths_daemon.sock)" : cold;
 }
 
 EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
@@ -698,12 +1589,75 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
 
   EvalResult out;
 
+  // 0a. Auto-Decipher / Decode (Base64, Base32, Hex, URL, Binary, Caesar/ROT-N, XOR frequency cracker)
+  {
+    std::string cipher_payload;
+    static const RE2 kDecipherRx("(?i)(?:decipher|decode|crack cipher|caesar|rot13|base64|xor)\\s+(?:this|text|:)?\\s*([^\\n]{4,240})");
+    if (RE2::PartialMatch(prompt, kDecipherRx, &cipher_payload)) {
+      out = auto_decipher(cipher_payload);
+    }
+  }
+
+  // 0b. JWT / Hash Classifier & Verifier
+  if (!out.ok) {
+    std::string jwt_tok;
+    static const RE2 kJwtRx("(eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*)");
+    if (RE2::PartialMatch(prompt, kJwtRx, &jwt_tok)) {
+      out = identify_and_verify_hash(jwt_tok);
+    } else {
+      std::string hash_tok;
+      static const RE2 kHashRx("(?i)(?:identify hash|hash)\\s+([0-9a-fA-F]{32,128}|\\$argon2id\\$[^\\s]+|\\$2[aby]\\$[^\\s]+)");
+      if (RE2::PartialMatch(prompt, kHashRx, &hash_tok)) {
+        out = identify_and_verify_hash(hash_tok);
+      }
+    }
+  }
+
+  // 0c. Native libsodium XChaCha20-Poly1305 + Argon2id Encrypt/Decrypt
+  if (!out.ok) {
+    std::string pt, key_str;
+    static const RE2 kEncRx("(?i)encrypt\\s+\"([^\"]{1,512})\"\\s+(?:with|key|passphrase)\\s+([^\\s]{2,128})");
+    static const RE2 kDecRx("(?i)decrypt\\s+([A-Za-z0-9+/=]{16,1024})\\s+(?:with|key|passphrase)\\s+([^\\s]{2,128})");
+    if (RE2::PartialMatch(prompt, kEncRx, &pt, &key_str)) {
+      out = encrypt_xchacha20_argon2(pt, key_str);
+    } else if (RE2::PartialMatch(prompt, kDecRx, &pt, &key_str)) {
+      out = decrypt_xchacha20_argon2(pt, key_str);
+    }
+  }
+
+  // 0d. Binary / APK / ELF sliding-window entropy scanner
+  if (!out.ok) {
+    std::string bin_path;
+    static const RE2 kEntRx("(?i)entropy\\s+(?:scan\\s+)?([A-Za-z0-9_./\\-]+)");
+    if (RE2::PartialMatch(prompt, kEntRx, &bin_path)) {
+      out = scan_blob_entropy(bin_path);
+    }
+  }
+
+  // 0e. Number theory & step-by-step algebra (powmod, modinv, factor, quadratic, warm SymPy/Z3)
+  if (!out.ok) {
+    std::string a_str, e_str, m_str;
+    static const RE2 kPowModRx("(?i)powmod\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
+    static const RE2 kModInvRx("(?i)modinv\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
+    static const RE2 kFactorRx("(?i)factor\\s+(\\d{2,19})\\b");
+    uint64_t fac_n = 0;
+    if (RE2::PartialMatch(prompt, kPowModRx, &a_str, &e_str, &m_str)) {
+      out = solve_modular_pow(a_str, e_str, m_str);
+    } else if (RE2::PartialMatch(prompt, kModInvRx, &a_str, &m_str)) {
+      out = solve_mod_inverse(a_str, m_str);
+    } else if (RE2::PartialMatch(prompt, kFactorRx, &fac_n)) {
+      out = factor_integer_steps(fac_n);
+    }
+  }
+
   // 1. Hex / binary / IEEE-754 / page-align reverse engineering check (e.g., 0x9e3779b9)
-  std::string hex_str;
-  static const RE2 kHexRx("0[xX]([0-9a-fA-F]{1,16})");
-  if (RE2::PartialMatch(prompt, kHexRx, &hex_str)) {
-    uint64_t val = std::strtoull(hex_str.c_str(), nullptr, 16);
-    out = inspect_binary_value(val);
+  if (!out.ok) {
+    std::string hex_str;
+    static const RE2 kHexRx("0[xX]([0-9a-fA-F]{1,16})");
+    if (RE2::PartialMatch(prompt, kHexRx, &hex_str)) {
+      uint64_t val = std::strtoull(hex_str.c_str(), nullptr, 16);
+      out = inspect_binary_value(val);
+    }
   }
 
   // 2. glTF / GLB 3D asset budget inspection
@@ -767,7 +1721,29 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 8. ExprTK formula & asymptote-safe SVG graph
+  // 8. Symbolic / Step-by-Step Proot Daemon (differentiate, integrate, z3, sympy, steps for equation)
+  if (!out.ok) {
+    std::string sym_expr;
+    static const RE2 kDiffRx("(?i)(?:differentiate|derivative of)\\s+([^\\n]{2,120})");
+    static const RE2 kIntegRx("(?i)(?:integrate|integral of)\\s+([^\\n]{2,120})");
+    static const RE2 kStepsEqRx("(?i)(?:solve|steps for|sympy)\\s+([^\\n]{2,120}=[^\\n]{1,60})");
+    static const RE2 kZ3Rx("(?i)z3\\s+([^\\n]{3,160})");
+    if (RE2::PartialMatch(prompt, kDiffRx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "diff");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "symbolic", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kIntegRx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "integrate");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "symbolic", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kZ3Rx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "z3_solve", "x,y,z");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "z3", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kStepsEqRx, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "steps");
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "steps", ans, "", ""};
+    }
+  }
+
+  // 9. ExprTK formula & asymptote-safe SVG graph
   if (!out.ok) {
     std::string formula_expr;
     static const RE2 kCalcRx("(?i)(?:calculate|evaluate|solve|plot|graph|what is)\\s+([0-9a-zA-Z_+\\-*/^().,\\s]{3,80})");

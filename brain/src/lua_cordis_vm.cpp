@@ -42,6 +42,32 @@ struct CordisLuaVm::Impl {
     lua_pop(L, 1);
     return 0;
   }
+
+  static int lua_maths_solve(lua_State* L) {
+    const char* expr = luaL_checkstring(L, 1);
+    const auto res = maths::MathsEngine::instance().try_pre_llm_solve(expr);
+    if (res.ok) {
+      lua_pushstring(L, res.latexOrSummary.c_str());
+    } else {
+      const auto ev = maths::MathsEngine::instance().evaluate_scalar_with_svg(expr);
+      lua_pushstring(L, ev.ok ? ev.latexOrSummary.c_str() : "Expression error");
+    }
+    return 1;
+  }
+
+  static int lua_maths_decipher(lua_State* L) {
+    const char* input = luaL_checkstring(L, 1);
+    const auto res = maths::MathsEngine::instance().auto_decipher(input);
+    lua_pushstring(L, res.ok ? res.latexOrSummary.c_str() : "No decipher match");
+    return 1;
+  }
+
+  static int lua_maths_entropy_scan(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    const auto res = maths::MathsEngine::instance().scan_blob_entropy(path);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
 };
 
 CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl>()) {
@@ -65,6 +91,15 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
 
   lua_newtable(impl_->L);
   lua_setfield(impl_->L, -2, "_commands");
+
+  lua_newtable(impl_->L);
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_solve);
+  lua_setfield(impl_->L, -2, "solve");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_decipher);
+  lua_setfield(impl_->L, -2, "decipher");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_entropy_scan);
+  lua_setfield(impl_->L, -2, "entropy_scan");
+  lua_setfield(impl_->L, -2, "maths");
 
   lua_pushstring(impl_->L, "");
   lua_setfield(impl_->L, -2, "workspace");

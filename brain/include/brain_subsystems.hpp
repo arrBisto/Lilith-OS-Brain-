@@ -14,6 +14,7 @@ enum class CoreCluster { BigCores, LittleCores };
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled);
+void wake_warmup_after_sleep();
 void set_shared_output_root(const std::string& app_files_dir);
 std::string get_shared_output_root();
 
@@ -70,6 +71,7 @@ class ShortTermMemoryBuffer {
       size_t max_turns = 8,
       size_t max_chars = 3600) const;
   void clear_session(const std::string& session_key);
+  size_t prune_idle_sessions(int64_t max_idle_ms = 7200000);
 
  private:
   ShortTermMemoryBuffer() = default;
@@ -80,6 +82,11 @@ class ShortTermMemoryBuffer {
 struct SleepConsolidationStats {
   size_t promotedCount = 0;
   size_t prunedCount = 0;
+  size_t healedRows = 0;
+  size_t clearedStaleLocks = 0;
+  size_t cleanedFiles = 0;
+  bool workerHealthy = true;
+  bool heapTrimmed = false;
   bool abortedEarly = false;
 };
 
@@ -109,7 +116,9 @@ class SleepConsolidator {
   SleepConsolidationStats run_idle_pass(
       const std::string& sqlite_path,
       const std::function<bool()>& should_abort,
-      size_t max_batch = 10) const;
+      size_t max_batch = 10,
+      bool device_charging = false,
+      const std::string& runtime_root = "/tmp/lilith_os") const;
 };
 
 std::vector<std::string> query_tool_rag(
@@ -175,16 +184,29 @@ class MathsEngine {
   double numerical_derivative(const std::string& expression, double x_val, double h = 1e-5) const;
   double numerical_integral(const std::string& expression, double a, double b, int panels = 64) const;
   double solve_root_newton(const std::string& expression, double initial_guess, int max_iter = 24) const;
+  double solve_root_brent(const std::string& expression, double a, double b, double tol = 1e-10, int max_iter = 64) const;
+
+  EvalResult solve_quadratic_with_steps(double a, double b, double c) const;
+  EvalResult solve_polynomial_companion(const std::vector<double>& coeffs_desc) const;
+  EvalResult solve_modular_pow(const std::string& base_dec, const std::string& exp_dec, const std::string& mod_dec) const;
+  EvalResult solve_mod_inverse(const std::string& a_dec, const std::string& mod_dec) const;
+  EvalResult factor_integer_steps(uint64_t n) const;
+  EvalResult solve_crt_steps(const std::vector<std::pair<int64_t, int64_t>>& congruences) const;
 
   std::string solve_linear_system(const std::vector<std::vector<double>>& a, const std::vector<double>& b) const;
   std::string kinematics_projectile(double speed_mps, double angle_deg, double g = 9.80665) const;
   EvalResult convert_units(double val, const std::string& from_unit, const std::string& to_unit) const;
 
-  // Reverse Engineering (REA) binary, ARM64 & crypto toolkit
+  // Reverse Engineering (REA) binary, ARM64, entropy & cipher/crypto toolkit
   EvalResult inspect_binary_value(uint64_t val) const;
   EvalResult decode_arm64_offset(uint64_t pc, int64_t imm, bool is_adrp) const;
   double shannon_entropy(const std::vector<uint8_t>& bytes) const;
   std::string identify_crypto_magic(uint32_t magic) const;
+  EvalResult scan_blob_entropy(const std::string& file_path, size_t window_size = 256) const;
+  EvalResult auto_decipher(const std::string& input) const;
+  EvalResult identify_and_verify_hash(const std::string& hash_or_jwt, const std::string& candidate = "") const;
+  EvalResult encrypt_xchacha20_argon2(const std::string& plaintext, const std::string& passphrase) const;
+  EvalResult decrypt_xchacha20_argon2(const std::string& b64_blob, const std::string& passphrase) const;
 
   // Games & Game Physics solvers (GLM + tinygltf)
   EvalResult inspect_gltf_budget(const std::string& gltf_or_glb_path) const;
@@ -200,7 +222,10 @@ class MathsEngine {
   EvalResult android_dp_to_px(double dp, const std::string& density_bucket = "xxhdpi") const;
   EvalResult parse_cidr_subnet(const std::string& cidr) const;
 
-  std::string evaluate_sympy_proot(const std::string& sympy_expr, const std::string& op = "simplify") const;
+  std::string evaluate_sympy_proot(
+      const std::string& sympy_expr,
+      const std::string& op = "simplify",
+      const std::string& vars = "x") const;
   EvalResult try_pre_llm_solve(const std::string& prompt) const;
 
  private:
