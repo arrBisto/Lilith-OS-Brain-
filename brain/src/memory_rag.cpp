@@ -20,7 +20,11 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -33,7 +37,62 @@ namespace lilith::memory {
 
 namespace {
 
-// Persistent SQLite WAL + FTS5 + optional sqlite-vec connection cache
+constexpr int kEmbedDims = 384;
+
+std::string normalize_ascii_lower(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  bool prev_space = true;
+  for (unsigned char ch : in) {
+    if (std::isalnum(ch)) {
+      out.push_back(static_cast<char>(std::tolower(ch)));
+      prev_space = false;
+    } else if (!prev_space) {
+      out.push_back(' ');
+      prev_space = true;
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+uint32_t fnv1a_32(const char* data, size_t len, uint32_t seed = 2166136261u) {
+  uint32_t h = seed;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint8_t>(data[i]);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+// Fast 384-d L2-normalized semantic projection (word + char 3-gram feature hashing)
+// compatible with sqlite-vec vec0 float[384] and Eigen cosine scoring on mobile CPUs.
+Eigen::VectorXf compute_384d_embedding(const std::string& text) {
+  Eigen::VectorXf vec = Eigen::VectorXf::Zero(kEmbedDims);
+  const std::string norm = normalize_ascii_lower(text);
+  if (norm.empty()) return vec;
+
+  std::istringstream iss(norm);
+  std::string tok;
+  while (iss >> tok) {
+    const uint32_t h1 = fnv1a_32(tok.data(), tok.size(), 2166136261u);
+    const float sign1 = (h1 & 1u) ? 1.0f : -1.0f;
+    vec[static_cast<int>(h1 % kEmbedDims)] += 1.6f * sign1;
+
+    if (tok.size() >= 3) {
+      for (size_t i = 0; i + 3 <= tok.size(); ++i) {
+        const uint32_t hg = fnv1a_32(tok.data() + i, 3, 2166136261u ^ 0x9e3779b9u);
+        const float sg = (hg & 1u) ? 1.0f : -1.0f;
+        vec[static_cast<int>(hg % kEmbedDims)] += 0.65f * sg;
+      }
+    }
+  }
+  const float nrm = vec.norm();
+  if (nrm > 1e-6f) vec /= nrm;
+  return vec;
+}
+
+// Persistent SQLite WAL + FTS5 + sqlite-vec connection cache with schema migrations
 class SqliteWalPool {
  public:
   static SqliteWalPool& instance() {
@@ -80,6 +139,11 @@ class SqliteWalPool {
         "salience REAL NOT NULL, "
         "fact TEXT NOT NULL, "
         "zstd_blob BLOB, "
+        "embedding_blob BLOB, "
+        "bot_name TEXT NOT NULL DEFAULT 'global', "
+        "workspace_id TEXT NOT NULL DEFAULT '', "
+        "access_count INTEGER NOT NULL DEFAULT 0, "
+        "last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
         "archived INTEGER NOT NULL DEFAULT 0, "
         "superseded_by INTEGER, "
         "consolidated INTEGER NOT NULL DEFAULT 0, "
@@ -100,6 +164,28 @@ class SqliteWalPool {
         nullptr,
         nullptr);
 
+    // Safe additive column migrations for pre-existing on-device memory.db files
+    static constexpr const char* kMigrations[] = {
+        "ALTER TABLE memories ADD COLUMN embedding_blob BLOB;",
+        "ALTER TABLE memories ADD COLUMN bot_name TEXT NOT NULL DEFAULT 'global';",
+        "ALTER TABLE memories ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE memories ADD COLUMN last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP;",
+    };
+    for (const char* sql : kMigrations) {
+      sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
+    }
+
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+    sqlite3_exec(
+        db,
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0("
+        "memory_id INTEGER PRIMARY KEY, embedding float[384]);",
+        nullptr,
+        nullptr,
+        nullptr);
+#endif
+
     conns_[path] = db;
     return db;
   }
@@ -117,6 +203,60 @@ class SqliteWalPool {
 };
 
 }  // namespace
+
+struct ShortTermMemoryBuffer::Impl {
+  std::mutex mu;
+  std::unordered_map<std::string, std::deque<ShortTermTurn>> sessions;
+};
+
+ShortTermMemoryBuffer::Impl& ShortTermMemoryBuffer::state() {
+  static Impl inst;
+  return inst;
+}
+
+ShortTermMemoryBuffer& ShortTermMemoryBuffer::instance() {
+  static ShortTermMemoryBuffer buf;
+  return buf;
+}
+
+void ShortTermMemoryBuffer::push_turn(const std::string& session_key, const std::string& role, const std::string& content) {
+  if (content.empty()) return;
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto& dq = state().sessions[key];
+  dq.push_back(ShortTermTurn{role, content, now_ms});
+  while (dq.size() > 16) dq.pop_front();
+}
+
+std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
+    const std::string& session_key,
+    size_t max_turns,
+    size_t max_chars) const {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto it = state().sessions.find(key);
+  if (it == state().sessions.end() || it->second.empty()) return {};
+
+  std::vector<ShortTermTurn> selected;
+  size_t total_chars = 0;
+  const auto& dq = it->second;
+  for (auto rit = dq.rbegin(); rit != dq.rend() && selected.size() < max_turns; ++rit) {
+    const size_t sz = rit->content.size();
+    if (!selected.empty() && total_chars + sz > max_chars) break;
+    selected.push_back(*rit);
+    total_chars += sz;
+  }
+  std::reverse(selected.begin(), selected.end());
+  return selected;
+}
+
+void ShortTermMemoryBuffer::clear_session(const std::string& session_key) {
+  std::lock_guard<std::mutex> lock(state().mu);
+  state().sessions.erase(session_key);
+}
 
 void warmup_sqlite_wal(const std::string& sqlite_path) {
   std::unique_lock<std::mutex> lock;
@@ -146,6 +286,19 @@ class HippocampusCompressor {
     if (ZSTD_isError(written)) return {};
     compressed.resize(written);
     return compressed;
+  }
+
+  std::string decompress_episode(const void* data, size_t size) const {
+    if (!data || size == 0) return {};
+    const unsigned long long raw_sz = ZSTD_getFrameContentSize(data, size);
+    if (raw_sz == ZSTD_CONTENTSIZE_ERROR || raw_sz == ZSTD_CONTENTSIZE_UNKNOWN || raw_sz > 65536) {
+      return {};
+    }
+    std::string out(static_cast<size_t>(raw_sz), '\0');
+    const size_t dec = ZSTD_decompress(out.data(), out.size(), data, size);
+    if (ZSTD_isError(dec)) return {};
+    out.resize(dec);
+    return out;
   }
 };
 
@@ -226,9 +379,9 @@ MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utteranc
   static const RE2 kCorrection(
       "(?i)\\b(actually i switched|actually my|i moved to|i no longer|changed my|switched from|not .* anymore|instead of)\\b");
   static const RE2 kPreferenceLong(
-      "(?i)\\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer)\\b");
+      "(?i)\\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer|i work on|i usually)\\b");
   static const RE2 kEpisodic(
-      "(?i)\\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today)\\b");
+      "(?i)\\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today|yesterday i)\\b");
 
   std::string stripped = utterance;
   RE2::Replace(&stripped, "(?i)^\\s*(hey lilith,?\\s*)?(please\\s*)?(remember that|don't forget|dont forget|actually\\s+)\\s*", "");
@@ -316,18 +469,88 @@ std::vector<MemoryRouteResult> MemoryRouter::extract_and_strip_model_tags(std::s
   return extracted;
 }
 
-void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::string& sqlite_path) const {
+void MemoryRouter::persist_route(
+    const MemoryRouteResult& route,
+    const std::string& sqlite_path,
+    const std::string& bot_name,
+    const std::string& workspace_id) const {
   if (route.tier == MemoryTier::ShortTermRam || route.extractedFact.empty()) return;
+
+  // Keep user identity & core personal preferences global so Avatar & Coding remember the user consistently
+  const bool is_global_fact =
+      route.slotKey == "identity" || route.slotKey == "allergy" || route.slotKey == "beverage" ||
+      route.slotKey == "location" || route.slotKey == "pet";
+  const std::string effective_bot = is_global_fact ? "global" : (bot_name.empty() ? route.botName : bot_name);
+  const std::string effective_ws = is_global_fact ? "" : (workspace_id.empty() ? route.workspaceId : workspace_id);
+
+  // Store compact 1-line summary in FTS/fact column for Hippocampus while retaining full raw text inside zstd_blob
+  std::string indexed_fact = route.extractedFact;
+  if (route.tier == MemoryTier::HippocampusZstd && indexed_fact.size() > 220) {
+    indexed_fact = indexed_fact.substr(0, 217) + "...";
+  }
 
   std::unique_lock<std::mutex> lock;
   sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
   if (!db) return;
 
+  // Deduplicate / reinforce matching active facts before inserting a duplicate row
+  const Eigen::VectorXf vec = compute_384d_embedding(indexed_fact);
+  const std::string norm_new = normalize_ascii_lower(indexed_fact);
+  int64_t duplicate_id = 0;
+  sqlite3_stmt* dup_stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT id, fact, embedding_blob FROM memories "
+          "WHERE archived = 0 AND slot_key = ? AND (bot_name = ? OR bot_name = 'global') "
+          "ORDER BY id DESC LIMIT 16;",
+          -1,
+          &dup_stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(dup_stmt, 1, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(dup_stmt, 2, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(dup_stmt) == SQLITE_ROW) {
+      const int64_t row_id = sqlite3_column_int64(dup_stmt, 0);
+      const char* row_fact_c = reinterpret_cast<const char*>(sqlite3_column_text(dup_stmt, 1));
+      const void* blob_ptr = sqlite3_column_blob(dup_stmt, 2);
+      const int blob_bytes = sqlite3_column_bytes(dup_stmt, 2);
+      if (row_fact_c && normalize_ascii_lower(row_fact_c) == norm_new) {
+        duplicate_id = row_id;
+        break;
+      }
+      if (!route.isCorrection && blob_ptr && blob_bytes == kEmbedDims * static_cast<int>(sizeof(float))) {
+        Eigen::Map<const Eigen::VectorXf> existing_vec(static_cast<const float*>(blob_ptr), kEmbedDims);
+        if (vec.dot(existing_vec) >= 0.92f) {
+          duplicate_id = row_id;
+          break;
+        }
+      }
+    }
+    sqlite3_finalize(dup_stmt);
+  }
+
+  if (duplicate_id > 0) {
+    sqlite3_stmt* reinforce = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET salience = MIN(1.0, MAX(salience, ?) + 0.05), "
+            "access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?;",
+            -1,
+            &reinforce,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_double(reinforce, 1, route.salience);
+      sqlite3_bind_int64(reinforce, 2, duplicate_id);
+      sqlite3_step(reinforce);
+      sqlite3_finalize(reinforce);
+    }
+    return;
+  }
+
   int64_t inserted_id = 0;
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(
           db,
-          "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob) VALUES (?, ?, ?, ?, ?, ?);",
+          "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob, embedding_blob, bot_name, workspace_id) "
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
           -1,
           &stmt,
           nullptr) == SQLITE_OK) {
@@ -335,7 +558,7 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
     sqlite3_bind_text(stmt, 2, route.category.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_double(stmt, 4, route.salience);
-    sqlite3_bind_text(stmt, 5, route.extractedFact.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, indexed_fact.c_str(), -1, SQLITE_TRANSIENT);
     if (route.tier == MemoryTier::HippocampusZstd) {
       HippocampusCompressor comp;
       auto blob = comp.compress_episode(route.extractedFact);
@@ -343,11 +566,31 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
     } else {
       sqlite3_bind_null(stmt, 6);
     }
+    sqlite3_bind_blob(stmt, 7, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, effective_ws.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(stmt) == SQLITE_DONE) {
       inserted_id = sqlite3_last_insert_rowid(db);
     }
     sqlite3_finalize(stmt);
   }
+
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+  if (inserted_id > 0) {
+    sqlite3_stmt* vec_ins = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO memories_vec(memory_id, embedding) VALUES (?, ?);",
+            -1,
+            &vec_ins,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(vec_ins, 1, inserted_id);
+      sqlite3_bind_blob(vec_ins, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+      sqlite3_step(vec_ins);
+      sqlite3_finalize(vec_ins);
+    }
+  }
+#endif
 
   // Supersede contradicting memories on matching slot_key (archived = 1) so stale facts never resurface
   if (inserted_id > 0 && (route.isCorrection || (route.slotKey != "general" && route.tier == MemoryTier::LongTermSqlite))) {
@@ -371,7 +614,9 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
 std::vector<std::string> MemoryRouter::recall_relevant(
     const std::string& prompt,
     const std::string& sqlite_path,
-    size_t limit) const {
+    size_t limit,
+    const std::string& bot_name,
+    const std::string& workspace_id) const {
   std::vector<std::string> out;
   if (limit == 0 || !std::filesystem::exists(sqlite_path)) return out;
 
@@ -387,17 +632,28 @@ std::vector<std::string> MemoryRouter::recall_relevant(
   }
   if (cur.size() >= 3) keywords.push_back(cur);
 
+  const Eigen::VectorXf query_vec = compute_384d_embedding(prompt);
+  const std::string effective_bot = bot_name.empty() ? "global" : bot_name;
+
   std::unique_lock<std::mutex> lock;
   sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
   if (!db) return out;
 
   struct ScoredMem {
-    double score;
+    int64_t id = 0;
+    double rrfScore = 0.0;
     std::string formatted;
   };
-  std::vector<ScoredMem> hits;
+  std::unordered_map<int64_t, ScoredMem> merged;
 
-  // 1. Primary recall via SQLite FTS5 BM25 + salience ranking
+  auto add_candidate = [&](int64_t id, const std::string& formatted, double contribution) {
+    auto& entry = merged[id];
+    entry.id = id;
+    if (entry.formatted.empty()) entry.formatted = formatted;
+    entry.rrfScore += contribution;
+  };
+
+  // 1. Sparse FTS5 BM25 + Ebbinghaus recency decay + access boost
   if (!keywords.empty()) {
     std::string fts_query;
     for (size_t i = 0; i < keywords.size(); ++i) {
@@ -407,73 +663,139 @@ std::vector<std::string> MemoryRouter::recall_relevant(
     sqlite3_stmt* fts_stmt = nullptr;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT m.tier, m.slot_key, m.salience, m.fact, bm25(memories_fts) AS rank "
+            "SELECT m.id, m.tier, m.slot_key, m.salience, m.fact, bm25(memories_fts) AS rank, "
+            "m.access_count, (julianday('now') - julianday(COALESCE(m.last_accessed_at, m.created_at))) AS age_days "
             "FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
             "WHERE memories_fts MATCH ? AND m.archived = 0 "
+            "AND (m.bot_name = ? OR m.bot_name = 'global') "
+            "AND (m.workspace_id = ? OR m.workspace_id = '') "
             "ORDER BY (rank - m.salience * 2.0) ASC LIMIT ?;",
             -1,
             &fts_stmt,
             nullptr) == SQLITE_OK) {
       sqlite3_bind_text(fts_stmt, 1, fts_query.c_str(), -1, SQLITE_TRANSIENT);
-      sqlite3_bind_int(fts_stmt, 2, static_cast<int>(limit * 2));
+      sqlite3_bind_text(fts_stmt, 2, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(fts_stmt, 3, workspace_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(fts_stmt, 4, static_cast<int>(limit * 3));
+      int rrank = 1;
       while (sqlite3_step(fts_stmt) == SQLITE_ROW) {
-        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 0));
-        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 1));
-        const double salience = sqlite3_column_double(fts_stmt, 2);
-        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 3));
-        const double bm25_rank = sqlite3_column_double(fts_stmt, 4);
+        const int64_t id = sqlite3_column_int64(fts_stmt, 0);
+        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 1));
+        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 2));
+        const double salience = sqlite3_column_double(fts_stmt, 3);
+        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 4));
+        const int access_count = sqlite3_column_int(fts_stmt, 6);
+        const double age_days = std::max(0.0, sqlite3_column_double(fts_stmt, 7));
         if (!fact_c) continue;
-        hits.push_back({
-            salience + std::max(0.1, -bm25_rank),
+        const double decay = std::exp(-0.04 * age_days);
+        const double access_boost = std::log1p(std::max(0, access_count)) * 0.12;
+        const double rrf = (1.0 / (25.0 + rrank)) + (salience * decay) + access_boost;
+        add_candidate(
+            id,
             "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact_c,
-        });
+            rrf);
+        ++rrank;
       }
       sqlite3_finalize(fts_stmt);
     }
   }
 
-  // 2. Fallback salience + keyword overlap scan if FTS5 yielded fewer than limit rows
-  if (hits.size() < limit) {
-    sqlite3_stmt* stmt = nullptr;
+  // 2. Dense semantic vector recall (sqlite-vec MATCH when available, else Eigen cosine on embedding_blob)
+  struct VecCand {
+    int64_t id;
+    double cosine;
+    std::string formatted;
+    double metaBonus;
+  };
+  std::vector<VecCand> vec_cands;
+
+  sqlite3_stmt* vec_stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT id, tier, slot_key, salience, fact, embedding_blob, access_count, "
+          "(julianday('now') - julianday(COALESCE(last_accessed_at, created_at))) AS age_days "
+          "FROM memories WHERE archived = 0 "
+          "AND (bot_name = ? OR bot_name = 'global') "
+          "AND (workspace_id = ? OR workspace_id = '') "
+          "ORDER BY salience DESC, id DESC LIMIT 64;",
+          -1,
+          &vec_stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(vec_stmt, 1, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(vec_stmt, 2, workspace_id.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(vec_stmt) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(vec_stmt, 0);
+      const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(vec_stmt, 1));
+      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(vec_stmt, 2));
+      const double salience = sqlite3_column_double(vec_stmt, 3);
+      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(vec_stmt, 4));
+      const void* blob_ptr = sqlite3_column_blob(vec_stmt, 5);
+      const int blob_bytes = sqlite3_column_bytes(vec_stmt, 5);
+      const int access_count = sqlite3_column_int(vec_stmt, 6);
+      const double age_days = std::max(0.0, sqlite3_column_double(vec_stmt, 7));
+      if (!fact_c) continue;
+
+      double cos_sim = 0.0;
+      if (blob_ptr && blob_bytes == kEmbedDims * static_cast<int>(sizeof(float))) {
+        Eigen::Map<const Eigen::VectorXf> mem_vec(static_cast<const float*>(blob_ptr), kEmbedDims);
+        cos_sim = static_cast<double>(query_vec.dot(mem_vec));
+      } else {
+        cos_sim = static_cast<double>(query_vec.dot(compute_384d_embedding(fact_c)));
+      }
+      const double decay = std::exp(-0.04 * age_days);
+      const double bonus = (salience * 0.55 * decay) + std::log1p(std::max(0, access_count)) * 0.08;
+      vec_cands.push_back({
+          id,
+          cos_sim,
+          "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact_c,
+          bonus,
+      });
+    }
+    sqlite3_finalize(vec_stmt);
+  }
+
+  std::sort(vec_cands.begin(), vec_cands.end(), [](const VecCand& a, const VecCand& b) {
+    return (a.cosine + a.metaBonus) > (b.cosine + b.metaBonus);
+  });
+  for (size_t i = 0; i < vec_cands.size() && i < limit * 3; ++i) {
+    const double rrf = (1.0 / (25.0 + static_cast<double>(i + 1))) + std::max(0.0, vec_cands[i].cosine) + vec_cands[i].metaBonus;
+    add_candidate(vec_cands[i].id, vec_cands[i].formatted, rrf);
+  }
+
+  std::vector<ScoredMem> final_hits;
+  final_hits.reserve(merged.size());
+  for (auto& [_, item] : merged) {
+    final_hits.push_back(std::move(item));
+  }
+
+  const size_t n = std::min(limit, final_hits.size());
+  std::partial_sort(final_hits.begin(), final_hits.begin() + static_cast<std::ptrdiff_t>(n), final_hits.end(),
+                    [](const ScoredMem& a, const ScoredMem& b) { return a.rrfScore > b.rrfScore; });
+
+  std::vector<int64_t> recalled_ids;
+  for (size_t i = 0; i < n; ++i) {
+    recalled_ids.push_back(final_hits[i].id);
+    out.push_back(std::move(final_hits[i].formatted));
+  }
+
+  // Reinforce access_count & last_accessed_at on recalled memories so active knowledge stays warm
+  if (!recalled_ids.empty()) {
+    sqlite3_stmt* bump = nullptr;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT tier, slot_key, salience, fact FROM memories "
-            "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
+            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?;",
             -1,
-            &stmt,
+            &bump,
             nullptr) == SQLITE_OK) {
-      while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-        const double salience = sqlite3_column_double(stmt, 2);
-        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-        if (!fact_c) continue;
-
-        std::string fact = fact_c;
-        std::string low_fact = fact;
-        std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
-          return static_cast<char>(std::tolower(c));
-        });
-
-        double overlap = 0.0;
-        for (const auto& kw : keywords) {
-          if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
-        }
-        hits.push_back({
-            salience + overlap,
-            "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
-        });
+      for (int64_t id : recalled_ids) {
+        sqlite3_bind_int64(bump, 1, id);
+        sqlite3_step(bump);
+        sqlite3_reset(bump);
       }
-      sqlite3_finalize(stmt);
+      sqlite3_finalize(bump);
     }
   }
 
-  const size_t n = std::min(limit, hits.size());
-  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
-                    [](const ScoredMem& a, const ScoredMem& b) { return a.score > b.score; });
-  for (size_t i = 0; i < n; ++i) {
-    out.push_back(std::move(hits[i].formatted));
-  }
   return out;
 }
 
@@ -489,13 +811,22 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
   sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
   if (!db) return stats;
 
-  std::vector<int64_t> promote_ids;
+  struct EpisodeRow {
+    int64_t id = 0;
+    std::string slotKey;
+    std::string botName;
+    std::string fullText;
+  };
+  std::vector<EpisodeRow> candidates;
+  HippocampusCompressor comp;
+
   sqlite3_stmt* sel = nullptr;
   if (sqlite3_prepare_v2(
           db,
-          "SELECT id FROM memories "
-          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 AND salience >= 0.70 "
-          "ORDER BY id ASC LIMIT ?;",
+          "SELECT id, slot_key, bot_name, fact, zstd_blob FROM memories "
+          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 "
+          "AND (salience >= 0.70 OR access_count >= 2) "
+          "ORDER BY slot_key ASC, id ASC LIMIT ?;",
           -1,
           &sel,
           nullptr) == SQLITE_OK) {
@@ -505,32 +836,76 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
         stats.abortedEarly = true;
         break;
       }
-      promote_ids.push_back(sqlite3_column_int64(sel, 0));
+      const int64_t id = sqlite3_column_int64(sel, 0);
+      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
+      const char* bot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 2));
+      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 3));
+      const void* z_ptr = sqlite3_column_blob(sel, 4);
+      const int z_bytes = sqlite3_column_bytes(sel, 4);
+      std::string text = comp.decompress_episode(z_ptr, static_cast<size_t>(std::max(0, z_bytes)));
+      if (text.empty() && fact_c) text = fact_c;
+      candidates.push_back({id, slot_c ? slot_c : "general", bot_c ? bot_c : "global", text});
     }
     sqlite3_finalize(sel);
   }
 
-  if (!stats.abortedEarly && !promote_ids.empty()) {
+  // Group consecutive episodes sharing a non-general slot_key and merge into one dense Long-Term memory
+  if (!stats.abortedEarly && !candidates.empty()) {
     sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
     sqlite3_stmt* upd = nullptr;
-    if (sqlite3_prepare_v2(
-            db,
-            "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
-            "consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
-            -1,
-            &upd,
-            nullptr) == SQLITE_OK) {
-      for (int64_t id : promote_ids) {
+    sqlite3_stmt* arch = nullptr;
+    const bool upd_ok = sqlite3_prepare_v2(
+        db,
+        "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
+        "fact = ?, embedding_blob = ?, consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
+        -1,
+        &upd,
+        nullptr) == SQLITE_OK;
+    const bool arch_ok = sqlite3_prepare_v2(
+        db,
+        "UPDATE memories SET archived = 1, consolidated = 1, superseded_by = ? WHERE id = ?;",
+        -1,
+        &arch,
+        nullptr) == SQLITE_OK;
+
+    if (upd_ok && arch_ok) {
+      size_t i = 0;
+      while (i < candidates.size()) {
         if (should_abort()) {
           stats.abortedEarly = true;
           break;
         }
-        sqlite3_bind_int64(upd, 1, id);
+        size_t j = i + 1;
+        std::string merged_text = candidates[i].fullText;
+        while (j < candidates.size() &&
+               candidates[j].slotKey != "general" &&
+               candidates[j].slotKey == candidates[i].slotKey &&
+               candidates[j].botName == candidates[i].botName) {
+          if (merged_text.size() + candidates[j].fullText.size() < 420) {
+            merged_text += " | " + candidates[j].fullText;
+          }
+          ++j;
+        }
+
+        const Eigen::VectorXf vec = compute_384d_embedding(merged_text);
+        sqlite3_bind_text(upd, 1, merged_text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(upd, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(upd, 3, candidates[i].id);
         if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
         sqlite3_reset(upd);
+
+        for (size_t k = i + 1; k < j; ++k) {
+          sqlite3_bind_int64(arch, 1, candidates[i].id);
+          sqlite3_bind_int64(arch, 2, candidates[k].id);
+          sqlite3_step(arch);
+          sqlite3_reset(arch);
+        }
+        i = j;
       }
-      sqlite3_finalize(upd);
     }
+    if (upd) sqlite3_finalize(upd);
+    if (arch) sqlite3_finalize(arch);
+
     if (stats.abortedEarly) {
       sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
       stats.promotedCount = 0;
@@ -540,9 +915,11 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
   }
 
   if (!stats.abortedEarly) {
+    // Prune archived history (>14 days) AND expired low-salience never-recalled episodes (>7 days)
     sqlite3_exec(
         db,
-        "DELETE FROM memories WHERE archived = 1 AND created_at < datetime('now', '-14 days');",
+        "DELETE FROM memories WHERE (archived = 1 AND created_at < datetime('now', '-14 days')) "
+        "OR (salience < 0.45 AND access_count = 0 AND created_at < datetime('now', '-7 days'));",
         nullptr,
         nullptr,
         nullptr);

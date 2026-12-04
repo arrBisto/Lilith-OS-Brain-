@@ -50,6 +50,31 @@ struct MemoryRouteResult {
   float salience = 0.34f;
   std::string extractedFact;
   std::string cleanDisplayText;
+  std::string botName = "global";
+  std::string workspaceId;
+};
+
+struct ShortTermTurn {
+  std::string role;
+  std::string content;
+  int64_t timestampMs = 0;
+};
+
+class ShortTermMemoryBuffer {
+ public:
+  static ShortTermMemoryBuffer& instance();
+
+  void push_turn(const std::string& session_key, const std::string& role, const std::string& content);
+  std::vector<ShortTermTurn> recent_turns(
+      const std::string& session_key,
+      size_t max_turns = 8,
+      size_t max_chars = 3600) const;
+  void clear_session(const std::string& session_key);
+
+ private:
+  ShortTermMemoryBuffer() = default;
+  struct Impl;
+  static Impl& state();
 };
 
 struct SleepConsolidationStats {
@@ -68,11 +93,15 @@ class MemoryRouter {
   std::vector<MemoryRouteResult> extract_and_strip_model_tags(std::string& raw_reply) const;
   void persist_route(
       const MemoryRouteResult& route,
-      const std::string& sqlite_path = "/tmp/lilith_os/memory.db") const;
+      const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
+      const std::string& bot_name = "global",
+      const std::string& workspace_id = "") const;
   std::vector<std::string> recall_relevant(
       const std::string& prompt,
       const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
-      size_t limit = 4) const;
+      size_t limit = 4,
+      const std::string& bot_name = "global",
+      const std::string& workspace_id = "") const;
 };
 
 class SleepConsolidator {

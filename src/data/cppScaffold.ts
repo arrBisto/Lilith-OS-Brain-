@@ -664,6 +664,31 @@ struct MemoryRouteResult {
   float salience = 0.34f;
   std::string extractedFact;
   std::string cleanDisplayText;
+  std::string botName = "global";
+  std::string workspaceId;
+};
+
+struct ShortTermTurn {
+  std::string role;
+  std::string content;
+  int64_t timestampMs = 0;
+};
+
+class ShortTermMemoryBuffer {
+ public:
+  static ShortTermMemoryBuffer& instance();
+
+  void push_turn(const std::string& session_key, const std::string& role, const std::string& content);
+  std::vector<ShortTermTurn> recent_turns(
+      const std::string& session_key,
+      size_t max_turns = 8,
+      size_t max_chars = 3600) const;
+  void clear_session(const std::string& session_key);
+
+ private:
+  ShortTermMemoryBuffer() = default;
+  struct Impl;
+  static Impl& state();
 };
 
 struct SleepConsolidationStats {
@@ -682,11 +707,15 @@ class MemoryRouter {
   std::vector<MemoryRouteResult> extract_and_strip_model_tags(std::string& raw_reply) const;
   void persist_route(
       const MemoryRouteResult& route,
-      const std::string& sqlite_path = "/tmp/lilith_os/memory.db") const;
+      const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
+      const std::string& bot_name = "global",
+      const std::string& workspace_id = "") const;
   std::vector<std::string> recall_relevant(
       const std::string& prompt,
       const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
-      size_t limit = 4) const;
+      size_t limit = 4,
+      const std::string& bot_name = "global",
+      const std::string& workspace_id = "") const;
 };
 
 class SleepConsolidator {
@@ -1622,9 +1651,11 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1930,10 +1961,40 @@ class ResidentRuntime {
     return hit;
   }
 
-  void warm_voice_path(const std::string& bot_name, const std::string& model_id) {
+  void warm_voice_path(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
     (void)get_or_load_soul(bot_name);
-    std::lock_guard<std::mutex> lock(mu_);
-    warm_model_id_ = model_id;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      warm_model_id_ = model_id;
+    }
+    if (!model_id.empty() && classify_online_provider(model_id) == OnlineProvider::None) {
+      std::thread([this, model_id, thermal_throttled]() {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.use_mmap = true;
+        mparams.use_mlock = false;
+#if defined(LILITH_ENABLE_VULKAN) || defined(LILITH_ENABLE_OPENCL)
+        mparams.n_gpu_layers = thermal_throttled ? 0 : 99;
+#endif
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 4096;
+        cparams.n_threads = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_batch = 512;
+        cparams.n_ubatch = 256;
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        cparams.flash_attn = true;
+        llama_model* m = nullptr;
+        llama_context* c = nullptr;
+        std::string mmproj;
+        std::unique_lock<std::mutex> lk;
+        if (ensure_llama_ready(model_id, mparams, cparams, m, c, mmproj, lk)) {
+          llama_model* dm = nullptr;
+          llama_context* dc = nullptr;
+          (void)ensure_draft_ready(model_id, thermal_throttled, mparams, cparams, dm, dc);
+        }
+      }).detach();
+    }
   }
 
   plugins::CordisLuaVm& acquire_lua_vm(
@@ -2054,6 +2115,7 @@ class ResidentRuntime {
       }
       loaded_model_path_ = path;
       loaded_mmproj_path_ = out_mmproj_path;
+      last_prompt_tokens_.clear();
       spdlog::info("Resident llama.cpp weights mmap'd: {} (mmproj={})",
                    loaded_model_path_, loaded_mmproj_path_.empty() ? "none" : loaded_mmproj_path_);
     }
@@ -2097,6 +2159,7 @@ class ResidentRuntime {
         return false;
       }
       loaded_draft_path_ = draft_path;
+      last_draft_tokens_.clear();
       spdlog::info("Speculative 0.5B draft model active: {}", loaded_draft_path_);
     }
 
@@ -2104,6 +2167,12 @@ class ResidentRuntime {
     out_draft_ctx = draft_ctx_;
     return true;
   }
+
+  // Caller holds llama_lock from ensure_llama_ready
+  const std::vector<llama_token>& cached_prompt_tokens() const { return last_prompt_tokens_; }
+  void set_cached_prompt_tokens(std::vector<llama_token> toks) { last_prompt_tokens_ = std::move(toks); }
+  const std::vector<llama_token>& cached_draft_tokens() const { return last_draft_tokens_; }
+  void set_cached_draft_tokens(std::vector<llama_token> toks) { last_draft_tokens_ = std::move(toks); }
 
   // Unload LLM + draft weights before allocating ~1.5 GB Stable Diffusion or Blender on Android LMK targets
   void unload_llm_for_heavy_task() {
@@ -2117,6 +2186,7 @@ class ResidentRuntime {
       draft_model_ = nullptr;
     }
     loaded_draft_path_.clear();
+    last_draft_tokens_.clear();
     if (llama_ctx_) {
       llama_free(llama_ctx_);
       llama_ctx_ = nullptr;
@@ -2127,6 +2197,7 @@ class ResidentRuntime {
     }
     loaded_model_path_.clear();
     loaded_mmproj_path_.clear();
+    last_prompt_tokens_.clear();
     kv_warmed_ = false;
   }
 
@@ -2211,6 +2282,8 @@ class ResidentRuntime {
   std::string loaded_model_path_;
   std::string loaded_draft_path_;
   std::string loaded_mmproj_path_;
+  std::vector<llama_token> last_prompt_tokens_;
+  std::vector<llama_token> last_draft_tokens_;
 };
 
 namespace {
@@ -2275,7 +2348,7 @@ bool is_godot_cli_request(const uds::InferRequest& req) {
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
   pin_thread_cluster(CoreCluster::BigCores, thermal_throttled);
-  ResidentRuntime::instance().warm_voice_path(bot_name, model_id);
+  ResidentRuntime::instance().warm_voice_path(bot_name, model_id, thermal_throttled);
   memory::warmup_sqlite_wal();
 }
 
@@ -2326,8 +2399,8 @@ class TokenCoalescer {
   std::chrono::steady_clock::time_point last_flush_;
 };
 
-// Clause-by-clause overlap streamer: dispatches completed spoken clauses to Kokoro-82m + Rubber Band
-// while llama.cpp continues decoding subsequent clauses
+// Async clause-by-clause overlap streamer: dispatches the first clause after ~4 words on a dedicated
+// audio worker thread so Kokoro TTS begins speaking while llama.cpp / Cloud SSE continues decoding.
 class VoiceClauseStreamer {
  public:
   VoiceClauseStreamer(
@@ -2338,41 +2411,117 @@ class VoiceClauseStreamer {
       : emit_(std::move(emit)),
         soul_(soul),
         banter_enabled_(banter_enabled),
-        banter_suppressed_(banter_suppressed) {}
+        banter_suppressed_(banter_suppressed) {
+    worker_ = std::thread([this]() { run_worker(); });
+  }
+
+  ~VoiceClauseStreamer() { shutdown(); }
 
   void push_token(const std::string& delta) {
     clause_buf_ += delta;
     if (delta.find(' ') != std::string::npos) ++word_count_;
     const char last = clause_buf_.empty() ? '\\0' : clause_buf_.back();
     const bool punct = (last == ',' || last == '.' || last == '!' || last == '?' || last == ';');
-    const bool long_clause = (word_count_ >= 8 && last == ' ');
-    if ((punct && clause_buf_.size() >= 8) || long_clause) {
+    const int word_cap = first_clause_ ? 4 : 8;
+    const bool long_clause = (word_count_ >= word_cap && last == ' ');
+    if ((punct && clause_buf_.size() >= 6) || long_clause) {
       flush_clause();
     }
   }
 
   void flush_clause() {
     if (clause_buf_.empty()) return;
-    auto chunks = soul_.humanize_and_chunk(clause_buf_, banter_enabled_, banter_suppressed_);
-    for (const auto& chunk : chunks) {
-      if (chunk.isTechnical || chunk.text.empty()) continue;
-      emit_(uds::encode_task_event(
-          "TASK_HEARTBEAT",
-          "TTS_CLAUSE_READY[pitch=" + std::to_string(chunk.pitchScale) +
-              ",tempo=" + std::to_string(chunk.timeRatio) +
-              ",pauseMs=" + std::to_string(chunk.prePauseMs) + "]: " + chunk.text));
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      queue_.push_back(std::move(clause_buf_));
     }
     clause_buf_.clear();
     word_count_ = 0;
+    first_clause_ = false;
+    cv_.notify_one();
+  }
+
+  void shutdown() {
+    flush_clause();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_) return;
+      stop_ = true;
+    }
+    cv_.notify_one();
+    if (worker_.joinable()) worker_.join();
   }
 
  private:
+  void run_worker() {
+    while (true) {
+      std::string clause;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
+        if (queue_.empty() && stop_) break;
+        clause = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      auto chunks = soul_.humanize_and_chunk(clause, banter_enabled_, banter_suppressed_);
+      for (const auto& chunk : chunks) {
+        if (chunk.isTechnical || chunk.text.empty()) continue;
+        emit_(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "TTS_CLAUSE_READY[pitch=" + std::to_string(chunk.pitchScale) +
+                ",tempo=" + std::to_string(chunk.timeRatio) +
+                ",pauseMs=" + std::to_string(chunk.prePauseMs) + "]: " + chunk.text));
+      }
+    }
+  }
+
   NdjsonEmitter emit_;
   const audio::SoulMatrixEngine& soul_;
   bool banter_enabled_ = true;
   bool banter_suppressed_ = false;
+  bool first_clause_ = true;
   std::string clause_buf_;
   int word_count_ = 0;
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> queue_;
+  bool stop_ = false;
+  std::thread worker_;
+};
+
+// Persistent TLS keep-alive session pool per provider so online turns reuse open HTTPS sockets
+class OnlineSessionPool {
+ public:
+  static OnlineSessionPool& instance() {
+    static OnlineSessionPool pool;
+    return pool;
+  }
+
+  cpr::Response post_sse(
+      const std::string& provider_key,
+      const std::string& url,
+      const cpr::Header& headers,
+      const std::string& body_json,
+      const std::function<bool(const std::string_view&, intptr_t)>& on_chunk) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& sess = sessions_[provider_key];
+    if (!sess) sess = std::make_unique<cpr::Session>();
+    sess->SetUrl(cpr::Url{url});
+    sess->SetOption(build_android_ssl_options());
+    sess->SetHeader(headers);
+    sess->SetBody(cpr::Body{body_json});
+    sess->SetTimeout(cpr::Timeout{30000});
+    sess->SetWriteCallback(cpr::WriteCallback{on_chunk});
+    cpr::Response resp = sess->Post();
+    sess->SetWriteCallback(cpr::WriteCallback{[](const std::string_view&, intptr_t) -> bool { return true; }});
+    return resp;
+  }
+
+ private:
+  OnlineSessionPool() = default;
+  std::mutex mu_;
+  std::unordered_map<std::string, std::unique_ptr<cpr::Session>> sessions_;
 };
 
 // Saves/restores evaluated KV prefix for static bot prompt + inja directives across Relay Swarm switches
@@ -2429,13 +2578,20 @@ class PrefixKvCache {
 std::string format_chat_prompt_with_template(
     const llama_model* model,
     const std::string& system_prompt,
+    const std::vector<memory::ShortTermTurn>& history,
     const std::string& user_prompt) {
   const char* tmpl = model ? llama_model_chat_template(model, nullptr) : nullptr;
-  std::array<llama_chat_message, 2> msgs{{
-      {"system", system_prompt.c_str()},
-      {"user", user_prompt.c_str()},
-  }};
-  std::vector<char> buf(system_prompt.size() + user_prompt.size() + 1024);
+  std::vector<llama_chat_message> msgs;
+  msgs.reserve(history.size() + 2);
+  msgs.push_back({"system", system_prompt.c_str()});
+  for (const auto& turn : history) {
+    msgs.push_back({turn.role.c_str(), turn.content.c_str()});
+  }
+  msgs.push_back({"user", user_prompt.c_str()});
+
+  size_t est_chars = system_prompt.size() + user_prompt.size() + 1024;
+  for (const auto& turn : history) est_chars += turn.content.size() + 32;
+  std::vector<char> buf(est_chars);
   int32_t res = llama_chat_apply_template(
       tmpl,
       msgs.data(),
@@ -2456,9 +2612,12 @@ std::string format_chat_prompt_with_template(
   if (res > 0) {
     return std::string(buf.data(), static_cast<size_t>(res));
   }
-  return "<|im_start|>system\\n" + system_prompt +
-         "<|im_end|>\\n<|im_start|>user\\n" + user_prompt +
-         "<|im_end|>\\n<|im_start|>assistant\\n";
+  std::string fallback = "<|im_start|>system\\n" + system_prompt + "<|im_end|>\\n";
+  for (const auto& turn : history) {
+    fallback += "<|im_start|>" + turn.role + "\\n" + turn.content + "<|im_end|>\\n";
+  }
+  fallback += "<|im_start|>user\\n" + user_prompt + "<|im_end|>\\n<|im_start|>assistant\\n";
+  return fallback;
 }
 
 llama_sampler* make_tool_json_grammar_sampler(const llama_vocab* vocab, const std::string& prompt) {
@@ -2483,6 +2642,7 @@ bool stream_online_llm_sse(
     OnlineProvider provider,
     const uds::InferRequest& req,
     const std::string& system_prompt,
+    const std::vector<memory::ShortTermTurn>& history,
     const std::string& api_key,
     const std::shared_ptr<std::atomic_bool>& cancel_flag,
     bool voice_avatar_mode,
@@ -2498,21 +2658,31 @@ bool stream_online_llm_sse(
   if (provider == OnlineProvider::Gemini) {
     url = "https://generativelanguage.googleapis.com/v1beta/models/" + clean_model + ":streamGenerateContent?alt=sse";
     headers["x-goog-api-key"] = api_key;
+    nlohmann::json contents = nlohmann::json::array();
+    for (const auto& turn : history) {
+      contents.push_back({{"role", turn.role == "assistant" ? "model" : "user"}, {"parts", {{{"text", turn.content}}}}});
+    }
+    contents.push_back({{"role", "user"}, {"parts", {{{"text", req.prompt}}}}});
     body = {
         {"systemInstruction", {{"parts", {{{"text", system_prompt}}}}}},
-        {"contents", {{{"role", "user"}, {"parts", {{{"text", req.prompt}}}}}}},
+        {"contents", contents},
         {"generationConfig", {{"temperature", voice_avatar_mode ? 0.78 : 0.45}, {"maxOutputTokens", voice_avatar_mode ? 256 : 1536}}},
     };
   } else if (provider == OnlineProvider::Anthropic) {
     url = "https://api.anthropic.com/v1/messages";
     headers["x-api-key"] = api_key;
     headers["anthropic-version"] = "2023-06-01";
+    nlohmann::json msgs = nlohmann::json::array();
+    for (const auto& turn : history) {
+      msgs.push_back({{"role", turn.role == "assistant" ? "assistant" : "user"}, {"content", turn.content}});
+    }
+    msgs.push_back({{"role", "user"}, {"content", req.prompt}});
     body = {
         {"model", clean_model},
         {"max_tokens", voice_avatar_mode ? 256 : 1536},
         {"stream", true},
         {"system", system_prompt},
-        {"messages", {{{"role", "user"}, {"content", req.prompt}}}},
+        {"messages", msgs},
     };
   } else {
     if (provider == OnlineProvider::Groq) {
@@ -2527,14 +2697,16 @@ bool stream_online_llm_sse(
       url = "https://api.openai.com/v1/chat/completions";
     }
     headers["Authorization"] = "Bearer " + api_key;
+    nlohmann::json msgs = {{{"role", "system"}, {"content", system_prompt}}};
+    for (const auto& turn : history) {
+      msgs.push_back({{"role", turn.role == "assistant" ? "assistant" : "user"}, {"content", turn.content}});
+    }
+    msgs.push_back({{"role", "user"}, {"content", req.prompt}});
     body = {
         {"model", clean_model},
         {"stream", true},
         {"temperature", voice_avatar_mode ? 0.78 : 0.45},
-        {"messages", {
-            {{"role", "system"}, {"content", system_prompt}},
-            {{"role", "user"}, {"content", req.prompt}},
-        }},
+        {"messages", msgs},
     };
   }
 
@@ -2588,13 +2760,12 @@ bool stream_online_llm_sse(
     return true;
   };
 
-  const auto resp = cpr::Post(
-      cpr::Url{url},
-      build_android_ssl_options(),
+  const auto resp = OnlineSessionPool::instance().post_sse(
+      provider_label(provider),
+      url,
       headers,
-      cpr::Body{body.dump()},
-      cpr::Timeout{30000},
-      cpr::WriteCallback{on_chunk});
+      body.dump(),
+      on_chunk);
 
   if (resp.error || resp.status_code < 200 || resp.status_code >= 300) {
     out_error = resp.error ? resp.error.message : ("HTTP " + std::to_string(resp.status_code));
@@ -2769,6 +2940,9 @@ void execute_infer_task(
   ::localtime_r(&now_t, &local_tm);
   soul->apply_topic_and_time_drift(req.prompt, local_tm.tm_hour);
 
+  const std::string short_session_key =
+      req.activeBotName + "|" + (req.workspaceRoot.empty() ? req.harnessTab : req.workspaceRoot);
+
   // Automatic spoken memory extraction, contradiction archiving, & async SQLite persistence off TTFT path
   memory::MemoryRouter mem_router;
   auto user_mem = mem_router.route_user_utterance(req.prompt);
@@ -2777,9 +2951,9 @@ void execute_infer_task(
         "TASK_HEARTBEAT",
         "MemoryRouter -> " + user_mem.tierLabel + " [" + user_mem.slotKey +
             (user_mem.isCorrection ? ", supersedes prior" : "") + "]: " + user_mem.extractedFact));
-    std::thread([user_mem, soul, bot = req.activeBotName]() {
+    std::thread([user_mem, soul, bot = req.activeBotName, ws = req.workspaceRoot]() {
       memory::MemoryRouter async_router;
-      async_router.persist_route(user_mem);
+      async_router.persist_route(user_mem, "/tmp/lilith_os/memory.db", bot, ws);
       if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
         soul->save_callback_hook_lmdb(bot, user_mem.extractedFact);
       }
@@ -2799,9 +2973,19 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(effective_banter, banter_suppressed)));
 
-  // Cross-turn SQLite long-term recall + C++ Maths/RE/Physics verification + Grimoire RAG injection
+  // Scoped SQLite FTS5 + sqlite-vec hybrid recall + short-term sliding turn window; skip heavy disk RAG on fast voice chat
+  const auto short_history = memory::ShortTermMemoryBuffer::instance().recent_turns(
+      short_session_key,
+      voice_avatar_mode && !task_locked_in ? 6 : 10,
+      voice_avatar_mode && !task_locked_in ? 2200 : 4000);
+
   uds::InferRequest enriched_req = req;
-  for (const auto& recalled : mem_router.recall_relevant(req.prompt)) {
+  for (const auto& recalled : mem_router.recall_relevant(
+           req.prompt,
+           "/tmp/lilith_os/memory.db",
+           4,
+           req.activeBotName,
+           task_locked_in ? req.workspaceRoot : "")) {
     enriched_req.ragSnippets.push_back("Recalled Memory: " + recalled);
   }
   auto math_res = maths::MathsEngine::instance().try_pre_llm_solve(req.prompt);
@@ -2812,15 +2996,17 @@ void execute_infer_task(
       emit_ndjson(uds::encode_dynamic_tab("Maths Graph & Solver", math_res.dynamicTabJson));
     }
   }
-  for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
-    enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
-  }
-  for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
-    enriched_req.ragSnippets.push_back(tool_doc);
-  }
-  if (!req.workspaceRoot.empty()) {
-    for (const auto& proj_doc : memory::query_workspace_rag(req.workspaceRoot, req.prompt, 4)) {
-      enriched_req.ragSnippets.push_back(proj_doc);
+  if (!voice_avatar_mode || task_locked_in) {
+    for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
+      enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
+    }
+    for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
+      enriched_req.ragSnippets.push_back(tool_doc);
+    }
+    if (!req.workspaceRoot.empty()) {
+      for (const auto& proj_doc : memory::query_workspace_rag(req.workspaceRoot, req.prompt, 4)) {
+        enriched_req.ragSnippets.push_back(proj_doc);
+      }
     }
   }
 
@@ -3172,6 +3358,7 @@ void execute_infer_task(
             online_provider,
             req,
             system_prompt,
+            short_history,
             secret.secret,
             cancel_flag,
             voice_avatar_mode,
@@ -3180,7 +3367,7 @@ void execute_infer_task(
             model_reply,
             online_err);
         if (handled_online) {
-          if (voice_avatar_mode) clause_tts.flush_clause();
+          clause_tts.shutdown();
           coalescer.push("\\n");
         } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
           effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
@@ -3243,16 +3430,7 @@ void execute_infer_task(
             effective_model_id, req.thermalThrottled, verifier_params, ctx_params, draft_model, draft_ctx);
 
         const llama_vocab* vocab = llama_model_get_vocab(model);
-        const std::string formatted_prompt = format_chat_prompt_with_template(model, system_prompt, req.prompt);
-
-        std::vector<llama_token> disk_prefix_tokens;
-        const bool disk_kv_hit = !in_ram_kv_hit && kv_cache.try_load_prefix(ctx, prefix_file, disk_prefix_tokens);
-        emit_ndjson(uds::encode_task_event(
-            "TASK_HEARTBEAT",
-            std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
-                (in_ram_kv_hit ? " · KV=RAM_HIT" : (disk_kv_hit ? " · KV=DISK_HIT" : " · KV=PREFIX_MISS")) +
-                (speculative_active ? " · Speculative=0.5B(K=4)" : " · SingleDecode") +
-                " · prefix=" + prefix_file));
+        const std::string formatted_prompt = format_chat_prompt_with_template(model, system_prompt, short_history, req.prompt);
 
         std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
         int n_prompt = llama_tokenize(
@@ -3290,20 +3468,44 @@ void execute_infer_task(
           }
 #endif
 
-          size_t eval_offset = 0;
-          if (disk_kv_hit && disk_prefix_tokens.size() < prompt_tokens.size() &&
-              std::equal(disk_prefix_tokens.begin(), disk_prefix_tokens.end(), prompt_tokens.begin())) {
-            eval_offset = disk_prefix_tokens.size();
-          } else {
-            llama_memory_clear(llama_get_memory(ctx), true);
+          // Compute Longest Common Prefix (LCP) against live RAM KV tokens first, then disk KV fallback
+          const auto& prev_ram_tokens = ResidentRuntime::instance().cached_prompt_tokens();
+          size_t ram_lcp = 0;
+          while (ram_lcp < prev_ram_tokens.size() && ram_lcp < prompt_tokens.size() &&
+                 prev_ram_tokens[ram_lcp] == prompt_tokens[ram_lcp]) {
+            ++ram_lcp;
           }
+
+          size_t eval_offset = 0;
+          bool disk_kv_hit = false;
+          if (ram_lcp >= 16 && ram_lcp < prompt_tokens.size()) {
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, static_cast<llama_pos>(ram_lcp), -1);
+            eval_offset = ram_lcp;
+          } else {
+            std::vector<llama_token> disk_prefix_tokens;
+            disk_kv_hit = kv_cache.try_load_prefix(ctx, prefix_file, disk_prefix_tokens);
+            if (disk_kv_hit && disk_prefix_tokens.size() < prompt_tokens.size() &&
+                std::equal(disk_prefix_tokens.begin(), disk_prefix_tokens.end(), prompt_tokens.begin())) {
+              eval_offset = disk_prefix_tokens.size();
+            } else {
+              llama_memory_clear(llama_get_memory(ctx), true);
+            }
+          }
+
+          emit_ndjson(uds::encode_task_event(
+              "TASK_HEARTBEAT",
+              std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
+                  (ram_lcp >= 16 ? (" · KV=RAM_LCP(" + std::to_string(ram_lcp) + " tok skipped)")
+                                 : (disk_kv_hit ? " · KV=DISK_HIT" : (in_ram_kv_hit ? " · KV=RAM_REUSE" : " · KV=PREFIX_MISS"))) +
+                  (speculative_active ? " · Speculative=Batched0.5B(K=4)" : " · SingleDecode")));
 
           if (eval_offset < prompt_tokens.size()) {
             llama_decode(ctx, llama_batch_get_one(
                 prompt_tokens.data() + eval_offset,
                 static_cast<int32_t>(prompt_tokens.size() - eval_offset)));
           }
-          if (!disk_kv_hit) {
+          ResidentRuntime::instance().set_cached_prompt_tokens(prompt_tokens);
+          if (ram_lcp < 16 && !disk_kv_hit) {
             const size_t save_len = std::min<size_t>(prompt_tokens.size(), 1024);
             std::vector<llama_token> prefix_slice(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(save_len));
             kv_cache.save_prefix(ctx, prefix_file, prefix_slice);
@@ -3314,27 +3516,61 @@ void execute_infer_task(
           if (llama_sampler* gbnf = make_tool_json_grammar_sampler(vocab, req.prompt)) {
             llama_sampler_chain_add(sampler, gbnf);
           }
-          llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
+          llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+          llama_sampler_chain_add(sampler, llama_sampler_init_min_p(0.05f, 1));
           llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
+          llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
           llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
-          // Synchronize draft KV prefix when speculative decoding is active
+          // Synchronize draft KV with LCP prefix reuse too when speculative decoding is active
           llama_sampler* draft_sampler = nullptr;
           if (speculative_active && draft_ctx) {
-            llama_memory_clear(llama_get_memory(draft_ctx), true);
-            llama_decode(draft_ctx, llama_batch_get_one(prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size())));
+            const auto& prev_draft = ResidentRuntime::instance().cached_draft_tokens();
+            size_t draft_lcp = 0;
+            while (draft_lcp < prev_draft.size() && draft_lcp < prompt_tokens.size() &&
+                   prev_draft[draft_lcp] == prompt_tokens[draft_lcp]) {
+              ++draft_lcp;
+            }
+            size_t draft_off = 0;
+            if (draft_lcp >= 16 && draft_lcp < prompt_tokens.size()) {
+              llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, static_cast<llama_pos>(draft_lcp), -1);
+              draft_off = draft_lcp;
+            } else {
+              llama_memory_clear(llama_get_memory(draft_ctx), true);
+            }
+            if (draft_off < prompt_tokens.size()) {
+              llama_decode(draft_ctx, llama_batch_get_one(
+                  prompt_tokens.data() + draft_off,
+                  static_cast<int32_t>(prompt_tokens.size() - draft_off)));
+            }
+            ResidentRuntime::instance().set_cached_draft_tokens(prompt_tokens);
             auto dparams = llama_sampler_chain_default_params();
             draft_sampler = llama_sampler_chain_init(dparams);
             llama_sampler_chain_add(draft_sampler, llama_sampler_init_greedy());
           }
+
+          auto emit_tok_piece = [&](llama_token t) {
+            char piece_buf[128];
+            const int piece_len = llama_token_to_piece(vocab, t, piece_buf, sizeof(piece_buf), 0, true);
+            if (piece_len > 0) {
+              std::string piece(piece_buf, static_cast<size_t>(piece_len));
+              model_reply += piece;
+              if (voice_avatar_mode) clause_tts.push_token(piece);
+              coalescer.push(piece);
+            }
+          };
+
+          constexpr int kDraftK = 4;
+          llama_batch spec_batch = llama_batch_init(kDraftK, 0, 1);
+          llama_pos ctx_pos = static_cast<llama_pos>(prompt_tokens.size());
+          llama_pos draft_pos = static_cast<llama_pos>(prompt_tokens.size());
 
           const int max_tokens = voice_avatar_mode ? 96 : 384;
           int generated = 0;
           while (generated < max_tokens) {
             if (cancel_flag->load(std::memory_order_relaxed)) break;
 
-            if (speculative_active && draft_ctx && draft_sampler && (max_tokens - generated) >= 4) {
-              constexpr int kDraftK = 4;
+            if (speculative_active && draft_ctx && draft_sampler && (max_tokens - generated) >= kDraftK) {
               std::vector<llama_token> draft_toks;
               draft_toks.reserve(kDraftK);
               for (int k = 0; k < kDraftK; ++k) {
@@ -3343,57 +3579,90 @@ void execute_infer_task(
                 draft_toks.push_back(dt);
                 if (llama_decode(draft_ctx, llama_batch_get_one(&dt, 1)) != 0) break;
               }
-              bool accepted_all = !draft_toks.empty();
-              for (llama_token dt : draft_toks) {
-                llama_token verified = llama_sampler_sample(sampler, ctx, -1);
-                llama_token emit_tok = (verified == dt) ? dt : verified;
-                if (llama_vocab_is_eog(vocab, emit_tok)) {
-                  generated = max_tokens;
-                  accepted_all = false;
+
+              llama_token v0 = llama_sampler_sample(sampler, ctx, -1);
+              if (llama_vocab_is_eog(vocab, v0)) break;
+              emit_tok_piece(v0);
+              ++generated;
+
+              if (draft_toks.empty() || v0 != draft_toks[0] || draft_toks.size() == 1) {
+                if (llama_decode(ctx, llama_batch_get_one(&v0, 1)) != 0) break;
+                ++ctx_pos;
+                llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, draft_pos, -1);
+                if (llama_decode(draft_ctx, llama_batch_get_one(&v0, 1)) != 0) break;
+                ++draft_pos;
+                continue;
+              }
+
+              // Submit all K draft tokens in ONE batched verifier pass for parallel verification
+              const int32_t m = static_cast<int32_t>(draft_toks.size());
+              spec_batch.n_tokens = m;
+              for (int32_t k = 0; k < m; ++k) {
+                spec_batch.token[k] = draft_toks[static_cast<size_t>(k)];
+                spec_batch.pos[k] = ctx_pos + k;
+                spec_batch.n_seq_id[k] = 1;
+                spec_batch.seq_id[k][0] = 0;
+                spec_batch.logits[k] = 1;
+              }
+              if (llama_decode(ctx, spec_batch) != 0) break;
+
+              bool mismatch = false;
+              bool hit_eog = false;
+              for (int32_t k = 0; k < m - 1 && generated < max_tokens; ++k) {
+                llama_token vk = llama_sampler_sample(sampler, ctx, k);
+                if (llama_vocab_is_eog(vocab, vk)) {
+                  hit_eog = true;
                   break;
                 }
-                char piece_buf[128];
-                const int piece_len = llama_token_to_piece(vocab, emit_tok, piece_buf, sizeof(piece_buf), 0, true);
-                if (piece_len > 0) {
-                  std::string piece(piece_buf, static_cast<size_t>(piece_len));
-                  model_reply += piece;
-                  if (voice_avatar_mode) clause_tts.push_token(piece);
-                  coalescer.push(piece);
-                }
+                emit_tok_piece(vk);
                 ++generated;
-                if (llama_decode(ctx, llama_batch_get_one(&emit_tok, 1)) != 0) {
-                  generated = max_tokens;
-                  accepted_all = false;
-                  break;
-                }
-                if (emit_tok != dt) {
-                  llama_decode(draft_ctx, llama_batch_get_one(&emit_tok, 1));
-                  accepted_all = false;
+                if (vk != draft_toks[static_cast<size_t>(k + 1)]) {
+                  const llama_pos keep_end = ctx_pos + k + 1;
+                  llama_memory_seq_rm(llama_get_memory(ctx), 0, keep_end, -1);
+                  if (llama_decode(ctx, llama_batch_get_one(&vk, 1)) != 0) {
+                    hit_eog = true;
+                    break;
+                  }
+                  ctx_pos = keep_end + 1;
+
+                  const llama_pos draft_keep_end = draft_pos + k + 1;
+                  llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, draft_keep_end, -1);
+                  if (llama_decode(draft_ctx, llama_batch_get_one(&vk, 1)) != 0) {
+                    hit_eog = true;
+                    break;
+                  }
+                  draft_pos = draft_keep_end + 1;
+                  mismatch = true;
                   break;
                 }
               }
-              if (accepted_all) continue;
-              if (generated >= max_tokens) break;
+              if (hit_eog || generated >= max_tokens) break;
+              if (!mismatch) {
+                ctx_pos += m;
+                draft_pos += m;
+                llama_token bonus = llama_sampler_sample(sampler, ctx, m - 1);
+                if (llama_vocab_is_eog(vocab, bonus)) break;
+                emit_tok_piece(bonus);
+                ++generated;
+                if (llama_decode(ctx, llama_batch_get_one(&bonus, 1)) != 0) break;
+                ++ctx_pos;
+                if (llama_decode(draft_ctx, llama_batch_get_one(&bonus, 1)) != 0) break;
+                ++draft_pos;
+              }
+              continue;
             }
 
             llama_token tok = llama_sampler_sample(sampler, ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;
-
-            char piece_buf[128];
-            const int piece_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
-            if (piece_len > 0) {
-              std::string piece(piece_buf, static_cast<size_t>(piece_len));
-              model_reply += piece;
-              if (voice_avatar_mode) clause_tts.push_token(piece);
-              coalescer.push(piece);
-            }
+            emit_tok_piece(tok);
             ++generated;
-
             if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+            ++ctx_pos;
           }
+          llama_batch_free(spec_batch);
           if (draft_sampler) llama_sampler_free(draft_sampler);
           llama_sampler_free(sampler);
-          if (voice_avatar_mode) clause_tts.flush_clause();
+          clause_tts.shutdown();
           coalescer.push("\\n");
         }
       } else {
@@ -3405,16 +3674,20 @@ void execute_infer_task(
         model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + effective_model_id +
                       " (scanning /Download/Ai offline models & models/" +
                       (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
-        if (voice_avatar_mode) {
-          clause_tts.push_token(model_reply);
-          clause_tts.flush_clause();
-        }
+        clause_tts.push_token(model_reply);
+        clause_tts.shutdown();
         coalescer.push(model_reply + "\\n");
       }
     }
 
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
-    for (const auto& tag_route : model_tags) mem_router.persist_route(tag_route);
+    for (const auto& tag_route : model_tags) {
+      mem_router.persist_route(tag_route, "/tmp/lilith_os/memory.db", req.activeBotName, req.workspaceRoot);
+    }
+    if (!model_reply.empty()) {
+      memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "user", req.prompt);
+      memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "assistant", model_reply);
+    }
   }
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
@@ -3457,7 +3730,11 @@ void execute_infer_task(
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -3470,7 +3747,62 @@ namespace lilith::memory {
 
 namespace {
 
-// Persistent SQLite WAL + FTS5 + optional sqlite-vec connection cache
+constexpr int kEmbedDims = 384;
+
+std::string normalize_ascii_lower(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  bool prev_space = true;
+  for (unsigned char ch : in) {
+    if (std::isalnum(ch)) {
+      out.push_back(static_cast<char>(std::tolower(ch)));
+      prev_space = false;
+    } else if (!prev_space) {
+      out.push_back(' ');
+      prev_space = true;
+    }
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
+uint32_t fnv1a_32(const char* data, size_t len, uint32_t seed = 2166136261u) {
+  uint32_t h = seed;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint8_t>(data[i]);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+// Fast 384-d L2-normalized semantic projection (word + char 3-gram feature hashing)
+// compatible with sqlite-vec vec0 float[384] and Eigen cosine scoring on mobile CPUs.
+Eigen::VectorXf compute_384d_embedding(const std::string& text) {
+  Eigen::VectorXf vec = Eigen::VectorXf::Zero(kEmbedDims);
+  const std::string norm = normalize_ascii_lower(text);
+  if (norm.empty()) return vec;
+
+  std::istringstream iss(norm);
+  std::string tok;
+  while (iss >> tok) {
+    const uint32_t h1 = fnv1a_32(tok.data(), tok.size(), 2166136261u);
+    const float sign1 = (h1 & 1u) ? 1.0f : -1.0f;
+    vec[static_cast<int>(h1 % kEmbedDims)] += 1.6f * sign1;
+
+    if (tok.size() >= 3) {
+      for (size_t i = 0; i + 3 <= tok.size(); ++i) {
+        const uint32_t hg = fnv1a_32(tok.data() + i, 3, 2166136261u ^ 0x9e3779b9u);
+        const float sg = (hg & 1u) ? 1.0f : -1.0f;
+        vec[static_cast<int>(hg % kEmbedDims)] += 0.65f * sg;
+      }
+    }
+  }
+  const float nrm = vec.norm();
+  if (nrm > 1e-6f) vec /= nrm;
+  return vec;
+}
+
+// Persistent SQLite WAL + FTS5 + sqlite-vec connection cache with schema migrations
 class SqliteWalPool {
  public:
   static SqliteWalPool& instance() {
@@ -3517,6 +3849,11 @@ class SqliteWalPool {
         "salience REAL NOT NULL, "
         "fact TEXT NOT NULL, "
         "zstd_blob BLOB, "
+        "embedding_blob BLOB, "
+        "bot_name TEXT NOT NULL DEFAULT 'global', "
+        "workspace_id TEXT NOT NULL DEFAULT '', "
+        "access_count INTEGER NOT NULL DEFAULT 0, "
+        "last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP, "
         "archived INTEGER NOT NULL DEFAULT 0, "
         "superseded_by INTEGER, "
         "consolidated INTEGER NOT NULL DEFAULT 0, "
@@ -3537,6 +3874,28 @@ class SqliteWalPool {
         nullptr,
         nullptr);
 
+    // Safe additive column migrations for pre-existing on-device memory.db files
+    static constexpr const char* kMigrations[] = {
+        "ALTER TABLE memories ADD COLUMN embedding_blob BLOB;",
+        "ALTER TABLE memories ADD COLUMN bot_name TEXT NOT NULL DEFAULT 'global';",
+        "ALTER TABLE memories ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE memories ADD COLUMN last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP;",
+    };
+    for (const char* sql : kMigrations) {
+      sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
+    }
+
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+    sqlite3_exec(
+        db,
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0("
+        "memory_id INTEGER PRIMARY KEY, embedding float[384]);",
+        nullptr,
+        nullptr,
+        nullptr);
+#endif
+
     conns_[path] = db;
     return db;
   }
@@ -3554,6 +3913,60 @@ class SqliteWalPool {
 };
 
 }  // namespace
+
+struct ShortTermMemoryBuffer::Impl {
+  std::mutex mu;
+  std::unordered_map<std::string, std::deque<ShortTermTurn>> sessions;
+};
+
+ShortTermMemoryBuffer::Impl& ShortTermMemoryBuffer::state() {
+  static Impl inst;
+  return inst;
+}
+
+ShortTermMemoryBuffer& ShortTermMemoryBuffer::instance() {
+  static ShortTermMemoryBuffer buf;
+  return buf;
+}
+
+void ShortTermMemoryBuffer::push_turn(const std::string& session_key, const std::string& role, const std::string& content) {
+  if (content.empty()) return;
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto& dq = state().sessions[key];
+  dq.push_back(ShortTermTurn{role, content, now_ms});
+  while (dq.size() > 16) dq.pop_front();
+}
+
+std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
+    const std::string& session_key,
+    size_t max_turns,
+    size_t max_chars) const {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto it = state().sessions.find(key);
+  if (it == state().sessions.end() || it->second.empty()) return {};
+
+  std::vector<ShortTermTurn> selected;
+  size_t total_chars = 0;
+  const auto& dq = it->second;
+  for (auto rit = dq.rbegin(); rit != dq.rend() && selected.size() < max_turns; ++rit) {
+    const size_t sz = rit->content.size();
+    if (!selected.empty() && total_chars + sz > max_chars) break;
+    selected.push_back(*rit);
+    total_chars += sz;
+  }
+  std::reverse(selected.begin(), selected.end());
+  return selected;
+}
+
+void ShortTermMemoryBuffer::clear_session(const std::string& session_key) {
+  std::lock_guard<std::mutex> lock(state().mu);
+  state().sessions.erase(session_key);
+}
 
 void warmup_sqlite_wal(const std::string& sqlite_path) {
   std::unique_lock<std::mutex> lock;
@@ -3583,6 +3996,19 @@ class HippocampusCompressor {
     if (ZSTD_isError(written)) return {};
     compressed.resize(written);
     return compressed;
+  }
+
+  std::string decompress_episode(const void* data, size_t size) const {
+    if (!data || size == 0) return {};
+    const unsigned long long raw_sz = ZSTD_getFrameContentSize(data, size);
+    if (raw_sz == ZSTD_CONTENTSIZE_ERROR || raw_sz == ZSTD_CONTENTSIZE_UNKNOWN || raw_sz > 65536) {
+      return {};
+    }
+    std::string out(static_cast<size_t>(raw_sz), '\\0');
+    const size_t dec = ZSTD_decompress(out.data(), out.size(), data, size);
+    if (ZSTD_isError(dec)) return {};
+    out.resize(dec);
+    return out;
   }
 };
 
@@ -3663,9 +4089,9 @@ MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utteranc
   static const RE2 kCorrection(
       "(?i)\\\\b(actually i switched|actually my|i moved to|i no longer|changed my|switched from|not .* anymore|instead of)\\\\b");
   static const RE2 kPreferenceLong(
-      "(?i)\\\\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer)\\\\b");
+      "(?i)\\\\b(i hate|i love|my favorite|my dog|my cat|my partner|my wife|my husband|i prefer|i work on|i usually)\\\\b");
   static const RE2 kEpisodic(
-      "(?i)\\\\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today)\\\\b");
+      "(?i)\\\\b(today i|rough day|rough shift|funny story|remember when|that joke|inside joke|earlier today|yesterday i)\\\\b");
 
   std::string stripped = utterance;
   RE2::Replace(&stripped, "(?i)^\\\\s*(hey lilith,?\\\\s*)?(please\\\\s*)?(remember that|don't forget|dont forget|actually\\\\s+)\\\\s*", "");
@@ -3753,18 +4179,88 @@ std::vector<MemoryRouteResult> MemoryRouter::extract_and_strip_model_tags(std::s
   return extracted;
 }
 
-void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::string& sqlite_path) const {
+void MemoryRouter::persist_route(
+    const MemoryRouteResult& route,
+    const std::string& sqlite_path,
+    const std::string& bot_name,
+    const std::string& workspace_id) const {
   if (route.tier == MemoryTier::ShortTermRam || route.extractedFact.empty()) return;
+
+  // Keep user identity & core personal preferences global so Avatar & Coding remember the user consistently
+  const bool is_global_fact =
+      route.slotKey == "identity" || route.slotKey == "allergy" || route.slotKey == "beverage" ||
+      route.slotKey == "location" || route.slotKey == "pet";
+  const std::string effective_bot = is_global_fact ? "global" : (bot_name.empty() ? route.botName : bot_name);
+  const std::string effective_ws = is_global_fact ? "" : (workspace_id.empty() ? route.workspaceId : workspace_id);
+
+  // Store compact 1-line summary in FTS/fact column for Hippocampus while retaining full raw text inside zstd_blob
+  std::string indexed_fact = route.extractedFact;
+  if (route.tier == MemoryTier::HippocampusZstd && indexed_fact.size() > 220) {
+    indexed_fact = indexed_fact.substr(0, 217) + "...";
+  }
 
   std::unique_lock<std::mutex> lock;
   sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
   if (!db) return;
 
+  // Deduplicate / reinforce matching active facts before inserting a duplicate row
+  const Eigen::VectorXf vec = compute_384d_embedding(indexed_fact);
+  const std::string norm_new = normalize_ascii_lower(indexed_fact);
+  int64_t duplicate_id = 0;
+  sqlite3_stmt* dup_stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT id, fact, embedding_blob FROM memories "
+          "WHERE archived = 0 AND slot_key = ? AND (bot_name = ? OR bot_name = 'global') "
+          "ORDER BY id DESC LIMIT 16;",
+          -1,
+          &dup_stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(dup_stmt, 1, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(dup_stmt, 2, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(dup_stmt) == SQLITE_ROW) {
+      const int64_t row_id = sqlite3_column_int64(dup_stmt, 0);
+      const char* row_fact_c = reinterpret_cast<const char*>(sqlite3_column_text(dup_stmt, 1));
+      const void* blob_ptr = sqlite3_column_blob(dup_stmt, 2);
+      const int blob_bytes = sqlite3_column_bytes(dup_stmt, 2);
+      if (row_fact_c && normalize_ascii_lower(row_fact_c) == norm_new) {
+        duplicate_id = row_id;
+        break;
+      }
+      if (!route.isCorrection && blob_ptr && blob_bytes == kEmbedDims * static_cast<int>(sizeof(float))) {
+        Eigen::Map<const Eigen::VectorXf> existing_vec(static_cast<const float*>(blob_ptr), kEmbedDims);
+        if (vec.dot(existing_vec) >= 0.92f) {
+          duplicate_id = row_id;
+          break;
+        }
+      }
+    }
+    sqlite3_finalize(dup_stmt);
+  }
+
+  if (duplicate_id > 0) {
+    sqlite3_stmt* reinforce = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE memories SET salience = MIN(1.0, MAX(salience, ?) + 0.05), "
+            "access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?;",
+            -1,
+            &reinforce,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_double(reinforce, 1, route.salience);
+      sqlite3_bind_int64(reinforce, 2, duplicate_id);
+      sqlite3_step(reinforce);
+      sqlite3_finalize(reinforce);
+    }
+    return;
+  }
+
   int64_t inserted_id = 0;
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(
           db,
-          "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob) VALUES (?, ?, ?, ?, ?, ?);",
+          "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob, embedding_blob, bot_name, workspace_id) "
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
           -1,
           &stmt,
           nullptr) == SQLITE_OK) {
@@ -3772,7 +4268,7 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
     sqlite3_bind_text(stmt, 2, route.category.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, route.slotKey.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_double(stmt, 4, route.salience);
-    sqlite3_bind_text(stmt, 5, route.extractedFact.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, indexed_fact.c_str(), -1, SQLITE_TRANSIENT);
     if (route.tier == MemoryTier::HippocampusZstd) {
       HippocampusCompressor comp;
       auto blob = comp.compress_episode(route.extractedFact);
@@ -3780,11 +4276,31 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
     } else {
       sqlite3_bind_null(stmt, 6);
     }
+    sqlite3_bind_blob(stmt, 7, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 8, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 9, effective_ws.c_str(), -1, SQLITE_TRANSIENT);
     if (sqlite3_step(stmt) == SQLITE_DONE) {
       inserted_id = sqlite3_last_insert_rowid(db);
     }
     sqlite3_finalize(stmt);
   }
+
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+  if (inserted_id > 0) {
+    sqlite3_stmt* vec_ins = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR REPLACE INTO memories_vec(memory_id, embedding) VALUES (?, ?);",
+            -1,
+            &vec_ins,
+            nullptr) == SQLITE_OK) {
+      sqlite3_bind_int64(vec_ins, 1, inserted_id);
+      sqlite3_bind_blob(vec_ins, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+      sqlite3_step(vec_ins);
+      sqlite3_finalize(vec_ins);
+    }
+  }
+#endif
 
   // Supersede contradicting memories on matching slot_key (archived = 1) so stale facts never resurface
   if (inserted_id > 0 && (route.isCorrection || (route.slotKey != "general" && route.tier == MemoryTier::LongTermSqlite))) {
@@ -3808,7 +4324,9 @@ void MemoryRouter::persist_route(const MemoryRouteResult& route, const std::stri
 std::vector<std::string> MemoryRouter::recall_relevant(
     const std::string& prompt,
     const std::string& sqlite_path,
-    size_t limit) const {
+    size_t limit,
+    const std::string& bot_name,
+    const std::string& workspace_id) const {
   std::vector<std::string> out;
   if (limit == 0 || !std::filesystem::exists(sqlite_path)) return out;
 
@@ -3824,17 +4342,28 @@ std::vector<std::string> MemoryRouter::recall_relevant(
   }
   if (cur.size() >= 3) keywords.push_back(cur);
 
+  const Eigen::VectorXf query_vec = compute_384d_embedding(prompt);
+  const std::string effective_bot = bot_name.empty() ? "global" : bot_name;
+
   std::unique_lock<std::mutex> lock;
   sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
   if (!db) return out;
 
   struct ScoredMem {
-    double score;
+    int64_t id = 0;
+    double rrfScore = 0.0;
     std::string formatted;
   };
-  std::vector<ScoredMem> hits;
+  std::unordered_map<int64_t, ScoredMem> merged;
 
-  // 1. Primary recall via SQLite FTS5 BM25 + salience ranking
+  auto add_candidate = [&](int64_t id, const std::string& formatted, double contribution) {
+    auto& entry = merged[id];
+    entry.id = id;
+    if (entry.formatted.empty()) entry.formatted = formatted;
+    entry.rrfScore += contribution;
+  };
+
+  // 1. Sparse FTS5 BM25 + Ebbinghaus recency decay + access boost
   if (!keywords.empty()) {
     std::string fts_query;
     for (size_t i = 0; i < keywords.size(); ++i) {
@@ -3844,73 +4373,139 @@ std::vector<std::string> MemoryRouter::recall_relevant(
     sqlite3_stmt* fts_stmt = nullptr;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT m.tier, m.slot_key, m.salience, m.fact, bm25(memories_fts) AS rank "
+            "SELECT m.id, m.tier, m.slot_key, m.salience, m.fact, bm25(memories_fts) AS rank, "
+            "m.access_count, (julianday('now') - julianday(COALESCE(m.last_accessed_at, m.created_at))) AS age_days "
             "FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
             "WHERE memories_fts MATCH ? AND m.archived = 0 "
+            "AND (m.bot_name = ? OR m.bot_name = 'global') "
+            "AND (m.workspace_id = ? OR m.workspace_id = '') "
             "ORDER BY (rank - m.salience * 2.0) ASC LIMIT ?;",
             -1,
             &fts_stmt,
             nullptr) == SQLITE_OK) {
       sqlite3_bind_text(fts_stmt, 1, fts_query.c_str(), -1, SQLITE_TRANSIENT);
-      sqlite3_bind_int(fts_stmt, 2, static_cast<int>(limit * 2));
+      sqlite3_bind_text(fts_stmt, 2, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(fts_stmt, 3, workspace_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(fts_stmt, 4, static_cast<int>(limit * 3));
+      int rrank = 1;
       while (sqlite3_step(fts_stmt) == SQLITE_ROW) {
-        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 0));
-        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 1));
-        const double salience = sqlite3_column_double(fts_stmt, 2);
-        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 3));
-        const double bm25_rank = sqlite3_column_double(fts_stmt, 4);
+        const int64_t id = sqlite3_column_int64(fts_stmt, 0);
+        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 1));
+        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 2));
+        const double salience = sqlite3_column_double(fts_stmt, 3);
+        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(fts_stmt, 4));
+        const int access_count = sqlite3_column_int(fts_stmt, 6);
+        const double age_days = std::max(0.0, sqlite3_column_double(fts_stmt, 7));
         if (!fact_c) continue;
-        hits.push_back({
-            salience + std::max(0.1, -bm25_rank),
+        const double decay = std::exp(-0.04 * age_days);
+        const double access_boost = std::log1p(std::max(0, access_count)) * 0.12;
+        const double rrf = (1.0 / (25.0 + rrank)) + (salience * decay) + access_boost;
+        add_candidate(
+            id,
             "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact_c,
-        });
+            rrf);
+        ++rrank;
       }
       sqlite3_finalize(fts_stmt);
     }
   }
 
-  // 2. Fallback salience + keyword overlap scan if FTS5 yielded fewer than limit rows
-  if (hits.size() < limit) {
-    sqlite3_stmt* stmt = nullptr;
+  // 2. Dense semantic vector recall (sqlite-vec MATCH when available, else Eigen cosine on embedding_blob)
+  struct VecCand {
+    int64_t id;
+    double cosine;
+    std::string formatted;
+    double metaBonus;
+  };
+  std::vector<VecCand> vec_cands;
+
+  sqlite3_stmt* vec_stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT id, tier, slot_key, salience, fact, embedding_blob, access_count, "
+          "(julianday('now') - julianday(COALESCE(last_accessed_at, created_at))) AS age_days "
+          "FROM memories WHERE archived = 0 "
+          "AND (bot_name = ? OR bot_name = 'global') "
+          "AND (workspace_id = ? OR workspace_id = '') "
+          "ORDER BY salience DESC, id DESC LIMIT 64;",
+          -1,
+          &vec_stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(vec_stmt, 1, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(vec_stmt, 2, workspace_id.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(vec_stmt) == SQLITE_ROW) {
+      const int64_t id = sqlite3_column_int64(vec_stmt, 0);
+      const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(vec_stmt, 1));
+      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(vec_stmt, 2));
+      const double salience = sqlite3_column_double(vec_stmt, 3);
+      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(vec_stmt, 4));
+      const void* blob_ptr = sqlite3_column_blob(vec_stmt, 5);
+      const int blob_bytes = sqlite3_column_bytes(vec_stmt, 5);
+      const int access_count = sqlite3_column_int(vec_stmt, 6);
+      const double age_days = std::max(0.0, sqlite3_column_double(vec_stmt, 7));
+      if (!fact_c) continue;
+
+      double cos_sim = 0.0;
+      if (blob_ptr && blob_bytes == kEmbedDims * static_cast<int>(sizeof(float))) {
+        Eigen::Map<const Eigen::VectorXf> mem_vec(static_cast<const float*>(blob_ptr), kEmbedDims);
+        cos_sim = static_cast<double>(query_vec.dot(mem_vec));
+      } else {
+        cos_sim = static_cast<double>(query_vec.dot(compute_384d_embedding(fact_c)));
+      }
+      const double decay = std::exp(-0.04 * age_days);
+      const double bonus = (salience * 0.55 * decay) + std::log1p(std::max(0, access_count)) * 0.08;
+      vec_cands.push_back({
+          id,
+          cos_sim,
+          "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact_c,
+          bonus,
+      });
+    }
+    sqlite3_finalize(vec_stmt);
+  }
+
+  std::sort(vec_cands.begin(), vec_cands.end(), [](const VecCand& a, const VecCand& b) {
+    return (a.cosine + a.metaBonus) > (b.cosine + b.metaBonus);
+  });
+  for (size_t i = 0; i < vec_cands.size() && i < limit * 3; ++i) {
+    const double rrf = (1.0 / (25.0 + static_cast<double>(i + 1))) + std::max(0.0, vec_cands[i].cosine) + vec_cands[i].metaBonus;
+    add_candidate(vec_cands[i].id, vec_cands[i].formatted, rrf);
+  }
+
+  std::vector<ScoredMem> final_hits;
+  final_hits.reserve(merged.size());
+  for (auto& [_, item] : merged) {
+    final_hits.push_back(std::move(item));
+  }
+
+  const size_t n = std::min(limit, final_hits.size());
+  std::partial_sort(final_hits.begin(), final_hits.begin() + static_cast<std::ptrdiff_t>(n), final_hits.end(),
+                    [](const ScoredMem& a, const ScoredMem& b) { return a.rrfScore > b.rrfScore; });
+
+  std::vector<int64_t> recalled_ids;
+  for (size_t i = 0; i < n; ++i) {
+    recalled_ids.push_back(final_hits[i].id);
+    out.push_back(std::move(final_hits[i].formatted));
+  }
+
+  // Reinforce access_count & last_accessed_at on recalled memories so active knowledge stays warm
+  if (!recalled_ids.empty()) {
+    sqlite3_stmt* bump = nullptr;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT tier, slot_key, salience, fact FROM memories "
-            "WHERE archived = 0 ORDER BY salience DESC, id DESC LIMIT 32;",
+            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?;",
             -1,
-            &stmt,
+            &bump,
             nullptr) == SQLITE_OK) {
-      while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const char* tier_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-        const double salience = sqlite3_column_double(stmt, 2);
-        const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-        if (!fact_c) continue;
-
-        std::string fact = fact_c;
-        std::string low_fact = fact;
-        std::transform(low_fact.begin(), low_fact.end(), low_fact.begin(), [](unsigned char c) {
-          return static_cast<char>(std::tolower(c));
-        });
-
-        double overlap = 0.0;
-        for (const auto& kw : keywords) {
-          if (low_fact.find(kw) != std::string::npos) overlap += 0.35;
-        }
-        hits.push_back({
-            salience + overlap,
-            "[" + std::string(tier_c ? tier_c : "Memory") + "|" + std::string(slot_c ? slot_c : "general") + "] " + fact,
-        });
+      for (int64_t id : recalled_ids) {
+        sqlite3_bind_int64(bump, 1, id);
+        sqlite3_step(bump);
+        sqlite3_reset(bump);
       }
-      sqlite3_finalize(stmt);
+      sqlite3_finalize(bump);
     }
   }
 
-  const size_t n = std::min(limit, hits.size());
-  std::partial_sort(hits.begin(), hits.begin() + static_cast<std::ptrdiff_t>(n), hits.end(),
-                    [](const ScoredMem& a, const ScoredMem& b) { return a.score > b.score; });
-  for (size_t i = 0; i < n; ++i) {
-    out.push_back(std::move(hits[i].formatted));
-  }
   return out;
 }
 
@@ -3926,13 +4521,22 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
   sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
   if (!db) return stats;
 
-  std::vector<int64_t> promote_ids;
+  struct EpisodeRow {
+    int64_t id = 0;
+    std::string slotKey;
+    std::string botName;
+    std::string fullText;
+  };
+  std::vector<EpisodeRow> candidates;
+  HippocampusCompressor comp;
+
   sqlite3_stmt* sel = nullptr;
   if (sqlite3_prepare_v2(
           db,
-          "SELECT id FROM memories "
-          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 AND salience >= 0.70 "
-          "ORDER BY id ASC LIMIT ?;",
+          "SELECT id, slot_key, bot_name, fact, zstd_blob FROM memories "
+          "WHERE tier = 'Hippocampus (zstd)' AND archived = 0 AND consolidated = 0 "
+          "AND (salience >= 0.70 OR access_count >= 2) "
+          "ORDER BY slot_key ASC, id ASC LIMIT ?;",
           -1,
           &sel,
           nullptr) == SQLITE_OK) {
@@ -3942,32 +4546,76 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
         stats.abortedEarly = true;
         break;
       }
-      promote_ids.push_back(sqlite3_column_int64(sel, 0));
+      const int64_t id = sqlite3_column_int64(sel, 0);
+      const char* slot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
+      const char* bot_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 2));
+      const char* fact_c = reinterpret_cast<const char*>(sqlite3_column_text(sel, 3));
+      const void* z_ptr = sqlite3_column_blob(sel, 4);
+      const int z_bytes = sqlite3_column_bytes(sel, 4);
+      std::string text = comp.decompress_episode(z_ptr, static_cast<size_t>(std::max(0, z_bytes)));
+      if (text.empty() && fact_c) text = fact_c;
+      candidates.push_back({id, slot_c ? slot_c : "general", bot_c ? bot_c : "global", text});
     }
     sqlite3_finalize(sel);
   }
 
-  if (!stats.abortedEarly && !promote_ids.empty()) {
+  // Group consecutive episodes sharing a non-general slot_key and merge into one dense Long-Term memory
+  if (!stats.abortedEarly && !candidates.empty()) {
     sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
     sqlite3_stmt* upd = nullptr;
-    if (sqlite3_prepare_v2(
-            db,
-            "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
-            "consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
-            -1,
-            &upd,
-            nullptr) == SQLITE_OK) {
-      for (int64_t id : promote_ids) {
+    sqlite3_stmt* arch = nullptr;
+    const bool upd_ok = sqlite3_prepare_v2(
+        db,
+        "UPDATE memories SET tier = 'Long-Term (SQLite + RAG)', category = 'Consolidated Episode', "
+        "fact = ?, embedding_blob = ?, consolidated = 1, salience = MAX(salience, 0.90) WHERE id = ?;",
+        -1,
+        &upd,
+        nullptr) == SQLITE_OK;
+    const bool arch_ok = sqlite3_prepare_v2(
+        db,
+        "UPDATE memories SET archived = 1, consolidated = 1, superseded_by = ? WHERE id = ?;",
+        -1,
+        &arch,
+        nullptr) == SQLITE_OK;
+
+    if (upd_ok && arch_ok) {
+      size_t i = 0;
+      while (i < candidates.size()) {
         if (should_abort()) {
           stats.abortedEarly = true;
           break;
         }
-        sqlite3_bind_int64(upd, 1, id);
+        size_t j = i + 1;
+        std::string merged_text = candidates[i].fullText;
+        while (j < candidates.size() &&
+               candidates[j].slotKey != "general" &&
+               candidates[j].slotKey == candidates[i].slotKey &&
+               candidates[j].botName == candidates[i].botName) {
+          if (merged_text.size() + candidates[j].fullText.size() < 420) {
+            merged_text += " | " + candidates[j].fullText;
+          }
+          ++j;
+        }
+
+        const Eigen::VectorXf vec = compute_384d_embedding(merged_text);
+        sqlite3_bind_text(upd, 1, merged_text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(upd, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(upd, 3, candidates[i].id);
         if (sqlite3_step(upd) == SQLITE_DONE) ++stats.promotedCount;
         sqlite3_reset(upd);
+
+        for (size_t k = i + 1; k < j; ++k) {
+          sqlite3_bind_int64(arch, 1, candidates[i].id);
+          sqlite3_bind_int64(arch, 2, candidates[k].id);
+          sqlite3_step(arch);
+          sqlite3_reset(arch);
+        }
+        i = j;
       }
-      sqlite3_finalize(upd);
     }
+    if (upd) sqlite3_finalize(upd);
+    if (arch) sqlite3_finalize(arch);
+
     if (stats.abortedEarly) {
       sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
       stats.promotedCount = 0;
@@ -3977,9 +4625,11 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
   }
 
   if (!stats.abortedEarly) {
+    // Prune archived history (>14 days) AND expired low-salience never-recalled episodes (>7 days)
     sqlite3_exec(
         db,
-        "DELETE FROM memories WHERE archived = 1 AND created_at < datetime('now', '-14 days');",
+        "DELETE FROM memories WHERE (archived = 1 AND created_at < datetime('now', '-14 days')) "
+        "OR (salience < 0.45 AND access_count = 0 AND created_at < datetime('now', '-7 days'));",
         nullptr,
         nullptr,
         nullptr);

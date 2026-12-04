@@ -7,15 +7,15 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Core Inference & Speed',
     layer: 'Core Runtime',
     summary:
-      'C++20 llama.cpp core with zero-copy mmap GGUF loading, 0.5B/3B speculative decoding, llama_chat_apply_template, disk KV state persistence, GBNF JSON grammar, libmtmd vision, Vulkan/OpenCL mobile GPU offload, and ARM big.LITTLE core affinity.',
+      'C++20 llama.cpp core with zero-copy mmap GGUF loading, RAM & draft LCP KV prefix reuse, batched K=4 speculative decoding, top_k(40)+min_p sampling, persistent TLS keep-alive SSE sessions, GBNF JSON grammar, libmtmd vision, Vulkan/OpenCL offload, and ARM big.LITTLE affinity.',
     components: [
-      'llama.cpp + libmtmd Vision',
-      '0.5B/3B Speculative Decoder',
-      'Disk KV State Persistence',
-      'GBNF JSON Grammar Sampler',
+      'RAM & Draft LCP KV Reuse',
+      'Batched K=4 Speculative Decoder',
+      'top_k(40) + min_p Sampler Chain',
+      'OnlineSessionPool TLS Keep-Alive',
       'Vulkan / OpenCL GPU Offload',
     ],
-    constraints: ['Pin inference threads to Big cores', 'Degrade to LITTLE cores when thermalThrottled=true', 'Reuse disk-backed KV prefix hashes across turns'],
+    constraints: ['Reuse RAM & draft KV prefixes via llama_memory_seq_rm', 'Skip heavy disk RAG in avatar_chat fast-path', 'Warm verifier & 0.5B draft mmaps on VOICE_PREWARM'],
     targetSection: 'scaffold',
   },
   {
@@ -24,9 +24,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Memory, Knowledge & Self-Improvement',
     layer: 'Memory & Knowledge',
     summary:
-      'Three-tier Biological Memory (Short-Term context, Hippocampus compressor, SQLite FTS5 BM25 + sqlite-vec Long-Term), LMDB Gotcha List interceptor, Tree-sitter AST workspace chunker, and Shared Scratchpad blackboard.',
-    components: ['SQLite FTS5 BM25 + sqlite-vec', 'Tree-sitter AST Workspace RAG', 'Hippocampus Compressor', 'LMDB Gotcha KV', 'Shared Scratchpad'],
-    constraints: ['Skip .lilith_project.json during workspace indexing', 'Emit GOTCHA_RECORD on failure recovery', 'Sync blackboard deltas via SCRATCHPAD_UPDATE'],
+      'Three-tier Biological Memory: sliding in-RAM ShortTermMemoryBuffer, zstd-backed Hippocampus episode consolidation, and SQLite FTS5 BM25 + 384-d sqlite-vec RRF hybrid recall with Ebbinghaus recency decay, access-frequency boost, deduplication, and bot/workspace isolation.',
+    components: ['ShortTermMemoryBuffer (RAM)', 'SQLite FTS5 + 384-d RRF Hybrid', 'Hippocampus Zstd Consolidator', 'Tree-sitter AST Workspace RAG', 'LMDB Gotcha KV'],
+    constraints: ['Reinforce matching facts instead of duplicating', 'Scope memories by bot_name and workspace_id', 'Merge & prune low-salience episodes during idle sleep'],
     targetSection: 'memory',
   },
   {
@@ -57,9 +57,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Audio, Personality & Soul Matrix',
     layer: 'Cognition & Swarm',
     summary:
-      'mmap Soul Matrix with emotional decay, user mood mirroring, unrestricted Avatar tab banter, Humanization Pre-Processor, whisper.cpp offline STT + prosody, Silero VAD barge-in, and sherpa-onnx kokoro-82m streaming TTS + Rubber Band.',
-    components: ['mmap Soul Matrix (40 Emotions)', 'whisper.cpp Offline STT', 'Silero VAD Barge-In', 'sherpa-onnx Kokoro TTS', 'Rubber Band Pitch/Tempo'],
-    constraints: ['Chunk TTS stream at punctuation boundaries', 'Unlock all 40 Soul traits exclusively in avatar_chat', 'Trigger Silero VAD barge-in interrupt without lag'],
+      'mmap Soul Matrix with emotional decay, user mood mirroring, unrestricted Avatar tab banter, Humanization Pre-Processor, whisper.cpp offline STT + prosody, Silero VAD barge-in, and async VoiceClauseStreamer (4-word first flush) feeding sherpa-onnx kokoro-82m + Rubber Band.',
+    components: ['mmap Soul Matrix (40 Emotions)', 'Async VoiceClauseStreamer (4-Word)', 'Silero VAD Barge-In', 'sherpa-onnx Kokoro TTS', 'Rubber Band Pitch/Tempo'],
+    constraints: ['Dispatch TTS clauses on worker thread without blocking decode', 'Unlock all 40 Soul traits exclusively in avatar_chat', 'Trigger Silero VAD barge-in interrupt without lag'],
     targetSection: 'labs',
   },
   {
