@@ -849,10 +849,11 @@ class MathsEngine {
       float maxx, float maxy, float maxz) const;
   EvalResult damped_spring_with_svg(double stiffness, double damping, double mass = 1.0) const;
 
-  // App Engineering & Memory budgeters
+  // App Engineering, File Converter & Memory budgeters
   EvalResult estimate_gguf_ram_mb(double params_b, int bits_per_weight, int ctx_len = 4096, int layers = 36) const;
   EvalResult android_dp_to_px(double dp, const std::string& density_bucket = "xxhdpi") const;
   EvalResult parse_cidr_subnet(const std::string& cidr) const;
+  EvalResult convert_file(const std::string& src_path, const std::string& dst_path_or_ext) const;
 
   std::string evaluate_sympy_proot(
       const std::string& sympy_expr,
@@ -2403,6 +2404,27 @@ bool is_godot_cli_request(const uds::InferRequest& req) {
          lp.find("export godot") != std::string::npos;
 }
 
+bool is_apk_build_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  return lp.find("compile apk") != std::string::npos ||
+         lp.find("compile an apk") != std::string::npos ||
+         lp.find("build apk") != std::string::npos ||
+         lp.find("build an apk") != std::string::npos ||
+         lp.find("package apk") != std::string::npos ||
+         lp.find("apk offline") != std::string::npos ||
+         lp.find("offline apk") != std::string::npos ||
+         lp.find("assembledebug") != std::string::npos;
+}
+
+bool parse_file_convert_prompt(const std::string& prompt, std::string& src_out, std::string& dst_out) {
+  static const RE2 kFileConvRx(
+      "(?i)(?:convert|export)\\\\s+([A-Za-z0-9_./\\\\-]+\\\\.[A-Za-z0-9]{2,6})\\\\s+(?:to|into|as)\\\\s+([A-Za-z0-9_./\\\\-]+)");
+  if (RE2::PartialMatch(prompt, kFileConvRx, &src_out, &dst_out)) {
+    return !src_out.empty() && !dst_out.empty();
+  }
+  return false;
+}
+
 }  // namespace
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
@@ -2995,6 +3017,7 @@ void execute_infer_task(
       is_image_gen_request(req) ||
       is_blender_rig_request(req) ||
       is_godot_cli_request(req) ||
+      is_apk_build_request(req) ||
       (!req.workspaceRoot.empty() && has_engineering_verb);
 
   const bool is_avatar_tab =
@@ -3355,6 +3378,98 @@ void execute_infer_task(
     emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed Godot CLI " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
+  }
+
+  // 100% Offline On-Device APK Compilation (Gradle --offline or direct AAPT2 -> javac/kotlinc -> d8 -> zipalign -> apksigner)
+  if (is_apk_build_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    const std::string project_dir =
+        req.workspaceRoot.empty() ? std::string("/workspace/android_app") : req.workspaceRoot;
+    std::string build_mode = "auto";
+    if (lower_prompt.find("aapt2") != std::string::npos || lower_prompt.find("direct") != std::string::npos) {
+      build_mode = "aapt2-direct";
+    } else if (lower_prompt.find("gradle") != std::string::npos) {
+      build_mode = "gradle-offline";
+    }
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Offline APK Builder: unloaded resident LLM for LMK safety · compiling " + project_dir + " (" + build_mode + ")"));
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
+    lua_vm.hot_swap_plugin("plugins/apk_builder_wrapper.lua");
+    const std::string out = lua_vm.invoke_command("apk.build", project_dir, build_mode);
+    coalescer.push("[Offline APK Compiler]\\n" + out + "\\n");
+
+    const size_t apk_pos = out.find("APK_OK path=");
+    if (apk_pos != std::string::npos) {
+      size_t p_start = apk_pos + 12;
+      size_t p_end = out.find(' ', p_start);
+      const std::string apk_path = (p_end == std::string::npos) ? out.substr(p_start) : out.substr(p_start, p_end - p_start);
+      const auto elf_chk = maths::MathsEngine::instance().scan_blob_entropy(apk_path);
+      if (elf_chk.ok) coalescer.push("[APK Integrity] " + elf_chk.latexOrSummary + "\\n");
+    } else if (out.find("ERR:") != std::string::npos) {
+      emit_ndjson(uds::encode_gotcha_record(
+          "Offline APK Build Failure",
+          out.substr(0, 180),
+          "Missing cached SDK/Gradle dependency or Java/Manifest syntax error during offline APK build",
+          "Run setup_wizard_proot.sh while online once to cache aapt2/d8/android.jar or switch to aapt2-direct mode",
+          "HIGH"));
+    }
+    if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed Offline APK Compile " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // Universal Offline File Converter (Native C++ <20ms stb_image/dr_wav/miniz/CSV-JSON first, Proot fallback second)
+  {
+    std::string conv_src, conv_dst;
+    if (parse_file_convert_prompt(req.prompt, conv_src, conv_dst)) {
+      if (!req.workspaceRoot.empty() && !conv_src.empty() && conv_src[0] != '/') {
+        const std::string safe_src = resolve_safe_workspace_path(req.workspaceRoot, conv_src);
+        if (!safe_src.empty()) conv_src = safe_src;
+      }
+      if (!req.workspaceRoot.empty() && !conv_dst.empty() && conv_dst[0] != '/' &&
+          conv_dst.find('/') != std::string::npos) {
+        const std::string safe_dst = resolve_safe_workspace_path(req.workspaceRoot, conv_dst);
+        if (!safe_dst.empty()) conv_dst = safe_dst;
+      }
+
+      const auto native_res = maths::MathsEngine::instance().convert_file(conv_src, conv_dst);
+      if (native_res.ok) {
+        coalescer.push("[File Converter · Native C++] " + native_res.latexOrSummary + "\\n");
+      } else {
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "File Converter: delegating " + conv_src + " -> " + conv_dst + " to Proot converter"));
+        std::unique_lock<std::mutex> lua_lock;
+        auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+            [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+              emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+            },
+            lua_lock);
+        lua_vm.set_workspace(req.workspaceRoot);
+        lua_vm.hot_swap_plugin("plugins/file_converter_wrapper.lua");
+        const std::string out = lua_vm.invoke_command("file.convert", conv_src, conv_dst);
+        coalescer.push("[File Converter · Proot] " + out + "\\n");
+      }
+      if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
+      soul->save_rapport_lmdb(req.activeBotName);
+      coalescer.flush();
+      emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Converted " + conv_src + " -> " + conv_dst));
+      emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+      return;
+    }
   }
 
   // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.
@@ -4901,7 +5016,7 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
         addr.sun_family = AF_UNIX;
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-          const char* cmd = "nohup python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &\n";
+          const char* cmd = "nohup python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &\\n";
           ::send(fd, cmd, std::strlen(cmd), 0);
           stats.workerHealthy = true;
         }
@@ -5228,6 +5343,15 @@ struct CordisLuaVm::Impl {
     lua_pushstring(L, res.latexOrSummary.c_str());
     return 1;
   }
+
+  static int lua_maths_convert(lua_State* L) {
+    const char* src = luaL_checkstring(L, 1);
+    const char* dst = luaL_checkstring(L, 2);
+    const auto res = maths::MathsEngine::instance().convert_file(src, dst);
+    lua_pushboolean(L, res.ok ? 1 : 0);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 2;
+  }
 };
 
 CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl>()) {
@@ -5271,6 +5395,8 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
   lua_setfield(impl_->L, -2, "struct_layout");
   lua_pushcfunction(impl_->L, &Impl::lua_maths_crc_match);
   lua_setfield(impl_->L, -2, "crc_match");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_convert);
+  lua_setfield(impl_->L, -2, "convert");
   lua_setfield(impl_->L, -2, "maths");
 
   lua_pushstring(impl_->L, "");
@@ -5649,6 +5775,119 @@ return plugin
 `,
   },
   {
+    path: 'plugins/apk_builder_wrapper.lua',
+    language: 'lua',
+    subsystem: '03 / 08 · Offline APK Compiler (Proot ARM64)',
+    summary: 'Cordis-style LuaJIT wrapper compiling Android Java/Kotlin/C++ projects into zipaligned, signed .apk artifacts completely offline inside Proot Kali (Gradle --offline or direct AAPT2/d8/apksigner).',
+    content: `-- Cordis-style LuaJIT wrapper for 100% Offline APK Compilation in Proot Kali (aarch64)
+-- Supports Gradle (--offline) and zero-network direct AAPT2 -> javac/kotlinc -> d8 -> zipalign -> apksigner.
+
+local plugin = {
+  name = "offline-apk-builder",
+  inject = { "proot", "tab" },
+}
+
+local TAB_SCHEMA = [[
+{
+  "pluginId": "offline-apk-builder",
+  "title": "Offline APK Builder",
+  "layout": "form",
+  "fields": [
+    { "id": "projectDir", "type": "text", "label": "Android Project Root", "value": "/workspace/android_app" },
+    { "id": "buildPipeline", "type": "select", "label": "Offline Pipeline", "value": "auto", "options": ["auto", "gradle-offline", "aapt2-direct"] },
+    { "id": "outputApk", "type": "text", "label": "Signed APK Output", "value": "/storage/emulated/0/Download/LilithOS/apks/app_offline.apk" },
+    { "id": "buildBtn", "type": "action", "label": "Compile APK Offline" }
+  ]
+}
+]]
+
+function plugin.apply(ctx)
+  ctx.tab("Offline APK Builder", TAB_SCHEMA)
+
+  ctx.command("apk.build", function(project_dir, build_mode)
+    local proj = (project_dir and project_dir ~= "") and project_dir or ((ctx.workspace and ctx.workspace ~= "") and ctx.workspace or "/workspace/android_app")
+    local mode = (build_mode and build_mode ~= "") and build_mode or "auto"
+    local cmd = string.format("bash /opt/lilith/scripts/offline_apk_builder.sh %q %q", proj, mode)
+
+    local sock = io.popen(string.format("printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null", cmd))
+    local out = sock and sock:read("*a") or ""
+    if sock then sock:close() end
+    if out ~= "" then
+      return { ok = true, exitCode = 0, stdout = out }
+    end
+
+    local handle = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
+    if not handle then
+      return { ok = false, stderr = "Proot APK builder invocation failure" }
+    end
+    local stdout = handle:read("*a")
+    local ok, _, code = handle:close()
+    return { ok = ok == true, exitCode = code or 0, stdout = stdout }
+  end)
+end
+
+return plugin
+`,
+  },
+  {
+    path: 'plugins/file_converter_wrapper.lua',
+    language: 'lua',
+    subsystem: '03 / 04 · Universal File Converter (Native C++ + Proot)',
+    summary: 'Converts images, audio, video, documents, structured data, and 3D assets offline—using <20ms native C++ first and falling back to Proot ffmpeg/Pillow/pandoc/Blender.',
+    content: `-- Cordis-style Universal Offline File Converter
+-- Tries native C++ (<20ms stb_image / dr_wav / miniz) first, then Proot file_convert.py.
+
+local plugin = {
+  name = "universal-file-converter",
+  inject = { "proot", "tab" },
+}
+
+local TAB_SCHEMA = [[
+{
+  "pluginId": "universal-file-converter",
+  "title": "Universal File Converter",
+  "layout": "form",
+  "fields": [
+    { "id": "sourcePath", "type": "text", "label": "Source File Path", "value": "/storage/emulated/0/Download/photo.jpg" },
+    { "id": "targetPath", "type": "text", "label": "Target Path or Extension", "value": "/storage/emulated/0/Download/photo.png" },
+    { "id": "convertBtn", "type": "action", "label": "Convert File Offline" }
+  ]
+}
+]]
+
+function plugin.apply(ctx)
+  ctx.tab("Universal File Converter", TAB_SCHEMA)
+
+  ctx.command("file.convert", function(src_path, dst_path)
+    if ctx.maths and ctx.maths.convert then
+      local ok_native, msg = ctx.maths.convert(src_path, dst_path)
+      if ok_native then
+        return { ok = true, exitCode = 0, stdout = msg }
+      end
+    end
+
+    local cmd = string.format("python3 /opt/lilith/scripts/file_convert.py %q %q", src_path, dst_path)
+    local sock = io.popen(string.format("printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null", cmd))
+    local out = sock and sock:read("*a") or ""
+    if sock then sock:close() end
+    if out ~= "" then
+      return { ok = true, exitCode = 0, stdout = out }
+    end
+
+    local handle = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
+    if not handle then
+      return { ok = false, stderr = "Proot file_convert invocation failure" }
+    end
+    local stdout = handle:read("*a")
+    local ok, _, code = handle:close()
+    return { ok = ok == true, exitCode = code or 0, stdout = stdout }
+  end)
+end
+
+return plugin
+`,
+  },
+  {
     path: 'scripts/proot_worker.sh',
     language: 'bash',
     subsystem: '03 / 08 · Persistent Proot Kali Worker',
@@ -5877,6 +6116,297 @@ if __name__ == "__main__":
 `,
   },
   {
+    path: 'scripts/offline_apk_builder.sh',
+    language: 'bash',
+    subsystem: '03 / 08 · Offline APK Compiler Script',
+    summary: 'Zero-network ARM64 Proot script that compiles Android projects via Gradle --offline or direct aapt2 -> javac/kotlinc -> d8 -> zipalign -> apksigner pipeline.',
+    content: `#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="\${1:-/workspace/android_app}"
+PIPELINE_MODE="\${2:-auto}"
+OUT_DIR="/storage/emulated/0/Download/LilithOS/apks"
+SDK_ROOT="\${ANDROID_SDK_ROOT:-/opt/lilith/android_sdk}"
+export GRADLE_USER_HOME="\${GRADLE_USER_HOME:-/opt/lilith/gradle_cache}"
+KEY_DIR="/opt/lilith/keys"
+mkdir -p "$OUT_DIR" "$KEY_DIR"
+
+if [ ! -d "$PROJECT_DIR" ]; then
+  echo "ERR: Project directory not found: $PROJECT_DIR"
+  exit 1
+fi
+
+cd "$PROJECT_DIR"
+PROJ_NAME="$(basename "$PROJECT_DIR" | tr -cs 'A-Za-z0-9._-' '_')"
+KS_PATH="\${LILITH_KEYSTORE:-$KEY_DIR/lilith_local_debug.keystore}"
+KS_PASS="\${LILITH_KEYSTORE_PASS:-lilith_offline_dev}"
+KS_ALIAS="\${LILITH_KEYSTORE_ALIAS:-lilithdebug}"
+
+# Auto-create a local device debug keystore offline if none provided (never hardcoded in binary)
+if [ ! -f "$KS_PATH" ] && command -v keytool >/dev/null 2>&1; then
+  keytool -genkeypair -v -keystore "$KS_PATH" -storepass "$KS_PASS" -keypass "$KS_PASS" \\
+    -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 3650 \\
+    -dname "CN=LilithLocal, OU=OfflineBuild, O=LilithOS, L=Device, C=US" >/dev/null 2>&1 || true
+fi
+
+find_tool() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return 0
+  fi
+  find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name "$name" 2>/dev/null | sort -V | tail -n 1
+}
+
+find_android_jar() {
+  find "$SDK_ROOT/platforms" -maxdepth 2 -type f -name "android.jar" 2>/dev/null | sort -V | tail -n 1
+}
+
+if [ "$PIPELINE_MODE" != "aapt2-direct" ] && { [ -f "./gradlew" ] || [ -f "./build.gradle" ] || [ -f "./build.gradle.kts" ]; }; then
+  echo "[APK Offline Builder] Using Gradle --offline mode in $PROJECT_DIR..."
+  export ANDROID_HOME="$SDK_ROOT"
+  export ANDROID_SDK_ROOT="$SDK_ROOT"
+  GRADLE_OPTS="-Dorg.gradle.daemon=false -Xmx1536m"
+  export GRADLE_OPTS
+
+  if [ -f "./gradlew" ]; then
+    chmod +x ./gradlew
+    ./gradlew assembleDebug --offline --no-daemon
+  elif command -v gradle >/dev/null 2>&1; then
+    gradle assembleDebug --offline --no-daemon
+  else
+    echo "WARN: gradlew/gradle binary missing; falling back to direct AAPT2/d8 pipeline..."
+  fi
+
+  BUILT_APK="$(find "$PROJECT_DIR" -path "*/outputs/apk/*.apk" -type f 2>/dev/null | head -n 1 || true)"
+  if [ -n "$BUILT_APK" ] && [ -f "$BUILT_APK" ]; then
+    FINAL_APK="$OUT_DIR/\${PROJ_NAME}_offline.apk"
+    cp -f "$BUILT_APK" "$FINAL_APK"
+    chmod 0644 "$FINAL_APK"
+    SHA="$(sha256sum "$FINAL_APK" | awk '{print $1}')"
+    echo "APK_OK path=$FINAL_APK pipeline=gradle-offline sha256=$SHA"
+    exit 0
+  fi
+fi
+
+# Direct zero-network AAPT2 -> javac/kotlinc -> d8 -> zipalign -> apksigner pipeline
+MANIFEST="$(find "$PROJECT_DIR" -maxdepth 4 -name "AndroidManifest.xml" | head -n 1 || true)"
+if [ -z "$MANIFEST" ]; then
+  echo "ERR: No AndroidManifest.xml or Gradle build found in $PROJECT_DIR"
+  exit 1
+fi
+
+AAPT2="$(find_tool aapt2)"
+D8_BIN="$(find_tool d8)"
+ZIPALIGN="$(find_tool zipalign)"
+APKSIGNER="$(find_tool apksigner)"
+ANDROID_JAR="$(find_android_jar)"
+
+if [ -z "$AAPT2" ] || [ -z "$ZIPALIGN" ] || [ -z "$APKSIGNER" ] || [ -z "$ANDROID_JAR" ]; then
+  echo "ERR: Offline Android SDK tools missing in $SDK_ROOT (need aapt2, d8, zipalign, apksigner, android.jar). Run setup_wizard_proot.sh while online once to cache."
+  exit 1
+fi
+
+BUILD_TMP="$PROJECT_DIR/build/lilith_offline_apk"
+rm -rf "$BUILD_TMP"
+mkdir -p "$BUILD_TMP/compiled_res" "$BUILD_TMP/gen" "$BUILD_TMP/classes" "$BUILD_TMP/dex" "$BUILD_TMP/lib/arm64-v8a"
+
+RES_DIR="$(cd "$(dirname "$MANIFEST")" && pwd)/res"
+if [ -d "$RES_DIR" ]; then
+  "$AAPT2" compile --dir "$RES_DIR" -o "$BUILD_TMP/res.zip"
+  "$AAPT2" link -o "$BUILD_TMP/unaligned.apk" -I "$ANDROID_JAR" --manifest "$MANIFEST" --java "$BUILD_TMP/gen" -R "$BUILD_TMP/res.zip" --auto-add-overlay
+else
+  "$AAPT2" link -o "$BUILD_TMP/unaligned.apk" -I "$ANDROID_JAR" --manifest "$MANIFEST" --java "$BUILD_TMP/gen"
+fi
+
+mapfile -t JAVA_SRCS < <(find "$PROJECT_DIR" "$BUILD_TMP/gen" -type f -name "*.java" 2>/dev/null)
+mapfile -t KT_SRCS < <(find "$PROJECT_DIR" -type f -name "*.kt" 2>/dev/null)
+
+if [ "\${#KT_SRCS[@]}" -gt 0 ] && command -v kotlinc >/dev/null 2>&1; then
+  kotlinc -cp "$ANDROID_JAR" -d "$BUILD_TMP/classes" "\${KT_SRCS[@]}" "\${JAVA_SRCS[@]}"
+fi
+if [ "\${#JAVA_SRCS[@]}" -gt 0 ]; then
+  javac --release 11 -cp "$ANDROID_JAR:$BUILD_TMP/classes" -d "$BUILD_TMP/classes" "\${JAVA_SRCS[@]}"
+fi
+
+mapfile -t CLASS_FILES < <(find "$BUILD_TMP/classes" -type f -name "*.class" 2>/dev/null)
+if [ "\${#CLASS_FILES[@]}" -gt 0 ]; then
+  if [ -n "$D8_BIN" ]; then
+    "$D8_BIN" --min-api 26 --lib "$ANDROID_JAR" --output "$BUILD_TMP/dex" "\${CLASS_FILES[@]}"
+  elif command -v dx >/dev/null 2>&1; then
+    dx --dex --output="$BUILD_TMP/dex/classes.dex" "$BUILD_TMP/classes"
+  else
+    echo "ERR: Neither d8 nor dx found for bytecode->DEX translation"
+    exit 1
+  fi
+fi
+
+# Package optional prebuilt/local arm64 .so libs + classes.dex into unaligned APK
+find "$PROJECT_DIR" -maxdepth 4 -type f -name "*.so" -exec cp -f {} "$BUILD_TMP/lib/arm64-v8a/" \\; 2>/dev/null || true
+(cd "$BUILD_TMP/dex" && [ -f classes.dex ] && zip -q -j "$BUILD_TMP/unaligned.apk" classes.dex || true)
+if [ -n "$(ls -A "$BUILD_TMP/lib/arm64-v8a" 2>/dev/null)" ]; then
+  (cd "$BUILD_TMP" && zip -q -r "$BUILD_TMP/unaligned.apk" lib)
+fi
+
+# Align APK (prefer 16 KB Android 15 alignment if zipalign supports -P 16)
+if "$ZIPALIGN" -h 2>&1 | grep -q -- "-P "; then
+  "$ZIPALIGN" -f -P 16 4 "$BUILD_TMP/unaligned.apk" "$BUILD_TMP/aligned.apk"
+else
+  "$ZIPALIGN" -f -p 4 "$BUILD_TMP/unaligned.apk" "$BUILD_TMP/aligned.apk"
+fi
+
+FINAL_APK="$OUT_DIR/\${PROJ_NAME}_offline.apk"
+"$APKSIGNER" sign --ks "$KS_PATH" --ks-key-alias "$KS_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" --out "$FINAL_APK" "$BUILD_TMP/aligned.apk"
+chmod 0644 "$FINAL_APK"
+SHA="$(sha256sum "$FINAL_APK" | awk '{print $1}')"
+echo "APK_OK path=$FINAL_APK pipeline=aapt2-direct sha256=$SHA"
+`,
+  },
+  {
+    path: 'scripts/file_convert.py',
+    language: 'python',
+    subsystem: '04 · Universal Proot Offline File Converter',
+    summary: 'Converts WebP/AVIF/SVG/TIFF/ICO images, MP3/FLAC/OGG/MP4/MKV media, JSON/YAML/CSV/MD/PDF/DOCX docs, and OBJ/FBX/STL/VRM/GLB 3D files offline.',
+    content: `#!/usr/bin/env python3
+"""Universal offline file converter for formats beyond native C++ stb_image/dr_wav/miniz."""
+import csv
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tga", ".webp", ".tiff", ".tif", ".gif", ".ico", ".avif", ".pdf", ".svg"}
+AUDIO_VIDEO_EXTS = {".wav", ".mp3", ".ogg", ".opus", ".flac", ".m4a", ".aac", ".mp4", ".webm", ".mkv", ".mov"}
+DOC_EXTS = {".md", ".html", ".htm", ".txt", ".docx", ".rtf", ".odt", ".epub", ".pdf"}
+DATA_EXTS = {".json", ".yaml", ".yml", ".csv", ".tsv"}
+MESH_EXTS = {".vrm", ".glb", ".gltf", ".obj", ".fbx", ".stl", ".ply", ".dae"}
+
+
+def resolve_dst(src: str, dst_or_ext: str) -> str:
+    dst = dst_or_ext.strip()
+    if dst.startswith(".") or ("/" not in dst and "\\\\" not in dst and "." not in dst):
+        ext = dst if dst.startswith(".") else "." + dst.lower()
+        stem, _ = os.path.splitext(src)
+        return stem + ext
+    return dst
+
+
+def convert_image(src: str, dst: str, src_ext: str, dst_ext: str) -> str:
+    if src_ext == ".svg":
+        if shutil.which("rsvg-convert") and dst_ext == ".png":
+            subprocess.check_call(["rsvg-convert", "-o", dst, src])
+            return f"SVG->PNG via rsvg-convert: {dst}"
+        if shutil.which("convert"):
+            subprocess.check_call(["convert", src, dst])
+            return f"Converted via ImageMagick: {dst}"
+    try:
+        from PIL import Image
+        with Image.open(src) as im:
+            if dst_ext in (".jpg", ".jpeg") and im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGB")
+            im.save(dst)
+        return f"Converted image via Pillow: {src} -> {dst}"
+    except Exception:
+        if shutil.which("convert"):
+            subprocess.check_call(["convert", src, dst])
+            return f"Converted image via ImageMagick: {src} -> {dst}"
+        raise
+
+
+def convert_data(src: str, dst: str, src_ext: str, dst_ext: str) -> str:
+    data = None
+    if src_ext == ".json":
+        with open(src, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    elif src_ext in (".yaml", ".yml"):
+        import yaml
+        with open(src, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    elif src_ext in (".csv", ".tsv"):
+        delim = "\\t" if src_ext == ".tsv" else ","
+        with open(src, "r", encoding="utf-8", newline="") as f:
+            data = list(csv.DictReader(f, delimiter=delim))
+
+    if data is None:
+        raise ValueError(f"Unsupported structured source {src_ext}")
+
+    if dst_ext == ".json":
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    elif dst_ext in (".yaml", ".yml"):
+        import yaml
+        with open(dst, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, sort_keys=False)
+    elif dst_ext in (".csv", ".tsv") and isinstance(data, list) and data and isinstance(data[0], dict):
+        delim = "\\t" if dst_ext == ".tsv" else ","
+        keys = list(data[0].keys())
+        with open(dst, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=keys, delimiter=delim)
+            w.writeheader()
+            w.writerows(data)
+    else:
+        raise ValueError(f"Cannot write structured target {dst_ext}")
+    return f"Converted structured data: {src} -> {dst}"
+
+
+def main():
+    if len(sys.argv) < 3:
+        print("Usage: file_convert.py <src_path> <dst_path_or_ext>")
+        sys.exit(2)
+
+    src = os.path.abspath(sys.argv[1])
+    if not os.path.exists(src):
+        print(f"ERR: Source file not found: {src}")
+        sys.exit(1)
+
+    dst = os.path.abspath(resolve_dst(src, sys.argv[2]))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    src_ext = os.path.splitext(src)[1].lower()
+    dst_ext = os.path.splitext(dst)[1].lower()
+
+    if src_ext in DATA_EXTS and dst_ext in DATA_EXTS:
+        print(convert_data(src, dst, src_ext, dst_ext))
+    elif src_ext in IMAGE_EXTS and dst_ext in IMAGE_EXTS:
+        print(convert_image(src, dst, src_ext, dst_ext))
+    elif src_ext in AUDIO_VIDEO_EXTS or dst_ext in AUDIO_VIDEO_EXTS:
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("ffmpeg not installed in Proot")
+        subprocess.check_call(["ffmpeg", "-y", "-i", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        print(f"Converted media via ffmpeg: {src} -> {dst}")
+    elif src_ext in DOC_EXTS and dst_ext in DOC_EXTS:
+        if not shutil.which("pandoc"):
+            raise RuntimeError("pandoc not installed in Proot")
+        subprocess.check_call(["pandoc", src, "-o", dst])
+        print(f"Converted document via pandoc: {src} -> {dst}")
+    elif src_ext in MESH_EXTS and dst_ext in MESH_EXTS and shutil.which("blender"):
+        py_expr = (
+            "import bpy, os, sys; "
+            "bpy.ops.wm.read_factory_settings(use_empty=True); "
+            f"src={src!r}; dst={dst!r}; ext=os.path.splitext(src)[1].lower(); "
+            "dext=os.path.splitext(dst)[1].lower(); "
+            "(bpy.ops.import_scene.gltf(filepath=src) if ext in ('.glb','.gltf','.vrm') else "
+            "bpy.ops.wm.obj_import(filepath=src) if ext=='.obj' else "
+            "bpy.ops.import_scene.fbx(filepath=src) if ext=='.fbx' else "
+            "bpy.ops.wm.stl_import(filepath=src)); "
+            "(bpy.ops.export_scene.gltf(filepath=dst) if dext in ('.glb','.gltf') else "
+            "bpy.ops.wm.obj_export(filepath=dst) if dext=='.obj' else "
+            "bpy.ops.export_scene.fbx(filepath=dst))"
+        )
+        subprocess.check_call(["blender", "--background", "--factory-startup", "--python-expr", py_expr])
+        print(f"Converted 3D mesh via Blender: {src} -> {dst}")
+    else:
+        print(f"ERR: Unsupported conversion pair {src_ext} -> {dst_ext}")
+        sys.exit(1)
+
+    os.chmod(dst, 0o644)
+
+
+if __name__ == "__main__":
+    main()
+`,
+  },
+  {
     path: 'scripts/setup_wizard_proot.sh',
     language: 'bash',
     subsystem: '03 / 08 · Proot Kali Setup Wizard',
@@ -5888,20 +6418,28 @@ set -euo pipefail
 LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire"
+mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys"
 mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 
-echo "[1/7] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
+echo "[1/7] Installing Proot Kali QA, Maths, Offline APK Builder, Media Converters & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
-  git curl ca-certificates unzip socat nodejs npm python3 python3-pip \\
-  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev
+  git curl ca-certificates unzip zip socat nodejs npm python3 python3-pip cmake ninja-build \\
+  openjdk-17-jdk-headless aapt2 apksigner zipalign gradle dx ffmpeg pandoc imagemagick \\
+  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev || true
 
-pip3 install --no-cache-dir sympy scipy z3-solver gmpy2 capstone
+apt-get install -y --no-install-recommends android-sdk-platform-23 d8 >/dev/null 2>&1 || true
+if [ -d "/usr/lib/android-sdk/platforms" ] && [ -z "$(ls -A "$LILITH_OPT/android_sdk/platforms" 2>/dev/null)" ]; then
+  mkdir -p "$LILITH_OPT/android_sdk/platforms" "$LILITH_OPT/android_sdk/build-tools"
+  ln -sfn /usr/lib/android-sdk/platforms/* "$LILITH_OPT/android_sdk/platforms/" 2>/dev/null || true
+fi
 
-echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image, cacert)..."
+pip3 install --no-cache-dir sympy scipy z3-solver gmpy2 capstone pillow pyyaml
+
+echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image + stb_image_write, cacert)..."
 curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true
 curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image.h" || true
+curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image_write.h" || true
 
 SHERPA_VER="\${SHERPA_VER:-v1.10.39}"
 SHERPA_TAR="/tmp/sherpa-onnx-\${SHERPA_VER}-linux-aarch64-shared.tar.bz2"
@@ -6300,6 +6838,18 @@ CURATED_CHUNKS = [
         "topic": "Blender bpy Avatar Import, ARMATURE_AUTO & GLB Export",
         "text": "Use bpy.ops.wm.read_factory_settings(use_empty=True), bpy.ops.import_scene.gltf(filepath=p), construct Armature edit_bones in EDIT mode, return to OBJECT mode, select meshes + active armature, call bpy.ops.object.parent_set(type='ARMATURE_AUTO'), and export with bpy.ops.export_scene.gltf(filepath=out, export_format='GLB', export_skins=True).",
     },
+    {
+        "id": "offline_apk_compiler",
+        "tool": "apk_builder",
+        "topic": "Offline On-Device APK Compilation (Gradle --offline & AAPT2+d8)",
+        "text": "Compile Android apps offline in Proot via /opt/lilith/scripts/offline_apk_builder.sh <project_dir> [auto|gradle-offline|aapt2-direct]. Uses cached Gradle dependencies when available, or direct aapt2 compile/link -> kotlinc/javac --release 11 -> d8 --min-api 26 -> zipalign -P 16 4 -> apksigner with local keystore into Download/LilithOS/apks.",
+    },
+    {
+        "id": "universal_file_converter",
+        "tool": "file_convert",
+        "topic": "Universal Offline File Converter (Native C++ + Proot)",
+        "text": "Native C++ ctx.maths.convert(src, dst) handles JPG/PNG/BMP/TGA/GIF, WAV<->PCM, and CSV<->JSON in <20ms. Proot /opt/lilith/scripts/file_convert.py extends conversion offline to WebP/AVIF/SVG/TIFF/ICO (Pillow/ImageMagick/rsvg-convert), MP3/OGG/FLAC/MP4 (ffmpeg), DOCX/MD/HTML/PDF (pandoc), YAML, and OBJ/FBX/STL/VRM/GLB (Blender).",
+    },
 ]
 
 GODOT_KEY_CLASSES = {
@@ -6451,6 +7001,25 @@ if __name__ == "__main__":
 #define TINYGLTF_NO_EXTERNAL_IMAGE
 #include <tiny_gltf.h>
 
+#if defined(__has_include)
+#  if __has_include(<stb_image.h>)
+#    define STB_IMAGE_IMPLEMENTATION
+#    define LILITH_HAS_STB_IMAGE_DEC 1
+#    include <stb_image.h>
+#  endif
+#  if __has_include(<stb_image_write.h>)
+#    define STB_IMAGE_WRITE_IMPLEMENTATION
+#    define LILITH_HAS_STB_IMAGE_WRITE 1
+#    include <stb_image_write.h>
+#  endif
+#  if __has_include(<dr_wav.h>)
+#    define DR_WAV_IMPLEMENTATION
+#    define LILITH_HAS_DR_WAV 1
+#    include <dr_wav.h>
+#  endif
+#endif
+#include <miniz.h>
+
 #include <exprtk.hpp>
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
@@ -6470,6 +7039,7 @@ if __name__ == "__main__":
 #  include <openssl/x509.h>
 #endif
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -6482,6 +7052,7 @@ if __name__ == "__main__":
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -8820,6 +9391,205 @@ EvalResult MathsEngine::parse_cidr_subnet(const std::string& cidr) const {
   os << "CIDR " << cidr << ": net=" << fmt_ip(net) << ", bcast=" << fmt_ip(bcast)
      << ", mask=" << fmt_ip(mask) << ", usable_hosts=" << hosts;
   return {true, static_cast<double>(hosts), "hosts", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::convert_file(const std::string& src_path, const std::string& dst_path_or_ext) const {
+  if (src_path.empty() || dst_path_or_ext.empty()) return {};
+  if (!std::filesystem::exists(src_path)) {
+    return {false, 0.0, "convert", "Source file not found: " + src_path, "", ""};
+  }
+
+  const std::filesystem::path src_p(src_path);
+  std::filesystem::path dst_p;
+  if (dst_path_or_ext.find('/') == std::string::npos && dst_path_or_ext.find('\\\\') == std::string::npos) {
+    std::string ext = to_lower_ascii(dst_path_or_ext);
+    if (ext.front() != '.') ext = "." + ext;
+    if (dst_path_or_ext.find('.') == std::string::npos || dst_path_or_ext.front() == '.') {
+      dst_p = src_p;
+      dst_p.replace_extension(ext);
+    } else {
+      dst_p = src_p.parent_path() / dst_path_or_ext;
+    }
+  } else {
+    dst_p = std::filesystem::path(dst_path_or_ext);
+  }
+
+  if (dst_p.has_parent_path()) std::filesystem::create_directories(dst_p.parent_path());
+  const std::string src_ext = to_lower_ascii(src_p.extension().string());
+  const std::string dst_ext = to_lower_ascii(dst_p.extension().string());
+  const std::string dst_str = dst_p.string();
+
+  auto is_native_img_in = [](const std::string& e) {
+    return e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".bmp" || e == ".tga" || e == ".gif" || e == ".psd" || e == ".hdr" || e == ".pnm";
+  };
+  auto is_native_img_out = [](const std::string& e) {
+    return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" || e == ".tga";
+  };
+
+  // 1. Native <20ms Image Conversion via stb_image + stb_image_write / miniz PNG
+  if (is_native_img_in(src_ext) && is_native_img_out(dst_ext)) {
+#if defined(LILITH_HAS_STB_IMAGE_DEC)
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pixels = stbi_load(src_path.c_str(), &w, &h, &comp, 0);
+    if (!pixels || w <= 0 || h <= 0) {
+      return {false, 0.0, "convert_img", "Failed to decode source image: " + src_path, "", ""};
+    }
+    bool ok = false;
+    if (dst_ext == ".png") {
+#  if defined(LILITH_HAS_STB_IMAGE_WRITE)
+      ok = stbi_write_png(dst_str.c_str(), w, h, comp, pixels, w * comp) != 0;
+#  else
+      size_t png_bytes = 0;
+      void* mem = tdefl_write_image_to_png_file_in_memory(pixels, w, h, comp, &png_bytes);
+      if (mem && png_bytes > 0) {
+        std::ofstream ofs(dst_str, std::ios::binary);
+        ofs.write(static_cast<const char*>(mem), static_cast<std::streamsize>(png_bytes));
+        ok = ofs.good();
+        MZ_FREE(mem);
+      }
+#  endif
+    } else {
+#  if defined(LILITH_HAS_STB_IMAGE_WRITE)
+      if (dst_ext == ".jpg" || dst_ext == ".jpeg") {
+        // Strip alpha for JPEG if 4-channel RGBA
+        if (comp == 4) {
+          std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U);
+          for (size_t i = 0, n = static_cast<size_t>(w) * static_cast<size_t>(h); i < n; ++i) {
+            rgb[i * 3 + 0] = pixels[i * 4 + 0];
+            rgb[i * 3 + 1] = pixels[i * 4 + 1];
+            rgb[i * 3 + 2] = pixels[i * 4 + 2];
+          }
+          ok = stbi_write_jpg(dst_str.c_str(), w, h, 3, rgb.data(), 92) != 0;
+        } else {
+          ok = stbi_write_jpg(dst_str.c_str(), w, h, comp, pixels, 92) != 0;
+        }
+      } else if (dst_ext == ".bmp") {
+        ok = stbi_write_bmp(dst_str.c_str(), w, h, comp, pixels) != 0;
+      } else if (dst_ext == ".tga") {
+        ok = stbi_write_tga(dst_str.c_str(), w, h, comp, pixels) != 0;
+      }
+#  endif
+    }
+    stbi_image_free(pixels);
+    if (ok) {
+      ::chmod(dst_str.c_str(), 0644);
+      std::ostringstream os;
+      os << "Converted Image (" << w << "x" << h << ", " << comp << "ch): " << src_path << " -> " << dst_str;
+      return {true, static_cast<double>(w * h), "image_convert", os.str(), "", ""};
+    }
+#endif
+  }
+
+  // 2. Native WAV <-> raw 16-bit PCM Audio Conversion via dr_wav
+#if defined(LILITH_HAS_DR_WAV)
+  if ((src_ext == ".wav" && (dst_ext == ".pcm" || dst_ext == ".raw")) ||
+      ((src_ext == ".pcm" || src_ext == ".raw") && dst_ext == ".wav")) {
+    if (src_ext == ".wav") {
+      drwav wav;
+      if (drwav_init_file(&wav, src_path.c_str(), nullptr)) {
+        std::vector<drwav_int16> pcm(wav.totalPCMFrameCount * wav.channels);
+        const drwav_uint64 read_frames = drwav_read_pcm_frames_s16(&wav, wav.totalPCMFrameCount, pcm.data());
+        drwav_uninit(&wav);
+        std::ofstream ofs(dst_str, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(read_frames * wav.channels * sizeof(drwav_int16)));
+        if (ofs.good()) {
+          ::chmod(dst_str.c_str(), 0644);
+          return {true, static_cast<double>(read_frames), "audio_convert",
+                  "Converted WAV -> PCM (" + std::to_string(wav.sampleRate) + "Hz): " + dst_str, "", ""};
+        }
+      }
+    } else {
+      std::ifstream ifs(src_path, std::ios::binary);
+      std::vector<char> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      drwav_data_format fmt{};
+      fmt.container = drwav_container_riff;
+      fmt.format = DR_WAVE_FORMAT_PCM;
+      fmt.channels = 1;
+      fmt.sampleRate = 16000;
+      fmt.bitsPerSample = 16;
+      drwav wav;
+      if (!raw.empty() && drwav_init_file_write(&wav, dst_str.c_str(), &fmt, nullptr)) {
+        const drwav_uint64 frames = raw.size() / 2;
+        drwav_write_pcm_frames(&wav, frames, raw.data());
+        drwav_uninit(&wav);
+        ::chmod(dst_str.c_str(), 0644);
+        return {true, static_cast<double>(frames), "audio_convert",
+                "Converted 16kHz Mono PCM -> WAV: " + dst_str, "", ""};
+      }
+    }
+  }
+#endif
+
+  // 3. Native CSV <-> JSON Structured Data Conversion
+  if ((src_ext == ".csv" && dst_ext == ".json") || (src_ext == ".json" && dst_ext == ".csv")) {
+    if (src_ext == ".csv") {
+      std::ifstream ifs(src_path);
+      std::string line;
+      auto split_csv = [](const std::string& row) {
+        std::vector<std::string> cols;
+        std::string cur;
+        bool in_q = false;
+        for (size_t i = 0; i < row.size(); ++i) {
+          char c = row[i];
+          if (c == '"') { in_q = !in_q; continue; }
+          if (c == ',' && !in_q) { cols.push_back(cur); cur.clear(); continue; }
+          if (c != '\\r') cur.push_back(c);
+        }
+        cols.push_back(cur);
+        return cols;
+      };
+      if (std::getline(ifs, line)) {
+        const auto headers = split_csv(line);
+        nlohmann::json arr = nlohmann::json::array();
+        while (std::getline(ifs, line)) {
+          if (line.empty()) continue;
+          const auto vals = split_csv(line);
+          nlohmann::json obj = nlohmann::json::object();
+          for (size_t i = 0; i < headers.size(); ++i) {
+            obj[headers[i]] = (i < vals.size()) ? vals[i] : "";
+          }
+          arr.push_back(std::move(obj));
+        }
+        std::ofstream ofs(dst_str);
+        ofs << arr.dump(2) << "\\n";
+        if (ofs.good()) {
+          ::chmod(dst_str.c_str(), 0644);
+          return {true, static_cast<double>(arr.size()), "data_convert",
+                  "Converted CSV (" + std::to_string(arr.size()) + " rows) -> JSON: " + dst_str, "", ""};
+        }
+      }
+    } else {
+      try {
+        std::ifstream ifs(src_path);
+        nlohmann::json arr = nlohmann::json::parse(ifs);
+        if (arr.is_array() && !arr.empty() && arr[0].is_object()) {
+          std::vector<std::string> keys;
+          for (auto& [k, _] : arr[0].items()) keys.push_back(k);
+          std::ofstream ofs(dst_str);
+          for (size_t i = 0; i < keys.size(); ++i) ofs << (i ? "," : "") << keys[i];
+          ofs << "\\n";
+          for (const auto& row : arr) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+              std::string cell = row.contains(keys[i])
+                  ? (row[keys[i]].is_string() ? row[keys[i]].get<std::string>() : row[keys[i]].dump())
+                  : "";
+              if (cell.find(',') != std::string::npos) cell = "\\"" + cell + "\\"";
+              ofs << (i ? "," : "") << cell;
+            }
+            ofs << "\\n";
+          }
+          if (ofs.good()) {
+            ::chmod(dst_str.c_str(), 0644);
+            return {true, static_cast<double>(arr.size()), "data_convert",
+                    "Converted JSON (" + std::to_string(arr.size()) + " rows) -> CSV: " + dst_str, "", ""};
+          }
+        }
+      } catch (...) {
+      }
+    }
+  }
+
+  return {false, 0.0, "proot_convert_needed", "Format pair requires Proot file_convert.py (" + src_ext + " -> " + dst_ext + ")", "", ""};
 }
 
 std::string MathsEngine::evaluate_sympy_proot(

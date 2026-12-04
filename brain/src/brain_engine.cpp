@@ -727,6 +727,27 @@ bool is_godot_cli_request(const uds::InferRequest& req) {
          lp.find("export godot") != std::string::npos;
 }
 
+bool is_apk_build_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  return lp.find("compile apk") != std::string::npos ||
+         lp.find("compile an apk") != std::string::npos ||
+         lp.find("build apk") != std::string::npos ||
+         lp.find("build an apk") != std::string::npos ||
+         lp.find("package apk") != std::string::npos ||
+         lp.find("apk offline") != std::string::npos ||
+         lp.find("offline apk") != std::string::npos ||
+         lp.find("assembledebug") != std::string::npos;
+}
+
+bool parse_file_convert_prompt(const std::string& prompt, std::string& src_out, std::string& dst_out) {
+  static const RE2 kFileConvRx(
+      "(?i)(?:convert|export)\\s+([A-Za-z0-9_./\\-]+\\.[A-Za-z0-9]{2,6})\\s+(?:to|into|as)\\s+([A-Za-z0-9_./\\-]+)");
+  if (RE2::PartialMatch(prompt, kFileConvRx, &src_out, &dst_out)) {
+    return !src_out.empty() && !dst_out.empty();
+  }
+  return false;
+}
+
 }  // namespace
 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
@@ -1319,6 +1340,7 @@ void execute_infer_task(
       is_image_gen_request(req) ||
       is_blender_rig_request(req) ||
       is_godot_cli_request(req) ||
+      is_apk_build_request(req) ||
       (!req.workspaceRoot.empty() && has_engineering_verb);
 
   const bool is_avatar_tab =
@@ -1679,6 +1701,98 @@ void execute_infer_task(
     emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Godot CLI " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
+  }
+
+  // 100% Offline On-Device APK Compilation (Gradle --offline or direct AAPT2 -> javac/kotlinc -> d8 -> zipalign -> apksigner)
+  if (is_apk_build_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    const std::string project_dir =
+        req.workspaceRoot.empty() ? std::string("/workspace/android_app") : req.workspaceRoot;
+    std::string build_mode = "auto";
+    if (lower_prompt.find("aapt2") != std::string::npos || lower_prompt.find("direct") != std::string::npos) {
+      build_mode = "aapt2-direct";
+    } else if (lower_prompt.find("gradle") != std::string::npos) {
+      build_mode = "gradle-offline";
+    }
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Offline APK Builder: unloaded resident LLM for LMK safety · compiling " + project_dir + " (" + build_mode + ")"));
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
+    lua_vm.hot_swap_plugin("plugins/apk_builder_wrapper.lua");
+    const std::string out = lua_vm.invoke_command("apk.build", project_dir, build_mode);
+    coalescer.push("[Offline APK Compiler]\n" + out + "\n");
+
+    const size_t apk_pos = out.find("APK_OK path=");
+    if (apk_pos != std::string::npos) {
+      size_t p_start = apk_pos + 12;
+      size_t p_end = out.find(' ', p_start);
+      const std::string apk_path = (p_end == std::string::npos) ? out.substr(p_start) : out.substr(p_start, p_end - p_start);
+      const auto elf_chk = maths::MathsEngine::instance().scan_blob_entropy(apk_path);
+      if (elf_chk.ok) coalescer.push("[APK Integrity] " + elf_chk.latexOrSummary + "\n");
+    } else if (out.find("ERR:") != std::string::npos) {
+      emit_ndjson(uds::encode_gotcha_record(
+          "Offline APK Build Failure",
+          out.substr(0, 180),
+          "Missing cached SDK/Gradle dependency or Java/Manifest syntax error during offline APK build",
+          "Run setup_wizard_proot.sh while online once to cache aapt2/d8/android.jar or switch to aapt2-direct mode",
+          "HIGH"));
+    }
+    if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Offline APK Compile " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // Universal Offline File Converter (Native C++ <20ms stb_image/dr_wav/miniz/CSV-JSON first, Proot fallback second)
+  {
+    std::string conv_src, conv_dst;
+    if (parse_file_convert_prompt(req.prompt, conv_src, conv_dst)) {
+      if (!req.workspaceRoot.empty() && !conv_src.empty() && conv_src[0] != '/') {
+        const std::string safe_src = resolve_safe_workspace_path(req.workspaceRoot, conv_src);
+        if (!safe_src.empty()) conv_src = safe_src;
+      }
+      if (!req.workspaceRoot.empty() && !conv_dst.empty() && conv_dst[0] != '/' &&
+          conv_dst.find('/') != std::string::npos) {
+        const std::string safe_dst = resolve_safe_workspace_path(req.workspaceRoot, conv_dst);
+        if (!safe_dst.empty()) conv_dst = safe_dst;
+      }
+
+      const auto native_res = maths::MathsEngine::instance().convert_file(conv_src, conv_dst);
+      if (native_res.ok) {
+        coalescer.push("[File Converter · Native C++] " + native_res.latexOrSummary + "\n");
+      } else {
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "File Converter: delegating " + conv_src + " -> " + conv_dst + " to Proot converter"));
+        std::unique_lock<std::mutex> lua_lock;
+        auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+            [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+              emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+            },
+            lua_lock);
+        lua_vm.set_workspace(req.workspaceRoot);
+        lua_vm.hot_swap_plugin("plugins/file_converter_wrapper.lua");
+        const std::string out = lua_vm.invoke_command("file.convert", conv_src, conv_dst);
+        coalescer.push("[File Converter · Proot] " + out + "\n");
+      }
+      if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
+      soul->save_rapport_lmdb(req.activeBotName);
+      coalescer.flush();
+      emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Converted " + conv_src + " -> " + conv_dst));
+      emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+      return;
+    }
   }
 
   // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.

@@ -39,6 +39,18 @@ CURATED_CHUNKS = [
         "topic": "Blender bpy Avatar Import, ARMATURE_AUTO & GLB Export",
         "text": "Use bpy.ops.wm.read_factory_settings(use_empty=True), bpy.ops.import_scene.gltf(filepath=p), construct Armature edit_bones in EDIT mode, return to OBJECT mode, select meshes + active armature, call bpy.ops.object.parent_set(type='ARMATURE_AUTO'), and export with bpy.ops.export_scene.gltf(filepath=out, export_format='GLB', export_skins=True).",
     },
+    {
+        "id": "offline_apk_compiler",
+        "tool": "apk_builder",
+        "topic": "Offline On-Device APK Compilation (Gradle --offline & AAPT2+d8)",
+        "text": "Compile Android apps offline in Proot via /opt/lilith/scripts/offline_apk_builder.sh <project_dir> [auto|gradle-offline|aapt2-direct]. Uses cached Gradle dependencies when available, or direct aapt2 compile/link -> kotlinc/javac --release 11 -> d8 --min-api 26 -> zipalign -P 16 4 -> apksigner with local keystore into Download/LilithOS/apks.",
+    },
+    {
+        "id": "universal_file_converter",
+        "tool": "file_convert",
+        "topic": "Universal Offline File Converter (Native C++ + Proot)",
+        "text": "Native C++ ctx.maths.convert(src, dst) handles JPG/PNG/BMP/TGA/GIF, WAV<->PCM, and CSV<->JSON in <20ms. Proot /opt/lilith/scripts/file_convert.py extends conversion offline to WebP/AVIF/SVG/TIFF/ICO (Pillow/ImageMagick/rsvg-convert), MP3/OGG/FLAC/MP4 (ffmpeg), DOCX/MD/HTML/PDF (pandoc), YAML, and OBJ/FBX/STL/VRM/GLB (Blender).",
+    },
 ]
 
 GODOT_KEY_CLASSES = {

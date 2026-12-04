@@ -120,6 +120,15 @@ struct CordisLuaVm::Impl {
     lua_pushstring(L, res.latexOrSummary.c_str());
     return 1;
   }
+
+  static int lua_maths_convert(lua_State* L) {
+    const char* src = luaL_checkstring(L, 1);
+    const char* dst = luaL_checkstring(L, 2);
+    const auto res = maths::MathsEngine::instance().convert_file(src, dst);
+    lua_pushboolean(L, res.ok ? 1 : 0);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 2;
+  }
 };
 
 CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl>()) {
@@ -163,6 +172,8 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
   lua_setfield(impl_->L, -2, "struct_layout");
   lua_pushcfunction(impl_->L, &Impl::lua_maths_crc_match);
   lua_setfield(impl_->L, -2, "crc_match");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_convert);
+  lua_setfield(impl_->L, -2, "convert");
   lua_setfield(impl_->L, -2, "maths");
 
   lua_pushstring(impl_->L, "");

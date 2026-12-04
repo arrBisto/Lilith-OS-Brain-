@@ -7,6 +7,25 @@
 #define TINYGLTF_NO_EXTERNAL_IMAGE
 #include <tiny_gltf.h>
 
+#if defined(__has_include)
+#  if __has_include(<stb_image.h>)
+#    define STB_IMAGE_IMPLEMENTATION
+#    define LILITH_HAS_STB_IMAGE_DEC 1
+#    include <stb_image.h>
+#  endif
+#  if __has_include(<stb_image_write.h>)
+#    define STB_IMAGE_WRITE_IMPLEMENTATION
+#    define LILITH_HAS_STB_IMAGE_WRITE 1
+#    include <stb_image_write.h>
+#  endif
+#  if __has_include(<dr_wav.h>)
+#    define DR_WAV_IMPLEMENTATION
+#    define LILITH_HAS_DR_WAV 1
+#    include <dr_wav.h>
+#  endif
+#endif
+#include <miniz.h>
+
 #include <exprtk.hpp>
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
@@ -26,6 +45,7 @@
 #  include <openssl/x509.h>
 #endif
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -38,6 +58,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -2376,6 +2397,205 @@ EvalResult MathsEngine::parse_cidr_subnet(const std::string& cidr) const {
   os << "CIDR " << cidr << ": net=" << fmt_ip(net) << ", bcast=" << fmt_ip(bcast)
      << ", mask=" << fmt_ip(mask) << ", usable_hosts=" << hosts;
   return {true, static_cast<double>(hosts), "hosts", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::convert_file(const std::string& src_path, const std::string& dst_path_or_ext) const {
+  if (src_path.empty() || dst_path_or_ext.empty()) return {};
+  if (!std::filesystem::exists(src_path)) {
+    return {false, 0.0, "convert", "Source file not found: " + src_path, "", ""};
+  }
+
+  const std::filesystem::path src_p(src_path);
+  std::filesystem::path dst_p;
+  if (dst_path_or_ext.find('/') == std::string::npos && dst_path_or_ext.find('\\') == std::string::npos) {
+    std::string ext = to_lower_ascii(dst_path_or_ext);
+    if (ext.front() != '.') ext = "." + ext;
+    if (dst_path_or_ext.find('.') == std::string::npos || dst_path_or_ext.front() == '.') {
+      dst_p = src_p;
+      dst_p.replace_extension(ext);
+    } else {
+      dst_p = src_p.parent_path() / dst_path_or_ext;
+    }
+  } else {
+    dst_p = std::filesystem::path(dst_path_or_ext);
+  }
+
+  if (dst_p.has_parent_path()) std::filesystem::create_directories(dst_p.parent_path());
+  const std::string src_ext = to_lower_ascii(src_p.extension().string());
+  const std::string dst_ext = to_lower_ascii(dst_p.extension().string());
+  const std::string dst_str = dst_p.string();
+
+  auto is_native_img_in = [](const std::string& e) {
+    return e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".bmp" || e == ".tga" || e == ".gif" || e == ".psd" || e == ".hdr" || e == ".pnm";
+  };
+  auto is_native_img_out = [](const std::string& e) {
+    return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" || e == ".tga";
+  };
+
+  // 1. Native <20ms Image Conversion via stb_image + stb_image_write / miniz PNG
+  if (is_native_img_in(src_ext) && is_native_img_out(dst_ext)) {
+#if defined(LILITH_HAS_STB_IMAGE_DEC)
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pixels = stbi_load(src_path.c_str(), &w, &h, &comp, 0);
+    if (!pixels || w <= 0 || h <= 0) {
+      return {false, 0.0, "convert_img", "Failed to decode source image: " + src_path, "", ""};
+    }
+    bool ok = false;
+    if (dst_ext == ".png") {
+#  if defined(LILITH_HAS_STB_IMAGE_WRITE)
+      ok = stbi_write_png(dst_str.c_str(), w, h, comp, pixels, w * comp) != 0;
+#  else
+      size_t png_bytes = 0;
+      void* mem = tdefl_write_image_to_png_file_in_memory(pixels, w, h, comp, &png_bytes);
+      if (mem && png_bytes > 0) {
+        std::ofstream ofs(dst_str, std::ios::binary);
+        ofs.write(static_cast<const char*>(mem), static_cast<std::streamsize>(png_bytes));
+        ok = ofs.good();
+        MZ_FREE(mem);
+      }
+#  endif
+    } else {
+#  if defined(LILITH_HAS_STB_IMAGE_WRITE)
+      if (dst_ext == ".jpg" || dst_ext == ".jpeg") {
+        // Strip alpha for JPEG if 4-channel RGBA
+        if (comp == 4) {
+          std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U);
+          for (size_t i = 0, n = static_cast<size_t>(w) * static_cast<size_t>(h); i < n; ++i) {
+            rgb[i * 3 + 0] = pixels[i * 4 + 0];
+            rgb[i * 3 + 1] = pixels[i * 4 + 1];
+            rgb[i * 3 + 2] = pixels[i * 4 + 2];
+          }
+          ok = stbi_write_jpg(dst_str.c_str(), w, h, 3, rgb.data(), 92) != 0;
+        } else {
+          ok = stbi_write_jpg(dst_str.c_str(), w, h, comp, pixels, 92) != 0;
+        }
+      } else if (dst_ext == ".bmp") {
+        ok = stbi_write_bmp(dst_str.c_str(), w, h, comp, pixels) != 0;
+      } else if (dst_ext == ".tga") {
+        ok = stbi_write_tga(dst_str.c_str(), w, h, comp, pixels) != 0;
+      }
+#  endif
+    }
+    stbi_image_free(pixels);
+    if (ok) {
+      ::chmod(dst_str.c_str(), 0644);
+      std::ostringstream os;
+      os << "Converted Image (" << w << "x" << h << ", " << comp << "ch): " << src_path << " -> " << dst_str;
+      return {true, static_cast<double>(w * h), "image_convert", os.str(), "", ""};
+    }
+#endif
+  }
+
+  // 2. Native WAV <-> raw 16-bit PCM Audio Conversion via dr_wav
+#if defined(LILITH_HAS_DR_WAV)
+  if ((src_ext == ".wav" && (dst_ext == ".pcm" || dst_ext == ".raw")) ||
+      ((src_ext == ".pcm" || src_ext == ".raw") && dst_ext == ".wav")) {
+    if (src_ext == ".wav") {
+      drwav wav;
+      if (drwav_init_file(&wav, src_path.c_str(), nullptr)) {
+        std::vector<drwav_int16> pcm(wav.totalPCMFrameCount * wav.channels);
+        const drwav_uint64 read_frames = drwav_read_pcm_frames_s16(&wav, wav.totalPCMFrameCount, pcm.data());
+        drwav_uninit(&wav);
+        std::ofstream ofs(dst_str, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(read_frames * wav.channels * sizeof(drwav_int16)));
+        if (ofs.good()) {
+          ::chmod(dst_str.c_str(), 0644);
+          return {true, static_cast<double>(read_frames), "audio_convert",
+                  "Converted WAV -> PCM (" + std::to_string(wav.sampleRate) + "Hz): " + dst_str, "", ""};
+        }
+      }
+    } else {
+      std::ifstream ifs(src_path, std::ios::binary);
+      std::vector<char> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      drwav_data_format fmt{};
+      fmt.container = drwav_container_riff;
+      fmt.format = DR_WAVE_FORMAT_PCM;
+      fmt.channels = 1;
+      fmt.sampleRate = 16000;
+      fmt.bitsPerSample = 16;
+      drwav wav;
+      if (!raw.empty() && drwav_init_file_write(&wav, dst_str.c_str(), &fmt, nullptr)) {
+        const drwav_uint64 frames = raw.size() / 2;
+        drwav_write_pcm_frames(&wav, frames, raw.data());
+        drwav_uninit(&wav);
+        ::chmod(dst_str.c_str(), 0644);
+        return {true, static_cast<double>(frames), "audio_convert",
+                "Converted 16kHz Mono PCM -> WAV: " + dst_str, "", ""};
+      }
+    }
+  }
+#endif
+
+  // 3. Native CSV <-> JSON Structured Data Conversion
+  if ((src_ext == ".csv" && dst_ext == ".json") || (src_ext == ".json" && dst_ext == ".csv")) {
+    if (src_ext == ".csv") {
+      std::ifstream ifs(src_path);
+      std::string line;
+      auto split_csv = [](const std::string& row) {
+        std::vector<std::string> cols;
+        std::string cur;
+        bool in_q = false;
+        for (size_t i = 0; i < row.size(); ++i) {
+          char c = row[i];
+          if (c == '"') { in_q = !in_q; continue; }
+          if (c == ',' && !in_q) { cols.push_back(cur); cur.clear(); continue; }
+          if (c != '\r') cur.push_back(c);
+        }
+        cols.push_back(cur);
+        return cols;
+      };
+      if (std::getline(ifs, line)) {
+        const auto headers = split_csv(line);
+        nlohmann::json arr = nlohmann::json::array();
+        while (std::getline(ifs, line)) {
+          if (line.empty()) continue;
+          const auto vals = split_csv(line);
+          nlohmann::json obj = nlohmann::json::object();
+          for (size_t i = 0; i < headers.size(); ++i) {
+            obj[headers[i]] = (i < vals.size()) ? vals[i] : "";
+          }
+          arr.push_back(std::move(obj));
+        }
+        std::ofstream ofs(dst_str);
+        ofs << arr.dump(2) << "\n";
+        if (ofs.good()) {
+          ::chmod(dst_str.c_str(), 0644);
+          return {true, static_cast<double>(arr.size()), "data_convert",
+                  "Converted CSV (" + std::to_string(arr.size()) + " rows) -> JSON: " + dst_str, "", ""};
+        }
+      }
+    } else {
+      try {
+        std::ifstream ifs(src_path);
+        nlohmann::json arr = nlohmann::json::parse(ifs);
+        if (arr.is_array() && !arr.empty() && arr[0].is_object()) {
+          std::vector<std::string> keys;
+          for (auto& [k, _] : arr[0].items()) keys.push_back(k);
+          std::ofstream ofs(dst_str);
+          for (size_t i = 0; i < keys.size(); ++i) ofs << (i ? "," : "") << keys[i];
+          ofs << "\n";
+          for (const auto& row : arr) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+              std::string cell = row.contains(keys[i])
+                  ? (row[keys[i]].is_string() ? row[keys[i]].get<std::string>() : row[keys[i]].dump())
+                  : "";
+              if (cell.find(',') != std::string::npos) cell = "\"" + cell + "\"";
+              ofs << (i ? "," : "") << cell;
+            }
+            ofs << "\n";
+          }
+          if (ofs.good()) {
+            ::chmod(dst_str.c_str(), 0644);
+            return {true, static_cast<double>(arr.size()), "data_convert",
+                    "Converted JSON (" + std::to_string(arr.size()) + " rows) -> CSV: " + dst_str, "", ""};
+          }
+        }
+      } catch (...) {
+      }
+    }
+  }
+
+  return {false, 0.0, "proot_convert_needed", "Format pair requires Proot file_convert.py (" + src_ext + " -> " + dst_ext + ")", "", ""};
 }
 
 std::string MathsEngine::evaluate_sympy_proot(

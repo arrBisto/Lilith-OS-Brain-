@@ -1122,8 +1122,7 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
         addr.sun_family = AF_UNIX;
         std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/lilith_proot_worker.sock");
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-          const char* cmd = "nohup python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &
-";
+          const char* cmd = "nohup python3 /opt/lilith/scripts/proot_maths_daemon.py >/tmp/lilith_maths.log 2>&1 &\n";
           ::send(fd, cmd, std::strlen(cmd), 0);
           stats.workerHealthy = true;
         }

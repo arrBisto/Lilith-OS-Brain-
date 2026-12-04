@@ -235,10 +235,11 @@ class MathsEngine {
       float maxx, float maxy, float maxz) const;
   EvalResult damped_spring_with_svg(double stiffness, double damping, double mass = 1.0) const;
 
-  // App Engineering & Memory budgeters
+  // App Engineering, File Converter & Memory budgeters
   EvalResult estimate_gguf_ram_mb(double params_b, int bits_per_weight, int ctx_len = 4096, int layers = 36) const;
   EvalResult android_dp_to_px(double dp, const std::string& density_bucket = "xxhdpi") const;
   EvalResult parse_cidr_subnet(const std::string& cidr) const;
+  EvalResult convert_file(const std::string& src_path, const std::string& dst_path_or_ext) const;
 
   std::string evaluate_sympy_proot(
       const std::string& sympy_expr,

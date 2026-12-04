@@ -5,20 +5,28 @@ set -euo pipefail
 LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire"
+mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys"
 mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 
-echo "[1/7] Installing Proot Kali QA, Maths, Blender Headless, Socat & Red-Team packages..."
+echo "[1/7] Installing Proot Kali QA, Maths, Offline APK Builder, Media Converters & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \
-  git curl ca-certificates unzip socat nodejs npm python3 python3-pip \
-  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev
+  git curl ca-certificates unzip zip socat nodejs npm python3 python3-pip cmake ninja-build \
+  openjdk-17-jdk-headless aapt2 apksigner zipalign gradle dx ffmpeg pandoc imagemagick \
+  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev || true
 
-pip3 install --no-cache-dir sympy scipy z3-solver gmpy2 capstone
+apt-get install -y --no-install-recommends android-sdk-platform-23 d8 >/dev/null 2>&1 || true
+if [ -d "/usr/lib/android-sdk/platforms" ] && [ -z "$(ls -A "$LILITH_OPT/android_sdk/platforms" 2>/dev/null)" ]; then
+  mkdir -p "$LILITH_OPT/android_sdk/platforms" "$LILITH_OPT/android_sdk/build-tools"
+  ln -sfn /usr/lib/android-sdk/platforms/* "$LILITH_OPT/android_sdk/platforms/" 2>/dev/null || true
+fi
 
-echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image, cacert)..."
+pip3 install --no-cache-dir sympy scipy z3-solver gmpy2 capstone pillow pyyaml
+
+echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image + stb_image_write, cacert)..."
 curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true
 curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image.h" || true
+curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image_write.h" || true
 
 SHERPA_VER="${SHERPA_VER:-v1.10.39}"
 SHERPA_TAR="/tmp/sherpa-onnx-${SHERPA_VER}-linux-aarch64-shared.tar.bz2"

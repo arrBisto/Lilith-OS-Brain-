@@ -35,20 +35,20 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Plugin & Tool Ecosystem (REA & Craft)',
     layer: 'Plugins & Sandbox',
     summary:
-      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths C++ solver/signer/decryption/RE hooks, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, and Proot Kali CLI wrappers for REA and Craft Anything.',
-    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'ctx.maths Crypto & RE Bridge', 'ARM64 .so Bridge', 'ctx.tab Schema Emitter', 'REA & Craft Proot Wrappers'],
-    constraints: ['Never compile Node.js REA or Rust Craft Anything into APK', 'Install exclusively inside Proot Kali Linux', 'Expose fast C++ sign/verify/ARM64/struct/CRC hooks via ctx.maths'],
+      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths solver/signer/decryption/RE/converter hooks, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, Offline APK Builder (Gradle --offline / AAPT2+d8+apksigner), and Proot Kali CLI wrappers for REA and Craft Anything.',
+    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'Offline APK Builder', 'Universal File Converter', 'ARM64 .so Bridge', 'REA & Craft Proot Wrappers'],
+    constraints: ['Never compile Node.js REA, Gradle, or Rust Craft into APK', 'Install heavy SDKs exclusively inside Proot Kali Linux', 'Expose fast C++ sign/verify/ARM64/struct/CRC/convert hooks via ctx.maths'],
     targetSection: 'plugins',
   },
   {
     id: 'maths',
     index: '04',
-    title: 'Maths, Crypto & RE Analysis Engine',
+    title: 'Maths, Crypto, RE & Converter Engine',
     layer: 'Memory & Knowledge',
     summary:
-      'mmap Symbol Grimoire, ExprTK + Brent/Eigen solvers, BigUInt CRT/Pollard-Rho, Ed25519/X25519/OpenSSL PEM Key Signer & Sealed-Box/Keystore Decryption, ELF64/PE VA<->FO & 16KB align, native ARM64 + Capstone disassembly, Struct/Fixed-Point layout, CRC/LCG matcher, IPv6/VLSM/Timing/ReDoS analyzers, and <15ms warm Proot SymPy/Z3/gmpy2/Capstone daemon.',
-    components: ['Ed25519 / PEM Signer & Key Decryptor', 'ELF/PE VA<->FO & ARM64/Capstone', 'Struct, Fixed-Point & CRC/LCG Solvers', 'IPv6/VLSM, Jitter & ReDoS Audit', 'Warm SymPy/Z3/gmpy2/Capstone Daemon'],
-    constraints: ['Wipe private key buffers via sodium_memzero / OPENSSL_cleanse', 'Keep SymPy/SciPy/Z3/gmpy2/Capstone warm on /tmp/lilith_maths_daemon.sock', 'Verify ELF 16KB align, structs, CRCs & signatures in <1ms'],
+      'mmap Symbol Grimoire, ExprTK + Brent/Eigen solvers, BigUInt CRT/Pollard-Rho, Ed25519/X25519/OpenSSL PEM Key Signer & Sealed-Box/Keystore Decryption, ELF64/PE VA<->FO & 16KB align, native ARM64 + Capstone disassembly, Struct/Fixed-Point/CRC/LCG/VLSM/ReDoS tools, native <20ms File Converter (stb_image/miniz/dr_wav/CSV-JSON + Proot Pillow/ffmpeg/pandoc/Blender), and <15ms warm Proot SymPy/Z3/gmpy2/Capstone daemon.',
+    components: ['Ed25519 / PEM Signer & Key Decryptor', 'ELF/PE VA<->FO & ARM64/Capstone', 'Struct, Fixed-Point & CRC/LCG Solvers', 'Native + Proot File Converter', 'Warm SymPy/Z3/gmpy2/Capstone Daemon'],
+    constraints: ['Wipe private key buffers via sodium_memzero / OPENSSL_cleanse', 'Route image/WAV/CSV conversions natively in <20ms before Proot fallback', 'Verify ELF 16KB align, structs, CRCs & signatures in <1ms'],
     targetSection: 'labs',
   },
   {
