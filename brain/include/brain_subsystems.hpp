@@ -197,9 +197,20 @@ class MathsEngine {
   std::string kinematics_projectile(double speed_mps, double angle_deg, double g = 9.80665) const;
   EvalResult convert_units(double val, const std::string& from_unit, const std::string& to_unit) const;
 
-  // Reverse Engineering (REA) binary, ARM64, entropy & cipher/crypto toolkit
+  // Reverse Engineering (REA), Key Signing/Decryption, Crypto & Kali Defensive Analysis Toolkit
   EvalResult inspect_binary_value(uint64_t val) const;
   EvalResult decode_arm64_offset(uint64_t pc, int64_t imm, bool is_adrp) const;
+  EvalResult decode_arm64_instruction(uint32_t insn, uint64_t pc = 0) const;
+  EvalResult encode_arm64_branch(uint64_t pc, uint64_t target, bool link = false) const;
+  EvalResult analyze_elf_pe_file(const std::string& file_path, uint64_t query_addr = 0, uint64_t aslr_base = 0) const;
+  EvalResult analyze_struct_layout(const std::string& fields_spec, bool packed = false) const;
+  EvalResult convert_fixed_point_ieee754(const std::string& value_str, const std::string& fmt = "f16") const;
+  EvalResult crc_match_and_compute(const std::string& hex_or_ascii, const std::string& target_crc_hex = "") const;
+  EvalResult inspect_lcg_sequence(const std::vector<uint64_t>& samples, uint64_t modulus = 0) const;
+  EvalResult split_network_subnets(const std::string& spec) const;
+  EvalResult analyze_timing_jitter(const std::vector<double>& iat_ms) const;
+  EvalResult check_redos_complexity(const std::string& pattern) const;
+
   double shannon_entropy(const std::vector<uint8_t>& bytes) const;
   std::string identify_crypto_magic(uint32_t magic) const;
   EvalResult scan_blob_entropy(const std::string& file_path, size_t window_size = 256) const;
@@ -207,6 +218,13 @@ class MathsEngine {
   EvalResult identify_and_verify_hash(const std::string& hash_or_jwt, const std::string& candidate = "") const;
   EvalResult encrypt_xchacha20_argon2(const std::string& plaintext, const std::string& passphrase) const;
   EvalResult decrypt_xchacha20_argon2(const std::string& b64_blob, const std::string& passphrase) const;
+
+  // Asymmetric Key Signer, Signature Verifier & Key/Envelope Decryption (Ed25519 / X25519 / OpenSSL PEM)
+  EvalResult generate_ed25519_keypair(const std::string& wrap_passphrase = "") const;
+  EvalResult sign_payload(const std::string& message, const std::string& key_or_wrapped_or_pem, const std::string& passphrase = "") const;
+  EvalResult verify_signature(const std::string& message, const std::string& sig_b64_or_hex, const std::string& pub_key_or_pem) const;
+  EvalResult seal_for_public_key(const std::string& plaintext, const std::string& recipient_pub_b64) const;
+  EvalResult decrypt_with_private_key(const std::string& b64_sealed_or_wrapped_key, const std::string& key_or_passphrase, const std::string& pub_b64_opt = "") const;
 
   // Games & Game Physics solvers (GLM + tinygltf)
   EvalResult inspect_gltf_budget(const std::string& gltf_or_glb_path) const;

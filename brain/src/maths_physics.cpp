@@ -17,8 +17,13 @@
 #include <re2/re2.h>
 #include <sodium.h>
 #if defined(LILITH_HAS_OPENSSL)
+#  include <openssl/bio.h>
+#  include <openssl/crypto.h>
+#  include <openssl/err.h>
 #  include <openssl/evp.h>
 #  include <openssl/hmac.h>
+#  include <openssl/pem.h>
+#  include <openssl/x509.h>
 #endif
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -174,7 +179,7 @@ std::string fmt_num(double v) {
 // Ultra-fast zero-allocation character guard: keeps normal voice chat at 0.00ms maths/crypto overhead
 bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
   for (unsigned char ch : prompt) {
-    if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '/' || ch == '^' || ch == '=') {
+    if ((ch >= '0' && ch <= '9') || ch == '+' || ch == '*' || ch == '/' || ch == '^' || ch == '=' || ch == ':') {
       return true;
     }
   }
@@ -188,7 +193,18 @@ bool needs_math_or_domain_scan(const std::string& prompt) noexcept {
          prompt.find("hash") != std::string::npos || prompt.find("jwt") != std::string::npos ||
          prompt.find("entropy") != std::string::npos || prompt.find("factor") != std::string::npos ||
          prompt.find("sympy") != std::string::npos || prompt.find("z3") != std::string::npos ||
-         prompt.find("differentiate") != std::string::npos || prompt.find("integrate") != std::string::npos;
+         prompt.find("differentiate") != std::string::npos || prompt.find("integrate") != std::string::npos ||
+         prompt.find("sign") != std::string::npos || prompt.find("verify") != std::string::npos ||
+         prompt.find("keygen") != std::string::npos || prompt.find("ed25519") != std::string::npos ||
+         prompt.find("x25519") != std::string::npos || prompt.find("seal") != std::string::npos ||
+         prompt.find("elf") != std::string::npos || prompt.find("arm64") != std::string::npos ||
+         prompt.find("adrp") != std::string::npos || prompt.find("struct") != std::string::npos ||
+         prompt.find("sizeof") != std::string::npos || prompt.find("crc") != std::string::npos ||
+         prompt.find("lcg") != std::string::npos || prompt.find("redos") != std::string::npos ||
+         prompt.find("jitter") != std::string::npos || prompt.find("vlsm") != std::string::npos ||
+         prompt.find("ipv6") != std::string::npos || prompt.find("disasm") != std::string::npos ||
+         prompt.find("capstone") != std::string::npos || prompt.find("f16") != std::string::npos ||
+         prompt.find("q15") != std::string::npos || prompt.find("q31") != std::string::npos;
 }
 
 // Compact arbitrary-precision unsigned BigInt (base-2^32 limbs) for exact RSA/CRT/modpow math
@@ -1391,6 +1407,840 @@ EvalResult MathsEngine::scan_blob_entropy(const std::string& file_path, size_t w
   return {true, max_h, "bits/byte", os.str(), "", ""};
 }
 
+// ---------------------------------------------------------------------------
+// Asymmetric Key Signer, Signature Verifier & Key/Envelope Decryption
+// ---------------------------------------------------------------------------
+EvalResult MathsEngine::generate_ed25519_keypair(const std::string& wrap_passphrase) const {
+  if (sodium_init() < 0) return {};
+  uint8_t pk[crypto_sign_PUBLICKEYBYTES]{};
+  uint8_t sk[crypto_sign_SECRETKEYBYTES]{};
+  uint8_t x25519_pk[crypto_scalarmult_curve25519_BYTES]{};
+  crypto_sign_keypair(pk, sk);
+  (void)crypto_sign_ed25519_pk_to_curve25519(x25519_pk, pk);
+
+  const std::string pk_b64 = base64_encode(std::string(reinterpret_cast<const char*>(pk), sizeof(pk)));
+  const std::string xpk_b64 = base64_encode(std::string(reinterpret_cast<const char*>(x25519_pk), sizeof(x25519_pk)));
+  const std::string sk_raw(reinterpret_cast<const char*>(sk), sizeof(sk));
+  sodium_memzero(sk, sizeof(sk));
+
+  std::string sk_field;
+  std::string sk_label;
+  if (!wrap_passphrase.empty()) {
+    std::vector<uint8_t> salt(crypto_pwhash_SALTBYTES);
+    std::vector<uint8_t> nonce(crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+    randombytes_buf(salt.data(), salt.size());
+    randombytes_buf(nonce.data(), nonce.size());
+    uint8_t wrap_key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES]{};
+    const int krc = crypto_pwhash(
+        wrap_key, sizeof(wrap_key), wrap_passphrase.data(), wrap_passphrase.size(), salt.data(),
+        crypto_pwhash_OPSLIMIT_INTERACTIVE, crypto_pwhash_MEMLIMIT_INTERACTIVE, crypto_pwhash_ALG_ARGON2ID13);
+    if (krc == 0) {
+      std::vector<uint8_t> ct(sk_raw.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+      unsigned long long ct_len = 0;
+      crypto_aead_xchacha20poly1305_ietf_encrypt(
+          ct.data(), &ct_len, reinterpret_cast<const unsigned char*>(sk_raw.data()), sk_raw.size(),
+          nullptr, 0, nullptr, nonce.data(), wrap_key);
+      std::string packed;
+      packed.append(reinterpret_cast<const char*>(salt.data()), salt.size());
+      packed.append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
+      packed.append(reinterpret_cast<const char*>(ct.data()), static_cast<size_t>(ct_len));
+      sk_field = "LILITHKEY:" + base64_encode(packed);
+      sk_label = "wrapped_sk";
+    }
+    sodium_memzero(wrap_key, sizeof(wrap_key));
+  }
+  if (sk_field.empty()) {
+    sk_field = base64_encode(sk_raw);
+    sk_label = "sk_b64";
+  }
+
+  std::ostringstream os;
+  os << "Ed25519 Keypair Generated | pk_b64=" << pk_b64
+     << " | x25519_pk_b64=" << xpk_b64
+     << " | " << sk_label << "=" << sk_field;
+  return {true, 256.0, "ed25519", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::sign_payload(
+    const std::string& message,
+    const std::string& key_or_wrapped_or_pem,
+    const std::string& passphrase) const {
+  if (sodium_init() < 0 || message.empty() || key_or_wrapped_or_pem.empty()) return {};
+
+  // 1. HMAC-SHA256 when prefixed with "hmac:"
+  if (key_or_wrapped_or_pem.rfind("hmac:", 0) == 0) {
+    const std::string secret = key_or_wrapped_or_pem.substr(5);
+#if defined(LILITH_HAS_OPENSSL)
+    unsigned char mac[EVP_MAX_MD_SIZE]{};
+    unsigned int mac_len = 0;
+    HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()),
+         reinterpret_cast<const unsigned char*>(message.data()), message.size(), mac, &mac_len);
+    const std::string hex = to_hex_lower(mac, mac_len);
+    const std::string b64 = base64_encode(std::string(reinterpret_cast<const char*>(mac), mac_len));
+    sodium_memzero(mac, sizeof(mac));
+    return {true, static_cast<double>(mac_len * 8), "hmac-sha256",
+            "Signed (HMAC-SHA256, " + std::to_string(message.size()) + " B) | sig_b64=" + b64 + " | sig_hex=" + hex,
+            "", ""};
+#else
+    return {};
+#endif
+  }
+
+  // 2. OpenSSL PEM Private Key (RSA / ECDSA / Ed25519)
+  if (key_or_wrapped_or_pem.find("-----BEGIN") != std::string::npos) {
+#if defined(LILITH_HAS_OPENSSL)
+    BIO* bio = BIO_new_mem_buf(key_or_wrapped_or_pem.data(), static_cast<int>(key_or_wrapped_or_pem.size()));
+    if (!bio) return {};
+    EVP_PKEY* pkey = PEM_read_bio_PrivateKey(
+        bio, nullptr, nullptr, passphrase.empty() ? nullptr : const_cast<char*>(passphrase.c_str()));
+    BIO_free(bio);
+    if (!pkey) return {false, 0.0, "pem_sign", "Failed to read PEM private key (check key format/passphrase)", "", ""};
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    size_t sig_len = 0;
+    std::string sig_b64;
+    if (ctx) {
+      const int pkey_id = EVP_PKEY_base_id(pkey);
+      const EVP_MD* md = (pkey_id == EVP_PKEY_ED25519 || pkey_id == EVP_PKEY_ED448) ? nullptr : EVP_sha256();
+      if (EVP_DigestSignInit(ctx, nullptr, md, nullptr, pkey) == 1 &&
+          EVP_DigestSign(ctx, nullptr, &sig_len, reinterpret_cast<const unsigned char*>(message.data()), message.size()) == 1) {
+        std::vector<uint8_t> sig(sig_len);
+        if (EVP_DigestSign(ctx, sig.data(), &sig_len, reinterpret_cast<const unsigned char*>(message.data()), message.size()) == 1) {
+          sig_b64 = base64_encode(std::string(reinterpret_cast<const char*>(sig.data()), sig_len));
+        }
+      }
+      EVP_MD_CTX_free(ctx);
+    }
+    const int bits = EVP_PKEY_bits(pkey);
+    EVP_PKEY_free(pkey);
+    if (sig_b64.empty()) return {false, 0.0, "pem_sign", "OpenSSL EVP_DigestSign failed", "", ""};
+    return {true, static_cast<double>(bits), "pem_sig",
+            "Signed (" + std::to_string(bits) + "-bit PEM key, " + std::to_string(message.size()) + " B) | sig_b64=" + sig_b64,
+            "", ""};
+#else
+    return {false, 0.0, "pem_sign", "OpenSSL unavailable in current build", "", ""};
+#endif
+  }
+
+  // 3. Raw or LILITHKEY-wrapped Ed25519 secret key
+  std::string sk_bytes;
+  if (key_or_wrapped_or_pem.rfind("LILITHKEY:", 0) == 0) {
+    if (passphrase.empty()) return {false, 0.0, "ed25519", "Passphrase required for LILITHKEY-wrapped signing key", "", ""};
+    const auto dec = decrypt_xchacha20_argon2(key_or_wrapped_or_pem.substr(10), passphrase);
+    if (!dec.ok) return {false, 0.0, "ed25519", "Wrapped key decryption failed", "", ""};
+    const size_t pos = dec.latexOrSummary.find(": ");
+    if (pos != std::string::npos) sk_bytes = dec.latexOrSummary.substr(pos + 2);
+  } else if (!base64_decode_any(key_or_wrapped_or_pem, sk_bytes)) {
+    hex_decode(key_or_wrapped_or_pem, sk_bytes);
+  }
+
+  if (sk_bytes.size() == crypto_sign_SEEDBYTES) {
+    uint8_t pk[crypto_sign_PUBLICKEYBYTES]{};
+    uint8_t sk[crypto_sign_SECRETKEYBYTES]{};
+    crypto_sign_seed_keypair(pk, sk, reinterpret_cast<const unsigned char*>(sk_bytes.data()));
+    sk_bytes.assign(reinterpret_cast<const char*>(sk), sizeof(sk));
+    sodium_memzero(sk, sizeof(sk));
+  }
+  if (sk_bytes.size() != crypto_sign_SECRETKEYBYTES) {
+    if (!sk_bytes.empty()) sodium_memzero(sk_bytes.data(), sk_bytes.size());
+    return {false, 0.0, "ed25519", "Invalid Ed25519 secret key length (expected 64-byte sk or 32-byte seed)", "", ""};
+  }
+
+  uint8_t sig[crypto_sign_BYTES]{};
+  unsigned long long sig_len = 0;
+  crypto_sign_detached(sig, &sig_len,
+                       reinterpret_cast<const unsigned char*>(message.data()), message.size(),
+                       reinterpret_cast<const unsigned char*>(sk_bytes.data()));
+  sodium_memzero(sk_bytes.data(), sk_bytes.size());
+
+  const std::string sig_b64 = base64_encode(std::string(reinterpret_cast<const char*>(sig), static_cast<size_t>(sig_len)));
+  const std::string sig_hex = to_hex_lower(sig, static_cast<size_t>(sig_len));
+  return {true, static_cast<double>(sig_len * 8), "ed25519",
+          "Signed (Ed25519, " + std::to_string(message.size()) + " B) | sig_b64=" + sig_b64 + " | sig_hex=" + sig_hex,
+          "", ""};
+}
+
+EvalResult MathsEngine::verify_signature(
+    const std::string& message,
+    const std::string& sig_b64_or_hex,
+    const std::string& pub_key_or_pem) const {
+  if (sodium_init() < 0 || message.empty() || sig_b64_or_hex.empty() || pub_key_or_pem.empty()) return {};
+
+  std::string sig_bytes;
+  if (!hex_decode(sig_b64_or_hex, sig_bytes) && !base64_decode_any(sig_b64_or_hex, sig_bytes)) {
+    return {false, 0.0, "verify", "Signature must be valid Base64 or Hex", "", ""};
+  }
+
+  if (pub_key_or_pem.rfind("hmac:", 0) == 0) {
+#if defined(LILITH_HAS_OPENSSL)
+    const std::string secret = pub_key_or_pem.substr(5);
+    unsigned char mac[EVP_MAX_MD_SIZE]{};
+    unsigned int mac_len = 0;
+    HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()),
+         reinterpret_cast<const unsigned char*>(message.data()), message.size(), mac, &mac_len);
+    const bool ok = (sig_bytes.size() == mac_len) &&
+                    (sodium_memcmp(sig_bytes.data(), mac, mac_len) == 0);
+    sodium_memzero(mac, sizeof(mac));
+    return {true, ok ? 1.0 : 0.0, "verify", ok ? "HMAC-SHA256 VALID (Match)" : "HMAC-SHA256 INVALID", "", ""};
+#else
+    return {};
+#endif
+  }
+
+  if (pub_key_or_pem.find("-----BEGIN") != std::string::npos) {
+#if defined(LILITH_HAS_OPENSSL)
+    BIO* bio = BIO_new_mem_buf(pub_key_or_pem.data(), static_cast<int>(pub_key_or_pem.size()));
+    if (!bio) return {};
+    EVP_PKEY* pkey = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    if (!pkey) return {false, 0.0, "verify", "Failed to parse PEM public key", "", ""};
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    int rc = 0;
+    if (ctx) {
+      const int pkey_id = EVP_PKEY_base_id(pkey);
+      const EVP_MD* md = (pkey_id == EVP_PKEY_ED25519 || pkey_id == EVP_PKEY_ED448) ? nullptr : EVP_sha256();
+      if (EVP_DigestVerifyInit(ctx, nullptr, md, nullptr, pkey) == 1) {
+        rc = EVP_DigestVerify(ctx, reinterpret_cast<const unsigned char*>(sig_bytes.data()), sig_bytes.size(),
+                              reinterpret_cast<const unsigned char*>(message.data()), message.size());
+      }
+      EVP_MD_CTX_free(ctx);
+    }
+    EVP_PKEY_free(pkey);
+    const bool ok = (rc == 1);
+    return {true, ok ? 1.0 : 0.0, "verify", ok ? "PEM Signature VALID" : "PEM Signature INVALID", "", ""};
+#else
+    return {};
+#endif
+  }
+
+  std::string pk_bytes;
+  if (!hex_decode(pub_key_or_pem, pk_bytes) && !base64_decode_any(pub_key_or_pem, pk_bytes)) {
+    return {false, 0.0, "verify", "Public key must be Base64, Hex, or PEM", "", ""};
+  }
+  if (pk_bytes.size() != crypto_sign_PUBLICKEYBYTES || sig_bytes.size() != crypto_sign_BYTES) {
+    return {false, 0.0, "verify", "Invalid Ed25519 key (32 B) or signature (64 B) size", "", ""};
+  }
+  const int rc = crypto_sign_verify_detached(
+      reinterpret_cast<const unsigned char*>(sig_bytes.data()),
+      reinterpret_cast<const unsigned char*>(message.data()),
+      message.size(),
+      reinterpret_cast<const unsigned char*>(pk_bytes.data()));
+  const bool ok = (rc == 0);
+  return {true, ok ? 1.0 : 0.0, "verify", ok ? "Ed25519 Signature VALID" : "Ed25519 Signature INVALID", "", ""};
+}
+
+EvalResult MathsEngine::seal_for_public_key(const std::string& plaintext, const std::string& recipient_pub_b64) const {
+  if (sodium_init() < 0 || plaintext.empty() || recipient_pub_b64.empty()) return {};
+  std::string pk_bytes;
+  if (!hex_decode(recipient_pub_b64, pk_bytes) && !base64_decode_any(recipient_pub_b64, pk_bytes)) return {};
+  if (pk_bytes.size() != crypto_box_PUBLICKEYBYTES) return {};
+
+  // Accept either Curve25519 X25519 pk directly or try converting if explicitly marked Ed25519 via prefix
+  uint8_t seal_pk[crypto_box_PUBLICKEYBYTES]{};
+  std::memcpy(seal_pk, pk_bytes.data(), crypto_box_PUBLICKEYBYTES);
+
+  std::vector<uint8_t> sealed(plaintext.size() + crypto_box_SEALBYTES);
+  if (crypto_box_seal(sealed.data(), reinterpret_cast<const unsigned char*>(plaintext.data()),
+                      plaintext.size(), seal_pk) != 0) {
+    return {};
+  }
+  const std::string out_b64 = base64_encode(std::string(reinterpret_cast<const char*>(sealed.data()), sealed.size()));
+  return {true, static_cast<double>(sealed.size()), "sealed_box", "X25519 Sealed-Box: " + out_b64, "", ""};
+}
+
+EvalResult MathsEngine::decrypt_with_private_key(
+    const std::string& b64_sealed_or_wrapped_key,
+    const std::string& key_or_passphrase,
+    const std::string& pub_b64_opt) const {
+  if (sodium_init() < 0 || b64_sealed_or_wrapped_key.empty() || key_or_passphrase.empty()) return {};
+
+  // Mode 1: Decrypt an encrypted PEM private key -> extract algorithm, bit strength, and SHA-256 SPKI fingerprint
+  if (b64_sealed_or_wrapped_key.find("-----BEGIN") != std::string::npos) {
+#if defined(LILITH_HAS_OPENSSL)
+    BIO* bio = BIO_new_mem_buf(b64_sealed_or_wrapped_key.data(), static_cast<int>(b64_sealed_or_wrapped_key.size()));
+    if (!bio) return {};
+    EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, const_cast<char*>(key_or_passphrase.c_str()));
+    BIO_free(bio);
+    if (!pkey) return {false, 0.0, "key_decrypt", "PEM private key decryption failed (bad passphrase or format)", "", ""};
+    const int bits = EVP_PKEY_bits(pkey);
+    unsigned char spki_digest[32]{};
+    unsigned int spki_dlen = 0;
+    int der_len = i2d_PUBKEY(pkey, nullptr);
+    if (der_len > 0) {
+      std::vector<unsigned char> der(static_cast<size_t>(der_len));
+      unsigned char* p = der.data();
+      i2d_PUBKEY(pkey, &p);
+      EVP_Digest(der.data(), der.size(), spki_digest, &spki_dlen, EVP_sha256(), nullptr);
+    }
+    // Export unencrypted PKCS8 PEM into temporary memory BIO if user explicitly unwraps keystore
+    BIO* out_bio = BIO_new(BIO_s_mem());
+    std::string unencrypted_pem;
+    if (out_bio && PEM_write_bio_PrivateKey(out_bio, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1) {
+      BUF_MEM* bptr = nullptr;
+      BIO_get_mem_ptr(out_bio, &bptr);
+      if (bptr && bptr->data && bptr->length > 0) {
+        unencrypted_pem.assign(bptr->data, bptr->length);
+      }
+    }
+    if (out_bio) BIO_free(out_bio);
+    EVP_PKEY_free(pkey);
+    const std::string fp_hex = to_hex_lower(spki_digest, spki_dlen);
+    std::ostringstream os;
+    os << "Decrypted PEM Private Key (" << bits << "-bit, SPKI SHA-256=" << fp_hex << ")\n" << unencrypted_pem;
+    if (!unencrypted_pem.empty()) OPENSSL_cleanse(unencrypted_pem.data(), unencrypted_pem.size());
+    return {true, static_cast<double>(bits), "pem_key", os.str(), "", ""};
+#else
+    return {false, 0.0, "key_decrypt", "OpenSSL unavailable for PEM key decryption", "", ""};
+#endif
+  }
+
+  // Mode 2: Decrypt LILITHKEY: Argon2id + XChaCha20-Poly1305 wrapped key blob
+  if (b64_sealed_or_wrapped_key.rfind("LILITHKEY:", 0) == 0) {
+    const auto res = decrypt_xchacha20_argon2(b64_sealed_or_wrapped_key.substr(10), key_or_passphrase);
+    if (!res.ok) return {false, 0.0, "key_decrypt", "Wrapped key unwrap failed (wrong passphrase)", "", ""};
+    const size_t pos = res.latexOrSummary.find(": ");
+    const std::string raw_sk = (pos != std::string::npos) ? res.latexOrSummary.substr(pos + 2) : res.latexOrSummary;
+    const std::string raw_b64 = base64_encode(raw_sk);
+    return {true, static_cast<double>(raw_sk.size() * 8), "unwrapped_key",
+            "Decrypted Key (" + std::to_string(raw_sk.size()) + " B) | key_b64=" + raw_b64, "", ""};
+  }
+
+  // Mode 3: Decrypt X25519 / Ed25519 Sealed Box (crypto_box_seal_open)
+  std::string cipher_bytes, sk_bytes;
+  if (!base64_decode_any(b64_sealed_or_wrapped_key, cipher_bytes) || cipher_bytes.size() < crypto_box_SEALBYTES) {
+    return {false, 0.0, "seal_open", "Invalid sealed-box ciphertext", "", ""};
+  }
+  if (!hex_decode(key_or_passphrase, sk_bytes) && !base64_decode_any(key_or_passphrase, sk_bytes)) {
+    return {false, 0.0, "seal_open", "Invalid X25519/Ed25519 private key encoding", "", ""};
+  }
+
+  uint8_t x_pk[crypto_box_PUBLICKEYBYTES]{};
+  uint8_t x_sk[crypto_box_SECRETKEYBYTES]{};
+  if (sk_bytes.size() == crypto_sign_SECRETKEYBYTES) {
+    (void)crypto_sign_ed25519_sk_to_curve25519(x_sk, reinterpret_cast<const unsigned char*>(sk_bytes.data()));
+    crypto_scalarmult_base(x_pk, x_sk);
+  } else if (sk_bytes.size() == crypto_box_SECRETKEYBYTES) {
+    std::memcpy(x_sk, sk_bytes.data(), crypto_box_SECRETKEYBYTES);
+    if (!pub_b64_opt.empty()) {
+      std::string pk_dec;
+      if ((hex_decode(pub_b64_opt, pk_dec) || base64_decode_any(pub_b64_opt, pk_dec)) &&
+          pk_dec.size() == crypto_box_PUBLICKEYBYTES) {
+        std::memcpy(x_pk, pk_dec.data(), crypto_box_PUBLICKEYBYTES);
+      } else {
+        crypto_scalarmult_base(x_pk, x_sk);
+      }
+    } else {
+      crypto_scalarmult_base(x_pk, x_sk);
+    }
+  } else {
+    sodium_memzero(sk_bytes.data(), sk_bytes.size());
+    return {false, 0.0, "seal_open", "Expected 32-byte X25519 sk or 64-byte Ed25519 sk", "", ""};
+  }
+  sodium_memzero(sk_bytes.data(), sk_bytes.size());
+
+  std::string pt(cipher_bytes.size() - crypto_box_SEALBYTES, '\0');
+  const int rc = crypto_box_seal_open(
+      reinterpret_cast<unsigned char*>(pt.data()),
+      reinterpret_cast<const unsigned char*>(cipher_bytes.data()),
+      cipher_bytes.size(), x_pk, x_sk);
+  sodium_memzero(x_sk, sizeof(x_sk));
+  if (rc != 0) return {false, 0.0, "seal_open", "Sealed-box decryption failed (key mismatch or tampered data)", "", ""};
+  return {true, static_cast<double>(pt.size()), "plaintext", "Decrypted Sealed-Box: " + pt, "", ""};
+}
+
+// ---------------------------------------------------------------------------
+// Reverse Engineering & Kali Defensive Analysis Modules (REA / Craft / Net)
+// ---------------------------------------------------------------------------
+EvalResult MathsEngine::decode_arm64_instruction(uint32_t insn, uint64_t pc) const {
+  std::ostringstream os;
+  os << "ARM64 0x" << std::hex << std::setw(8) << std::setfill('0') << insn << std::dec << ": ";
+
+  auto sign_ext = [](uint32_t v, int bits) -> int64_t {
+    const uint32_t mask = 1U << (bits - 1);
+    return static_cast<int64_t>((v ^ mask) - mask);
+  };
+
+  if (insn == 0xD503201FU) {
+    os << "NOP";
+    return {true, 0.0, "arm64", os.str(), "", ""};
+  }
+  if ((insn & 0xFFFFFC1FU) == 0xD65F0000U) {
+    const uint32_t rn = (insn >> 5) & 0x1FU;
+    os << "RET X" << rn << (rn == 30 ? " (LR)" : "");
+    return {true, static_cast<double>(rn), "arm64", os.str(), "", ""};
+  }
+  if ((insn & 0xFFE0001FU) == 0xD4000001U) {
+    const uint32_t imm16 = (insn >> 5) & 0xFFFFU;
+    os << "SVC #0x" << std::hex << imm16 << std::dec;
+    return {true, static_cast<double>(imm16), "arm64", os.str(), "", ""};
+  }
+  // B / BL unconditional branch: op[31], 00101[30:26], imm26[25:0]
+  if ((insn & 0x7C000000U) == 0x14000000U) {
+    const bool is_bl = (insn >> 31) != 0;
+    const int64_t off = sign_ext(insn & 0x03FFFFFFU, 26) * 4LL;
+    const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + off);
+    os << (is_bl ? "BL" : "B") << " rel=" << (off >= 0 ? "+" : "") << off
+       << " (target=0x" << std::hex << target << std::dec << ")";
+    return {true, static_cast<double>(target), "arm64", os.str(), "", ""};
+  }
+  // ADR / ADRP: op[31], immlo[30:29], 10000[28:24], immhi[23:5], Rd[4:0]
+  if ((insn & 0x1F000000U) == 0x10000000U) {
+    const bool is_adrp = (insn >> 31) != 0;
+    const uint32_t rd = insn & 0x1FU;
+    const uint32_t imm21 = (((insn >> 5) & 0x7FFFFU) << 2) | ((insn >> 29) & 0x3U);
+    const int64_t simm = sign_ext(imm21, 21);
+    const uint64_t base = is_adrp ? (pc & ~4095ULL) : pc;
+    const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(base) + (is_adrp ? simm * 4096LL : simm));
+    os << (is_adrp ? "ADRP" : "ADR") << " X" << rd << ", page_target=0x" << std::hex << target << std::dec;
+    return {true, static_cast<double>(target), "arm64", os.str(), "", ""};
+  }
+  // B.cond: 01010100[31:24], imm19[23:5], 0[4], cond[3:0]
+  if ((insn & 0xFF000010U) == 0x54000000U) {
+    static constexpr const char* kCond[16] = {
+        "EQ", "NE", "CS", "CC", "MI", "PL", "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE", "AL", "NV"};
+    const uint32_t cond = insn & 0xFU;
+    const int64_t off = sign_ext((insn >> 5) & 0x7FFFFU, 19) * 4LL;
+    const uint64_t target = static_cast<uint64_t>(static_cast<int64_t>(pc) + off);
+    os << "B." << kCond[cond] << " rel=" << (off >= 0 ? "+" : "") << off
+       << " (target=0x" << std::hex << target << std::dec << ")";
+    return {true, static_cast<double>(target), "arm64", os.str(), "", ""};
+  }
+  // MOVZ / MOVK / MOVN (sf[31], opc[30:29], 100101[28:23], hw[22:21], imm16[20:5], Rd[4:0])
+  if ((insn & 0x1F800000U) == 0x12800000U) {
+    const bool sf = (insn >> 31) != 0;
+    const uint32_t opc = (insn >> 29) & 0x3U;
+    const uint32_t hw = (insn >> 21) & 0x3U;
+    const uint32_t imm16 = (insn >> 5) & 0xFFFFU;
+    const uint32_t rd = insn & 0x1FU;
+    const char* mnem = (opc == 0) ? "MOVN" : (opc == 2 ? "MOVZ" : (opc == 3 ? "MOVK" : "MOV?"));
+    os << mnem << " " << (sf ? "X" : "W") << rd << ", #0x" << std::hex << imm16 << std::dec
+       << ", LSL #" << (hw * 16);
+    return {true, static_cast<double>(imm16), "arm64", os.str(), "", ""};
+  }
+  // ADD / SUB immediate: sf[31], op[30], S[29], 100010[28:23], sh[22], imm12[21:10], Rn[9:5], Rd[4:0]
+  if ((insn & 0x1F800000U) == 0x11000000U) {
+    const bool sf = (insn >> 31) != 0;
+    const bool is_sub = ((insn >> 30) & 1U) != 0;
+    const bool set_flags = ((insn >> 29) & 1U) != 0;
+    const uint32_t imm12 = ((insn >> 10) & 0xFFFU) << (((insn >> 22) & 1U) ? 12 : 0);
+    const uint32_t rn = (insn >> 5) & 0x1FU;
+    const uint32_t rd = insn & 0x1FU;
+    const char reg = sf ? 'X' : 'W';
+    os << (is_sub ? "SUB" : "ADD") << (set_flags ? "S " : " ")
+       << reg << rd << ", " << reg << rn << ", #0x" << std::hex << imm12 << std::dec;
+    return {true, static_cast<double>(imm12), "arm64", os.str(), "", ""};
+  }
+  os << "Unmatched AArch64 opcode class (route multi-insn blobs to Proot Capstone disasm)";
+  return {true, static_cast<double>(insn), "arm64", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::encode_arm64_branch(uint64_t pc, uint64_t target, bool link) const {
+  const int64_t delta = static_cast<int64_t>(target) - static_cast<int64_t>(pc);
+  if ((delta & 3LL) != 0 || delta < -(1LL << 27) || delta >= (1LL << 27)) {
+    return {false, 0.0, "arm64", "ARM64 B/BL target out of +-128MB range or not 4-byte aligned", "", ""};
+  }
+  const uint32_t imm26 = static_cast<uint32_t>(delta >> 2) & 0x03FFFFFFU;
+  const uint32_t insn = (link ? 0x94000000U : 0x14000000U) | imm26;
+  const uint8_t le[4] = {
+      static_cast<uint8_t>(insn & 0xFFU),
+      static_cast<uint8_t>((insn >> 8) & 0xFFU),
+      static_cast<uint8_t>((insn >> 16) & 0xFFU),
+      static_cast<uint8_t>((insn >> 24) & 0xFFU)};
+  std::ostringstream os;
+  os << (link ? "BL" : "B") << " (0x" << std::hex << pc << " -> 0x" << target << ") = 0x"
+     << std::setw(8) << std::setfill('0') << insn << " | LE bytes=" << to_hex_lower(le, 4);
+  return {true, static_cast<double>(insn), "arm64_enc", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::analyze_elf_pe_file(const std::string& file_path, uint64_t query_addr, uint64_t aslr_base) const {
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) return {false, 0.0, "binary_hdr", "Cannot open binary: " + file_path, "", ""};
+  std::vector<uint8_t> hdr(65536, 0);
+  ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+  const size_t sz = static_cast<size_t>(ifs.gcount());
+  if (sz < 64) return {false, 0.0, "binary_hdr", "File too small for ELF/PE header", "", ""};
+
+  auto rd16 = [&](size_t off) -> uint16_t {
+    return static_cast<uint16_t>(hdr[off]) | (static_cast<uint16_t>(hdr[off + 1]) << 8);
+  };
+  auto rd32 = [&](size_t off) -> uint32_t {
+    return static_cast<uint32_t>(hdr[off]) | (static_cast<uint32_t>(hdr[off + 1]) << 8) |
+           (static_cast<uint32_t>(hdr[off + 2]) << 16) | (static_cast<uint32_t>(hdr[off + 3]) << 24);
+  };
+  auto rd64 = [&](size_t off) -> uint64_t {
+    return static_cast<uint64_t>(rd32(off)) | (static_cast<uint64_t>(rd32(off + 4)) << 32);
+  };
+
+  // ELF64 parser
+  if (hdr[0] == 0x7F && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' && hdr[4] == 2) {
+    const uint16_t machine = rd16(18);
+    const uint64_t entry = rd64(24);
+    const uint64_t phoff = rd64(32);
+    const uint16_t phentsize = rd16(54);
+    const uint16_t phnum = rd16(56);
+    bool android_16k_ok = true;
+    uint64_t mapped_fo = 0;
+    bool fo_found = false;
+    int load_segs = 0;
+    for (uint16_t i = 0; i < phnum; ++i) {
+      const size_t off = static_cast<size_t>(phoff) + static_cast<size_t>(i) * phentsize;
+      if (off + 56 > sz) break;
+      const uint32_t p_type = rd32(off);
+      if (p_type == 1U) {  // PT_LOAD
+        ++load_segs;
+        const uint64_t p_offset = rd64(off + 8);
+        const uint64_t p_vaddr = rd64(off + 16);
+        const uint64_t p_filesz = rd64(off + 32);
+        const uint64_t p_memsz = rd64(off + 40);
+        const uint64_t p_align = rd64(off + 48);
+        if (p_align < 0x4000ULL) android_16k_ok = false;
+        const uint64_t rel_va = (aslr_base > 0 && query_addr >= aslr_base) ? (query_addr - aslr_base) : query_addr;
+        if (query_addr > 0 && rel_va >= p_vaddr && rel_va < p_vaddr + std::max(p_filesz, p_memsz)) {
+          mapped_fo = p_offset + (rel_va - p_vaddr);
+          fo_found = true;
+        }
+      }
+    }
+    std::ostringstream os;
+    os << "ELF64 (" << (machine == 0xB7 ? "AArch64" : (machine == 0x3E ? "x86_64" : "machine=" + std::to_string(machine)))
+       << "): entry=0x" << std::hex << entry << std::dec << ", PT_LOAD=" << load_segs
+       << ", Android_16KB_Align=" << (android_16k_ok ? "PASS (>=0x4000)" : "FAIL (<0x4000)");
+    if (fo_found) os << ", VA->FO=0x" << std::hex << mapped_fo << std::dec;
+    return {true, static_cast<double>(entry), "elf64", os.str(), "", ""};
+  }
+
+  // PE32 / PE32+ parser
+  if (hdr[0] == 'M' && hdr[1] == 'Z') {
+    const uint32_t pe_off = rd32(0x3C);
+    if (pe_off + 24 < sz && hdr[pe_off] == 'P' && hdr[pe_off + 1] == 'E') {
+      const uint16_t nsec = rd16(pe_off + 6);
+      const uint16_t opt_sz = rd16(pe_off + 20);
+      const size_t opt = pe_off + 24;
+      const uint16_t magic = rd16(opt);
+      const bool pe64 = (magic == 0x20B);
+      const uint32_t ep_rva = rd32(opt + 16);
+      const uint64_t img_base = pe64 ? rd64(opt + 24) : rd32(opt + 28);
+      uint64_t fo = 0;
+      bool fo_ok = false;
+      const size_t sec_tbl = opt + opt_sz;
+      for (uint16_t s = 0; s < nsec; ++s) {
+        const size_t so = sec_tbl + static_cast<size_t>(s) * 40;
+        if (so + 40 > sz) break;
+        const uint32_t va = rd32(so + 12);
+        const uint32_t rsz = rd32(so + 16);
+        const uint32_t rptr = rd32(so + 20);
+        const uint64_t rva = (query_addr >= img_base) ? (query_addr - img_base) : query_addr;
+        if (query_addr > 0 && rva >= va && rva < va + rsz) {
+          fo = rptr + (rva - va);
+          fo_ok = true;
+        }
+      }
+      std::ostringstream os;
+      os << (pe64 ? "PE32+" : "PE32") << ": image_base=0x" << std::hex << img_base
+         << ", entry_rva=0x" << ep_rva << std::dec << ", sections=" << nsec;
+      if (fo_ok) os << ", VA->FO=0x" << std::hex << fo << std::dec;
+      return {true, static_cast<double>(ep_rva), "pe", os.str(), "", ""};
+    }
+  }
+  return {false, 0.0, "binary_hdr", "Unsupported binary header (expected ELF64 or PE32/PE32+)", "", ""};
+}
+
+EvalResult MathsEngine::analyze_struct_layout(const std::string& fields_spec, bool packed) const {
+  if (fields_spec.empty()) return {};
+  struct FieldInfo { std::string name; size_t sz; size_t align; size_t offset; };
+  std::vector<FieldInfo> fields;
+  std::istringstream iss(fields_spec);
+  std::string token;
+  size_t idx = 0;
+  auto resolve_type = [](const std::string& raw_t) -> std::pair<size_t, size_t> {
+    const std::string t = to_lower_ascii(raw_t);
+    if (t == "u8" || t == "i8" || t == "uint8_t" || t == "int8_t" || t == "char" || t == "bool") return {1, 1};
+    if (t == "u16" || t == "i16" || t == "uint16_t" || t == "int16_t" || t == "short" || t == "f16") return {2, 2};
+    if (t == "u32" || t == "i32" || t == "uint32_t" || t == "int32_t" || t == "int" || t == "float" || t == "f32") return {4, 4};
+    if (t == "u64" || t == "i64" || t == "uint64_t" || t == "int64_t" || t == "double" || t == "f64" || t == "ptr" || t == "void*" || t == "size_t") return {8, 8};
+    if (t == "vec3" || t == "float3") return {12, 4};
+    if (t == "vec4" || t == "quat" || t == "u128" || t == "i128") return {16, 16};
+    return {4, 4};
+  };
+
+  while (std::getline(iss, token, ',')) {
+    std::istringstream fss(token);
+    std::string type_tok, name_tok;
+    fss >> type_tok >> name_tok;
+    if (type_tok.empty()) continue;
+    if (name_tok.empty()) name_tok = "f" + std::to_string(idx);
+    auto [sz, al] = resolve_type(type_tok);
+    size_t count = 1;
+    const size_t lb = name_tok.find('[');
+    const size_t rb = name_tok.find(']');
+    if (lb != std::string::npos && rb != std::string::npos && rb > lb + 1) {
+      count = std::max<size_t>(1, std::strtoull(name_tok.substr(lb + 1, rb - lb - 1).c_str(), nullptr, 10));
+    }
+    fields.push_back({name_tok, sz * count, packed ? 1 : al, 0});
+    ++idx;
+  }
+  if (fields.empty()) return {};
+
+  size_t cur = 0;
+  size_t max_align = 1;
+  size_t sum_raw = 0;
+  for (auto& f : fields) {
+    max_align = std::max(max_align, f.align);
+    cur = (cur + f.align - 1) & ~(f.align - 1);
+    f.offset = cur;
+    cur += f.sz;
+    sum_raw += f.sz;
+  }
+  const size_t total_sz = (cur + max_align - 1) & ~(max_align - 1);
+  const size_t pad_bytes = total_sz - sum_raw;
+
+  std::vector<FieldInfo> sorted = fields;
+  std::sort(sorted.begin(), sorted.end(), [](const FieldInfo& a, const FieldInfo& b) { return a.align > b.align; });
+  size_t opt_cur = 0;
+  for (const auto& f : sorted) {
+    opt_cur = (opt_cur + f.align - 1) & ~(f.align - 1);
+    opt_cur += f.sz;
+  }
+  const size_t opt_sz = (opt_cur + max_align - 1) & ~(max_align - 1);
+
+  std::ostringstream os;
+  os << "Struct sizeof=" << total_sz << " B (align=" << max_align << ", padding=" << pad_bytes
+     << " B, reordered_min=" << opt_sz << " B) | Offsets: ";
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (i > 0) os << ", ";
+    os << fields[i].name << "@0x" << std::hex << fields[i].offset << std::dec;
+  }
+  return {true, static_cast<double>(total_sz), "bytes", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::convert_fixed_point_ieee754(const std::string& value_str, const std::string& fmt) const {
+  const std::string f = to_lower_ascii(fmt);
+  const bool is_hex = (value_str.rfind("0x", 0) == 0 || value_str.rfind("0X", 0) == 0);
+  std::ostringstream os;
+  if (f == "f16") {
+    if (is_hex) {
+      const uint16_t h = static_cast<uint16_t>(std::strtoul(value_str.c_str(), nullptr, 16));
+      const uint32_t s = (h >> 15) & 1U;
+      const uint32_t e = (h >> 10) & 0x1FU;
+      const uint32_t m = h & 0x3FFU;
+      uint32_t fbits = 0;
+      if (e == 0) fbits = (m == 0) ? (s << 31) : 0;  // zero/subnormal fast handling
+      else if (e == 31) fbits = (s << 31) | 0x7F800000U | (m << 13);
+      else fbits = (s << 31) | ((e + 112U) << 23) | (m << 13);
+      float out = 0.0f;
+      std::memcpy(&out, &fbits, sizeof(out));
+      os << "IEEE-754 f16(0x" << std::hex << h << std::dec << ") = " << fmt_num(out);
+      return {true, out, "f16", os.str(), "", ""};
+    }
+    const float fv = std::strtof(value_str.c_str(), nullptr);
+    uint32_t fbits = 0;
+    std::memcpy(&fbits, &fv, sizeof(fbits));
+    const uint16_t s = static_cast<uint16_t>((fbits >> 16) & 0x8000U);
+    const int32_t e = static_cast<int32_t>((fbits >> 23) & 0xFFU) - 112;
+    const uint16_t m = static_cast<uint16_t>((fbits >> 13) & 0x03FFU);
+    const uint16_t h = (e <= 0) ? s : (e >= 31 ? static_cast<uint16_t>(s | 0x7C00U) : static_cast<uint16_t>(s | (e << 10) | m));
+    os << fmt_num(fv) << " -> IEEE-754 f16 = 0x" << std::hex << std::setw(4) << std::setfill('0') << h << std::dec;
+    return {true, static_cast<double>(h), "f16_hex", os.str(), "", ""};
+  }
+  const int frac_bits = (f == "q15") ? 15 : ((f == "q31") ? 31 : 16);
+  const double scale = static_cast<double>(1ULL << frac_bits);
+  if (is_hex) {
+    const int64_t raw = static_cast<int64_t>(std::strtoull(value_str.c_str(), nullptr, 16));
+    const int32_t signed_val = (frac_bits == 15) ? static_cast<int16_t>(raw) : static_cast<int32_t>(raw);
+    const double val = static_cast<double>(signed_val) / scale;
+    os << f << "(" << value_str << ") = " << fmt_num(val);
+    return {true, val, f, os.str(), "", ""};
+  }
+  const double dv = std::strtod(value_str.c_str(), nullptr);
+  const int64_t q = static_cast<int64_t>(std::llround(dv * scale));
+  os << fmt_num(dv) << " -> " << f << " = " << q << " (0x" << std::hex << static_cast<uint32_t>(q) << std::dec << ")";
+  return {true, static_cast<double>(q), f, os.str(), "", ""};
+}
+
+EvalResult MathsEngine::crc_match_and_compute(const std::string& hex_or_ascii, const std::string& target_crc_hex) const {
+  if (hex_or_ascii.empty()) return {};
+  std::string bytes;
+  if (!hex_decode(hex_or_ascii, bytes)) bytes = hex_or_ascii;
+
+  auto crc16_fn = [&](uint16_t poly, uint16_t init, bool refin, bool refout, uint16_t xorout) -> uint16_t {
+    uint16_t crc = init;
+    for (unsigned char b : bytes) {
+      uint8_t cur = b;
+      if (refin) {
+        crc ^= cur;
+        for (int i = 0; i < 8; ++i) crc = (crc & 1U) ? ((crc >> 1) ^ poly) : (crc >> 1);
+      } else {
+        crc ^= static_cast<uint16_t>(cur) << 8;
+        for (int i = 0; i < 8; ++i) crc = (crc & 0x8000U) ? ((crc << 1) ^ poly) : (crc << 1);
+      }
+    }
+    (void)refout;
+    return crc ^ xorout;
+  };
+  auto crc32_fn = [&](uint32_t poly_ref, uint32_t init, uint32_t xorout) -> uint32_t {
+    uint32_t crc = init;
+    for (unsigned char b : bytes) {
+      crc ^= b;
+      for (int i = 0; i < 8; ++i) crc = (crc & 1U) ? ((crc >> 1) ^ poly_ref) : (crc >> 1);
+    }
+    return crc ^ xorout;
+  };
+
+  const uint16_t c_ccitt = crc16_fn(0x1021U, 0xFFFFU, false, false, 0x0000U);
+  const uint16_t c_modbus = crc16_fn(0xA001U, 0xFFFFU, true, true, 0x0000U);
+  const uint16_t c_xmodem = crc16_fn(0x1021U, 0x0000U, false, false, 0x0000U);
+  const uint32_t c_ieee = crc32_fn(0xEDB88320U, 0xFFFFFFFFU, 0xFFFFFFFFU);
+  const uint32_t c_crc32c = crc32_fn(0x82F63B78U, 0xFFFFFFFFU, 0xFFFFFFFFU);
+
+  std::string matched;
+  if (!target_crc_hex.empty()) {
+    const uint64_t tgt = std::strtoull(target_crc_hex.c_str(), nullptr, 16);
+    if (tgt == c_ieee) matched = "MATCH: CRC-32/IEEE (poly=0xEDB88320)";
+    else if (tgt == c_crc32c) matched = "MATCH: CRC-32C/Castagnoli (poly=0x82F63B78)";
+    else if (tgt == c_modbus) matched = "MATCH: CRC-16/MODBUS (poly=0x8005 reflected)";
+    else if (tgt == c_ccitt) matched = "MATCH: CRC-16/CCITT-FALSE (poly=0x1021)";
+    else if (tgt == c_xmodem) matched = "MATCH: CRC-16/XMODEM (poly=0x1021 init=0)";
+    else matched = "No standard CRC-16/32 polynomial matched target 0x" + target_crc_hex;
+  }
+
+  std::ostringstream os;
+  if (!matched.empty()) os << matched << " | ";
+  os << std::hex << std::uppercase
+     << "CRC-32/IEEE=0x" << c_ieee << ", CRC-32C=0x" << c_crc32c
+     << ", CRC-16/CCITT=0x" << c_ccitt << ", CRC-16/MODBUS=0x" << c_modbus
+     << ", CRC-16/XMODEM=0x" << c_xmodem << std::dec;
+  return {true, static_cast<double>(c_ieee), "crc", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::inspect_lcg_sequence(const std::vector<uint64_t>& samples, uint64_t modulus) const {
+  if (samples.size() < 3) return {false, 0.0, "lcg", "Need >= 3 consecutive samples to inspect LCG", "", ""};
+  const uint64_t m = modulus > 1 ? modulus : (1ULL << 31);
+  const int64_t dx0 = static_cast<int64_t>((samples[1] - samples[0] + m) % m);
+  const int64_t dx1 = static_cast<int64_t>((samples[2] - samples[1] + m) % m);
+  int64_t r0 = static_cast<int64_t>(m), r1 = dx0, t0 = 0, t1 = 1;
+  while (r1 != 0) {
+    const int64_t q = r0 / r1;
+    const int64_t nr = r0 - q * r1;
+    const int64_t nt = t0 - q * t1;
+    r0 = r1; r1 = nr; t0 = t1; t1 = nt;
+  }
+  if (r0 != 1) return {false, 0.0, "lcg", "Non-invertible difference mod m (gcd != 1); try specifying modulus", "", ""};
+  const uint64_t inv = static_cast<uint64_t>((t0 % static_cast<int64_t>(m) + static_cast<int64_t>(m)) % static_cast<int64_t>(m));
+  const uint64_t a = static_cast<uint64_t>((static_cast<unsigned __int128>(dx1) * inv) % m);
+  const uint64_t c = static_cast<uint64_t>((samples[1] + m - static_cast<uint64_t>((static_cast<unsigned __int128>(a) * samples[0]) % m)) % m);
+  const uint64_t next = static_cast<uint64_t>((static_cast<unsigned __int128>(a) * samples.back() + c) % m);
+  std::ostringstream os;
+  os << "LCG Inspector (mod " << m << "): a=" << a << ", c=" << c << " -> next state=" << next;
+  return {true, static_cast<double>(next), "lcg", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::split_network_subnets(const std::string& spec) const {
+  // Check IPv6 CIDR (contains ':') vs IPv4 VLSM ("base_cidr -> h1,h2,...")
+  if (spec.find(':') != std::string::npos) {
+    const size_t slash = spec.find('/');
+    const std::string addr = (slash == std::string::npos) ? spec : spec.substr(0, slash);
+    const unsigned int prefix = (slash == std::string::npos)
+        ? 64U
+        : static_cast<unsigned int>(std::strtoul(spec.substr(slash + 1).c_str(), nullptr, 10));
+    if (prefix > 128U) return {};
+    const unsigned int host_bits = 128U - prefix;
+    std::ostringstream os;
+    os << "IPv6 Prefix " << addr << "/" << prefix << ": host_bits=" << host_bits
+       << ", /64_subnets=" << (prefix <= 64 ? ("2^" + std::to_string(64 - prefix)) : "0 (leaf)");
+    return {true, static_cast<double>(prefix), "ipv6", os.str(), "", ""};
+  }
+
+  const size_t arrow = spec.find("->");
+  if (arrow == std::string::npos) return parse_cidr_subnet(spec);
+  std::string base = spec.substr(0, arrow);
+  while (!base.empty() && std::isspace(static_cast<unsigned char>(base.back()))) base.pop_back();
+  unsigned int a = 0, b = 0, c = 0, d = 0, p = 24;
+  if (std::sscanf(base.c_str(), "%u.%u.%u.%u/%u", &a, &b, &c, &d, &p) != 5 || p > 30) return {};
+  uint32_t cur_ip = ((a << 24) | (b << 16) | (c << 8) | d) & (0xFFFFFFFFU << (32U - p));
+  const uint32_t end_ip = cur_ip | ~(0xFFFFFFFFU << (32U - p));
+
+  std::vector<uint32_t> reqs;
+  std::istringstream hss(spec.substr(arrow + 2));
+  std::string tok;
+  while (std::getline(hss, tok, ',')) {
+    const uint32_t h = static_cast<uint32_t>(std::strtoul(tok.c_str(), nullptr, 10));
+    if (h > 0) reqs.push_back(h);
+  }
+  std::sort(reqs.rbegin(), reqs.rend());
+  auto fmt_ip = [](uint32_t v) {
+    return std::to_string((v >> 24) & 0xFF) + "." + std::to_string((v >> 16) & 0xFF) + "." +
+           std::to_string((v >> 8) & 0xFF) + "." + std::to_string(v & 0xFF);
+  };
+  std::ostringstream os;
+  os << "VLSM Allocation inside " << base << ": ";
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    uint32_t block = 4;
+    unsigned int sp = 30;
+    while (block - 2 < reqs[i] && sp > p) { block <<= 1; --sp; }
+    if (cur_ip + block - 1 > end_ip) { os << " [OVERFLOW at " << reqs[i] << " hosts]"; break; }
+    if (i > 0) os << " | ";
+    os << reqs[i] << "h->" << fmt_ip(cur_ip) << "/" << sp;
+    cur_ip += block;
+  }
+  return {true, static_cast<double>(reqs.size()), "vlsm", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::analyze_timing_jitter(const std::vector<double>& iat_ms) const {
+  if (iat_ms.size() < 3) return {false, 0.0, "jitter", "Need >= 3 inter-arrival samples (ms)", "", ""};
+  double sum = 0.0;
+  for (double v : iat_ms) sum += v;
+  const double mean = sum / static_cast<double>(iat_ms.size());
+  double var = 0.0;
+  for (double v : iat_ms) var += (v - mean) * (v - mean);
+  const double stddev = std::sqrt(var / static_cast<double>(iat_ms.size()));
+  const double cv = (std::abs(mean) > 1e-9) ? (stddev / mean) : 0.0;
+  const char* verdict = cv < 0.12 ? "PERIODIC / BEACON-LIKE (low jitter)" : (cv < 0.45 ? "SEMI-REGULAR" : "BURSTY / INTERACTIVE");
+  std::ostringstream os;
+  os << "Timing Jitter (" << iat_ms.size() << " IATs): mean=" << fmt_num(mean)
+     << " ms, stddev=" << fmt_num(stddev) << " ms, CV=" << fmt_num(cv) << " -> " << verdict;
+  return {true, cv, "cv", os.str(), "", ""};
+}
+
+EvalResult MathsEngine::check_redos_complexity(const std::string& pattern) const {
+  if (pattern.empty()) return {};
+  int paren_depth = 0;
+  std::vector<int> star_in_group(32, 0);
+  bool nested_quantifier = false;
+  bool overlapping_alt = false;
+  int unbounded_wildcards = 0;
+
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char c = pattern[i];
+    if (c == '\\') { ++i; continue; }
+    if (c == '(') {
+      ++paren_depth;
+      if (paren_depth < 32) star_in_group[paren_depth] = 0;
+    } else if (c == ')') {
+      const bool next_q = (i + 1 < pattern.size()) && (pattern[i + 1] == '+' || pattern[i + 1] == '*' || pattern[i + 1] == '{');
+      if (next_q && paren_depth > 0 && paren_depth < 32 && star_in_group[paren_depth] > 0) {
+        nested_quantifier = true;
+      }
+      if (paren_depth > 0) --paren_depth;
+    } else if (c == '+' || c == '*') {
+      for (int d = 1; d <= std::min(paren_depth, 31); ++d) ++star_in_group[d];
+      if (i > 0 && pattern[i - 1] == '.') ++unbounded_wildcards;
+    } else if (c == '|' && paren_depth > 0 && paren_depth < 32) {
+      if (star_in_group[paren_depth] > 0 || (i + 1 < pattern.size() && pattern[i + 1] == pattern[i - 1])) {
+        overlapping_alt = true;
+      }
+    }
+  }
+
+  RE2 compiled(pattern, RE2::Quiet);
+  const std::string risk = (nested_quantifier || (overlapping_alt && unbounded_wildcards > 0))
+      ? "CRITICAL (Exponential O(2^n) backtracking risk)"
+      : (unbounded_wildcards >= 2 ? "MEDIUM (Quadratic O(n^2) wildcard scan)" : "LOW (Linear-safe)");
+  std::ostringstream os;
+  os << "ReDoS Audit: risk=" << risk << " | nested_quant=" << (nested_quantifier ? "YES" : "NO")
+     << " | multi_dot_star=" << unbounded_wildcards
+     << " | RE2_linear_compile=" << (compiled.ok() ? "OK" : "UNSUPPORTED_BACKREF_OR_ERR");
+  return {true, nested_quantifier ? 3.0 : (unbounded_wildcards >= 2 ? 2.0 : 1.0), "redos_risk", os.str(), "", ""};
+}
+
 EvalResult MathsEngine::inspect_gltf_budget(const std::string& gltf_or_glb_path) const {
   tinygltf::Model model;
   tinygltf::TinyGLTF loader;
@@ -1589,8 +2439,66 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
 
   EvalResult out;
 
-  // 0a. Auto-Decipher / Decode (Base64, Base32, Hex, URL, Binary, Caesar/ROT-N, XOR frequency cracker)
+  // 0a. Asymmetric Keygen, Payload Signer, Verifier & Sealed-Box / Key Decryption
   {
+    std::string m_arg, k_arg, p_arg;
+    static const RE2 kKeygenRx("(?i)(?:keygen|generate ed25519)(?:\\s+(?:wrap|passphrase)\\s+([^\\s]+))?");
+    static const RE2 kSignRx("(?i)sign\\s+\"([^\"]{1,1024})\"\\s+(?:with|key)\\s+([^\\s]+)(?:\\s+passphrase\\s+([^\\s]+))?");
+    static const RE2 kVerifyRx("(?i)verify\\s+sig(?:nature)?\\s+([A-Za-z0-9+/=_-]{16,1024})\\s+(?:on|msg)\\s+\"([^\"]{1,1024})\"\\s+(?:with|pubkey|key)\\s+([^\\s]+)");
+    static const RE2 kSealRx("(?i)seal\\s+\"([^\"]{1,1024})\"\\s+(?:for|pubkey|key)\\s+([A-Za-z0-9+/=_-]{32,128})");
+    static const RE2 kKeyDecRx("(?i)(?:decrypt key|unseal|open sealed)\\s+([^\\s]{16,4096})\\s+(?:with|key|passphrase)\\s+([^\\s]+)");
+    if (RE2::PartialMatch(prompt, kKeygenRx, &p_arg)) {
+      out = generate_ed25519_keypair(p_arg);
+    } else if (RE2::PartialMatch(prompt, kSignRx, &m_arg, &k_arg, &p_arg)) {
+      out = sign_payload(m_arg, k_arg, p_arg);
+    } else if (RE2::PartialMatch(prompt, kVerifyRx, &k_arg, &m_arg, &p_arg)) {
+      out = verify_signature(m_arg, k_arg, p_arg);
+    } else if (RE2::PartialMatch(prompt, kSealRx, &m_arg, &k_arg)) {
+      out = seal_for_public_key(m_arg, k_arg);
+    } else if (RE2::PartialMatch(prompt, kKeyDecRx, &m_arg, &k_arg)) {
+      out = decrypt_with_private_key(m_arg, k_arg);
+    }
+  }
+
+  // 0b. ELF64/PE Layout, ARM64 Instruction Encode/Decode, Struct Layout, Fixed-Point, CRC, LCG, VLSM, Jitter, ReDoS
+  if (!out.ok) {
+    std::string a1, a2;
+    uint64_t u1 = 0, u2 = 0;
+    static const RE2 kArmDecRx("(?i)(?:decode|disasm)\\s+arm64\\s+0[xX]([0-9a-fA-F]{8})(?:\\s+pc\\s*=\\s*0[xX]([0-9a-fA-F]+))?");
+    static const RE2 kArmEncRx("(?i)encode\\s+arm64\\s+(b|bl)\\s+0[xX]([0-9a-fA-F]+)\\s*->\\s*0[xX]([0-9a-fA-F]+)");
+    static const RE2 kElfPeRx("(?i)(?:elf|pe|binary)\\s+(?:info|layout|map)\\s+([A-Za-z0-9_./\\-]+)(?:\\s+va\\s*=\\s*0[xX]([0-9a-fA-F]+))?");
+    static const RE2 kStructRx("(?i)(?:struct|sizeof)\\s+layout\\s*:?\\s*([^\\n]{3,240})");
+    static const RE2 kFixedRx("(?i)(?:convert|fixed)\\s+(0[xX][0-9a-fA-F]+|[-+]?\\d*\\.?\\d+)\\s+(?:to|from)?\\s*(f16|q15|q31|q16)");
+    static const RE2 kCrcRx("(?i)crc\\s+(?:match\\s+)?([0-9a-fA-F]{4,512})(?:\\s+(?:target|==|=)\\s*0?[xX]?([0-9a-fA-F]{4,8}))?");
+    static const RE2 kRedosRx("(?i)redos\\s+(?:check\\s+)?([^\\n]{2,180})");
+    static const RE2 kVlsmRx("(?i)vlsm\\s+(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}/\\d{1,2}\\s*->\\s*[0-9,\\s]+)");
+    std::string a3;
+    if (RE2::PartialMatch(prompt, kArmDecRx, &a1, &a2)) {
+      u1 = std::strtoull(a1.c_str(), nullptr, 16);
+      u2 = a2.empty() ? 0ULL : std::strtoull(a2.c_str(), nullptr, 16);
+      out = decode_arm64_instruction(static_cast<uint32_t>(u1), u2);
+    } else if (RE2::PartialMatch(prompt, kArmEncRx, &a1, &a2, &a3)) {
+      u1 = std::strtoull(a2.c_str(), nullptr, 16);
+      u2 = std::strtoull(a3.c_str(), nullptr, 16);
+      out = encode_arm64_branch(u1, u2, to_lower_ascii(a1) == "bl");
+    } else if (RE2::PartialMatch(prompt, kElfPeRx, &a1, &a2)) {
+      u1 = a2.empty() ? 0ULL : std::strtoull(a2.c_str(), nullptr, 16);
+      out = analyze_elf_pe_file(a1, u1);
+    } else if (RE2::PartialMatch(prompt, kStructRx, &a1)) {
+      out = analyze_struct_layout(a1);
+    } else if (RE2::PartialMatch(prompt, kFixedRx, &a1, &a2)) {
+      out = convert_fixed_point_ieee754(a1, a2);
+    } else if (RE2::PartialMatch(prompt, kCrcRx, &a1, &a2)) {
+      out = crc_match_and_compute(a1, a2);
+    } else if (RE2::PartialMatch(prompt, kRedosRx, &a1)) {
+      out = check_redos_complexity(a1);
+    } else if (RE2::PartialMatch(prompt, kVlsmRx, &a1)) {
+      out = split_network_subnets(a1);
+    }
+  }
+
+  // 0c. Auto-Decipher / Decode (Base64, Base32, Hex, URL, Binary, Caesar/ROT-N, XOR frequency cracker)
+  if (!out.ok) {
     std::string cipher_payload;
     static const RE2 kDecipherRx("(?i)(?:decipher|decode|crack cipher|caesar|rot13|base64|xor)\\s+(?:this|text|:)?\\s*([^\\n]{4,240})");
     if (RE2::PartialMatch(prompt, kDecipherRx, &cipher_payload)) {
@@ -1598,7 +2506,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 0b. JWT / Hash Classifier & Verifier
+  // 0d. JWT / Hash Classifier & Verifier
   if (!out.ok) {
     std::string jwt_tok;
     static const RE2 kJwtRx("(eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*)");
@@ -1613,7 +2521,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 0c. Native libsodium XChaCha20-Poly1305 + Argon2id Encrypt/Decrypt
+  // 0e. Native libsodium XChaCha20-Poly1305 + Argon2id Encrypt/Decrypt
   if (!out.ok) {
     std::string pt, key_str;
     static const RE2 kEncRx("(?i)encrypt\\s+\"([^\"]{1,512})\"\\s+(?:with|key|passphrase)\\s+([^\\s]{2,128})");
@@ -1625,7 +2533,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 0d. Binary / APK / ELF sliding-window entropy scanner
+  // 0f. Binary / APK / ELF sliding-window entropy scanner
   if (!out.ok) {
     std::string bin_path;
     static const RE2 kEntRx("(?i)entropy\\s+(?:scan\\s+)?([A-Za-z0-9_./\\-]+)");
@@ -1634,7 +2542,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 0e. Number theory & step-by-step algebra (powmod, modinv, factor, quadratic, warm SymPy/Z3)
+  // 0g. Number theory & step-by-step algebra (powmod, modinv, factor, quadratic, warm SymPy/Z3)
   if (!out.ok) {
     std::string a_str, e_str, m_str;
     static const RE2 kPowModRx("(?i)powmod\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
@@ -1669,12 +2577,15 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 3. CIDR subnet calculator
+  // 3. IPv4 CIDR / IPv6 Prefix subnet calculator
   if (!out.ok) {
     std::string cidr_str;
     static const RE2 kCidrRx("(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}/\\d{1,2})");
+    static const RE2 kIpv6Rx("([0-9a-fA-F:]{2,39}/\\d{1,3})");
     if (RE2::PartialMatch(prompt, kCidrRx, &cidr_str)) {
       out = parse_cidr_subnet(cidr_str);
+    } else if (RE2::PartialMatch(prompt, kIpv6Rx, &cidr_str) && cidr_str.find(':') != std::string::npos) {
+      out = split_network_subnets(cidr_str);
     }
   }
 
@@ -1721,14 +2632,18 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
     }
   }
 
-  // 8. Symbolic / Step-by-Step Proot Daemon (differentiate, integrate, z3, sympy, steps for equation)
+  // 8. Symbolic / Step-by-Step / Capstone Proot Daemon (differentiate, integrate, z3, sympy, steps, capstone disasm)
   if (!out.ok) {
-    std::string sym_expr;
+    std::string sym_expr, arch_hint;
     static const RE2 kDiffRx("(?i)(?:differentiate|derivative of)\\s+([^\\n]{2,120})");
     static const RE2 kIntegRx("(?i)(?:integrate|integral of)\\s+([^\\n]{2,120})");
     static const RE2 kStepsEqRx("(?i)(?:solve|steps for|sympy)\\s+([^\\n]{2,120}=[^\\n]{1,60})");
     static const RE2 kZ3Rx("(?i)z3\\s+([^\\n]{3,160})");
-    if (RE2::PartialMatch(prompt, kDiffRx, &sym_expr)) {
+    static const RE2 kCapstoneRx("(?i)(?:capstone|disasm)\\s+(?:(arm64|x86_64|arm)\\s+)?([0-9a-fA-F\\s]{4,256})");
+    if (RE2::PartialMatch(prompt, kCapstoneRx, &arch_hint, &sym_expr)) {
+      const std::string ans = evaluate_sympy_proot(sym_expr, "disasm", arch_hint.empty() ? "arm64" : arch_hint);
+      if (ans.find("offline") == std::string::npos) out = {true, 0.0, "capstone", ans, "", ""};
+    } else if (RE2::PartialMatch(prompt, kDiffRx, &sym_expr)) {
       const std::string ans = evaluate_sympy_proot(sym_expr, "diff");
       if (ans.find("offline") == std::string::npos) out = {true, 0.0, "symbolic", ans, "", ""};
     } else if (RE2::PartialMatch(prompt, kIntegRx, &sym_expr)) {

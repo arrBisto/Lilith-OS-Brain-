@@ -35,20 +35,20 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Plugin & Tool Ecosystem (REA & Craft)',
     layer: 'Plugins & Sandbox',
     summary:
-      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths C++ solver/cipher/entropy hooks, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, and Proot Kali CLI wrappers for REA and Craft Anything.',
-    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'ctx.maths Cipher/Solver Bridge', 'ARM64 .so Bridge', 'ctx.tab Schema Emitter', 'REA & Craft Proot Wrappers'],
-    constraints: ['Never compile Node.js REA or Rust Craft Anything into APK', 'Install exclusively inside Proot Kali Linux', 'Expose fast C++ decipher/entropy/math hooks via ctx.maths'],
+      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths C++ solver/signer/decryption/RE hooks, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, and Proot Kali CLI wrappers for REA and Craft Anything.',
+    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'ctx.maths Crypto & RE Bridge', 'ARM64 .so Bridge', 'ctx.tab Schema Emitter', 'REA & Craft Proot Wrappers'],
+    constraints: ['Never compile Node.js REA or Rust Craft Anything into APK', 'Install exclusively inside Proot Kali Linux', 'Expose fast C++ sign/verify/ARM64/struct/CRC hooks via ctx.maths'],
     targetSection: 'plugins',
   },
   {
     id: 'maths',
     index: '04',
-    title: 'Maths, Physics & Crypto Engine',
+    title: 'Maths, Crypto & RE Analysis Engine',
     layer: 'Memory & Knowledge',
     summary:
-      'mmap Symbol Grimoire, ExprTK + Brent/Eigen companion root solvers, exact BigUInt number theory (powmod, modinv, CRT, Pollard-Rho), libsodium/OpenSSL Auto-Decipher (Base64/32/Hex/ROT/XOR), XChaCha20-Argon2id crypto, ELF/APK sliding-window entropy scanner, and <15ms warm Proot SymPy/SciPy/Z3/gmpy2 daemon.',
-    components: ['BigInt & Step-by-Step Solvers', 'Auto-Decipher & XChaCha20-Argon2id', 'ELF/APK Entropy Scanner', 'Warm SymPy/Z3/gmpy2 Daemon', 'ExprTK & SVG/JSON Plotter'],
-    constraints: ['Evaluate scalar/cipher tasks natively in <1ms before LLM decode', 'Keep SymPy/SciPy/Z3/gmpy2 warm on /tmp/lilith_maths_daemon.sock', 'Verify hashes, JWTs, and binary entropy without Python startup lag'],
+      'mmap Symbol Grimoire, ExprTK + Brent/Eigen solvers, BigUInt CRT/Pollard-Rho, Ed25519/X25519/OpenSSL PEM Key Signer & Sealed-Box/Keystore Decryption, ELF64/PE VA<->FO & 16KB align, native ARM64 + Capstone disassembly, Struct/Fixed-Point layout, CRC/LCG matcher, IPv6/VLSM/Timing/ReDoS analyzers, and <15ms warm Proot SymPy/Z3/gmpy2/Capstone daemon.',
+    components: ['Ed25519 / PEM Signer & Key Decryptor', 'ELF/PE VA<->FO & ARM64/Capstone', 'Struct, Fixed-Point & CRC/LCG Solvers', 'IPv6/VLSM, Jitter & ReDoS Audit', 'Warm SymPy/Z3/gmpy2/Capstone Daemon'],
+    constraints: ['Wipe private key buffers via sodium_memzero / OPENSSL_cleanse', 'Keep SymPy/SciPy/Z3/gmpy2/Capstone warm on /tmp/lilith_maths_daemon.sock', 'Verify ELF 16KB align, structs, CRCs & signatures in <1ms'],
     targetSection: 'labs',
   },
   {

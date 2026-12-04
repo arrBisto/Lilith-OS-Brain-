@@ -68,6 +68,58 @@ struct CordisLuaVm::Impl {
     lua_pushstring(L, res.latexOrSummary.c_str());
     return 1;
   }
+
+  static int lua_maths_sign(lua_State* L) {
+    const char* msg = luaL_checkstring(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    const char* pass = luaL_optstring(L, 3, "");
+    const auto res = maths::MathsEngine::instance().sign_payload(msg, key, pass);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
+
+  static int lua_maths_verify(lua_State* L) {
+    const char* msg = luaL_checkstring(L, 1);
+    const char* sig = luaL_checkstring(L, 2);
+    const char* pub = luaL_checkstring(L, 3);
+    const auto res = maths::MathsEngine::instance().verify_signature(msg, sig, pub);
+    lua_pushboolean(L, res.ok && res.numericValue > 0.5);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 2;
+  }
+
+  static int lua_maths_decrypt_key(lua_State* L) {
+    const char* blob = luaL_checkstring(L, 1);
+    const char* key = luaL_checkstring(L, 2);
+    const char* pub = luaL_optstring(L, 3, "");
+    const auto res = maths::MathsEngine::instance().decrypt_with_private_key(blob, key, pub);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
+
+  static int lua_maths_decode_arm64(lua_State* L) {
+    const uint32_t insn = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const uint64_t pc = static_cast<uint64_t>(luaL_optinteger(L, 2, 0));
+    const auto res = maths::MathsEngine::instance().decode_arm64_instruction(insn, pc);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
+
+  static int lua_maths_struct_layout(lua_State* L) {
+    const char* spec = luaL_checkstring(L, 1);
+    const bool packed = lua_toboolean(L, 2) != 0;
+    const auto res = maths::MathsEngine::instance().analyze_struct_layout(spec, packed);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
+
+  static int lua_maths_crc_match(lua_State* L) {
+    const char* data = luaL_checkstring(L, 1);
+    const char* tgt = luaL_optstring(L, 2, "");
+    const auto res = maths::MathsEngine::instance().crc_match_and_compute(data, tgt);
+    lua_pushstring(L, res.latexOrSummary.c_str());
+    return 1;
+  }
 };
 
 CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl>()) {
@@ -99,6 +151,18 @@ CordisLuaVm::CordisLuaVm(TabSchemaCallback on_tab) : impl_(std::make_unique<Impl
   lua_setfield(impl_->L, -2, "decipher");
   lua_pushcfunction(impl_->L, &Impl::lua_maths_entropy_scan);
   lua_setfield(impl_->L, -2, "entropy_scan");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_sign);
+  lua_setfield(impl_->L, -2, "sign");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_verify);
+  lua_setfield(impl_->L, -2, "verify");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_decrypt_key);
+  lua_setfield(impl_->L, -2, "decrypt_key");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_decode_arm64);
+  lua_setfield(impl_->L, -2, "decode_arm64");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_struct_layout);
+  lua_setfield(impl_->L, -2, "struct_layout");
+  lua_pushcfunction(impl_->L, &Impl::lua_maths_crc_match);
+  lua_setfield(impl_->L, -2, "crc_match");
   lua_setfield(impl_->L, -2, "maths");
 
   lua_pushstring(impl_->L, "");

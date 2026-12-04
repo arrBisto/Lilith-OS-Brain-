@@ -16,6 +16,11 @@ try:
 except Exception:
     z3 = None
 
+try:
+    import capstone
+except Exception:
+    capstone = None
+
 SOCK_PATH = "/tmp/lilith_maths_daemon.sock"
 
 
@@ -116,6 +121,23 @@ def handle_request(payload: dict) -> str:
                     return f"Fermat factor: p={p}, q={q}, d={d}, m={m}"
                 a += 1
         return "RSA quick-check found no small-e or close-prime factor"
+
+    if op == "disasm":
+        if capstone is None:
+            return "capstone not installed in Proot"
+        arch_hint = str(payload.get("vars", "arm64")).strip().lower()
+        clean_hex = "".join(c for c in raw_expr if c in "0123456789abcdefABCDEF")
+        if len(clean_hex) < 2 or len(clean_hex) % 2 != 0:
+            return "Capstone disasm requires even-length hex bytes"
+        raw_bytes = bytes.fromhex(clean_hex)
+        if arch_hint in ("x86_64", "amd64", "x64"):
+            md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        elif arch_hint in ("arm", "arm32"):
+            md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)
+        else:
+            md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+        insns = [f"0x{i.address:x}: {i.mnemonic} {i.op_str}".strip() for i in md.disasm(raw_bytes, 0x1000)]
+        return " | ".join(insns) if insns else "No valid instructions decoded"
 
     if "=" in raw_expr and "==" not in raw_expr:
         lhs, rhs = raw_expr.split("=", 1)
