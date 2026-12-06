@@ -117,8 +117,76 @@ def extract_blender_bpy(blender_bin: str) -> list:
     return []
 
 
+def extract_el4cteo_blender_skills(skills_root: str = "/opt/lilith/skills/blender-skills/skills") -> list:
+    """Indexes compact 1-line trigger summaries for all 28 EL4CTEO/blender-skills modules (Stage 1 lazy RAG)."""
+    out = []
+    if os.path.isdir(skills_root):
+        for slug in sorted(os.listdir(skills_root)):
+            sdir = os.path.join(skills_root, slug)
+            smd = os.path.join(sdir, "SKILL.md")
+            if not os.path.isfile(smd):
+                continue
+            desc = ""
+            with open(smd, "r", encoding="utf-8", errors="ignore") as f:
+                for idx, line in enumerate(f):
+                    if idx > 28:
+                        break
+                    s = line.strip()
+                    if s.startswith("description:"):
+                        desc = s.split(":", 1)[1].strip().strip("\"'")
+                        break
+                    if not desc and s and not s.startswith("#") and not s.startswith("---"):
+                        desc = s
+            py_scripts = []
+            scr_dir = os.path.join(sdir, "scripts")
+            if os.path.isdir(scr_dir):
+                py_scripts = sorted(fn for fn in os.listdir(scr_dir) if fn.endswith(".py"))
+            text = (
+                f"Skill /{slug}: {desc[:260]} "
+                f"(SKILL.md={smd}"
+                + (f"; scripts={','.join(py_scripts[:4])}" if py_scripts else "")
+                + "; run headless via blender --background --python, skip MCP daemon on Android)"
+            )
+            out.append({
+                "id": f"bskill_{slug}",
+                "tool": "blender_skill",
+                "skill": slug,
+                "topic": f"Blender Skill {slug}",
+                "text": text[:680],
+            })
+        if out:
+            return out
+
+    fallback = {
+        "blender-core": "Foundation Blender rules, script boundaries & headless execution.",
+        "blender-director": "Multi-step orchestrator decomposing complex 3D prompts across specialist skills.",
+        "blender-retopology-uv": "Quadriflow/Decimate/Planar retopo, seams, UDIMs & lightmap UV2 packing.",
+        "blender-asset-qa": "Automated qa_check.py geometry gate for non-manifold edges, inverted normals & scale.",
+        "blender-asset-optimization": "LOD chains, mesh decimation, cleanup & polygon budget optimization.",
+        "blender-hardsurface-modeling": "Bevels, booleans, weighted normals & hard-surface modifier stacks.",
+        "blender-sculpting": "Dynamic topology, voxel remesh & organic sculpting cleanup.",
+        "blender-pbr-materials": "Principled BSDF procedural node graphs & PBR texture slot setup.",
+        "blender-baking": "Normal, ambient occlusion, roughness & combined texture map baking (low-sample CPU-safe).",
+        "blender-rigging": "Armatures, bone constraints, control rigs & automatic heat weights.",
+        "blender-animation": "Keyframes, F-curves & NLA actions (note 4.x fcurves vs 5.2 channelbag API).",
+        "blender-geometry-nodes": "Procedural Geometry Nodes trees & parametric scattering.",
+        "blender-export-pipelines": "Engine-ready GLB/GLTF/FBX/USD exports for Godot, Unity & Unreal.",
+        "blender-pipeline-automation": "Headless batch_process.py directory scanning & batch conversion.",
+    }
+    for slug, desc in fallback.items():
+        out.append({
+            "id": f"bskill_{slug}",
+            "tool": "blender_skill",
+            "skill": slug,
+            "topic": f"Blender Skill {slug}",
+            "text": f"Skill /{slug}: {desc} (Clones to /opt/lilith/skills/blender-skills/skills/{slug} on Setup Wizard).",
+        })
+    return out
+
+
 def main(out_path: str = "/opt/lilith/rag/godot_blender_rag.jsonl") -> None:
     chunks = list(CURATED_CHUNKS)
+    chunks.extend(extract_el4cteo_blender_skills())
     chunks.extend(extract_godot_doctool("/opt/lilith/bin/godot"))
     blender_bin = shutil.which("blender") or ""
     chunks.extend(extract_blender_bpy(blender_bin))

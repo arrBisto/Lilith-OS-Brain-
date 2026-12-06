@@ -89,6 +89,7 @@ export type OutboundMessage =
     }
   | { type: 'HARNESS_ACTIVITY'; building: boolean; taskLabel?: string; charging?: boolean }
   | { type: 'VOICE_PREWARM'; botName: string; modelId?: string; thermalThrottled?: boolean }
+  | { type: 'LIST_SKILLS'; filter?: string }
   | { type: 'CANCEL_TASK'; requestId: string };
 
 export type InboundMessage =
@@ -128,6 +129,14 @@ export type InboundMessage =
     }
   | { type: 'WORKSPACE_WRITE'; path: string; content: string }
   | { type: 'WORKSPACE_REFRESH' }
+  | {
+      type: 'SKILLS_CATALOG';
+      repo: string;
+      installDir: string;
+      installedCount: number;
+      totalCount: number;
+      skills: Array<ActiveSkill & { installed: boolean; description: string; scriptCount?: number }>;
+    }
   | { type: 'TASK_COMPLETED'; detail: string }
   | { type: 'TASK_FAILED'; error: string };
 

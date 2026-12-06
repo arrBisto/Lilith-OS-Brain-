@@ -69,6 +69,35 @@ const PRESET_PLUGIN_SCHEMAS: Record<string, { description: string; command: stri
       ],
     },
   },
+  'blender-28-skills': {
+    description: 'On-demand EL4CTEO/blender-skills runner in Proot Kali (28 lazy modules; one-shot headless blender --background, zero idle MCP RAM).',
+    command: 'proot-distro login kali -- blender --background --factory-startup --python /opt/lilith/skills/blender-skills/skills/blender-asset-qa/scripts/qa_check.py -- /workspace/model.glb',
+    schema: {
+      pluginId: 'blender-28-skills',
+      title: 'Blender 28-Skill Pipeline',
+      layout: 'form',
+      fields: [
+        {
+          id: 'skillName',
+          type: 'select',
+          label: 'Blender Skill',
+          value: 'blender-asset-qa',
+          options: [
+            'blender-director',
+            'blender-asset-qa',
+            'blender-retopology-uv',
+            'blender-asset-optimization',
+            'blender-rigging',
+            'blender-pbr-materials',
+            'blender-export-pipelines',
+          ],
+        },
+        { id: 'modelPath', type: 'text', label: 'Input Mesh / Blend File', value: '/workspace/model.glb' },
+        { id: 'scriptArgs', type: 'text', label: 'Optional Script / Args', value: '--qa' },
+        { id: 'runSkill', type: 'action', label: 'Run Blender Skill Headless' },
+      ],
+    },
+  },
   'godot-headless-cli': {
     description: 'Godot 4 linux.arm64 headless CLI in Proot Kali for GDScript/scene checks, --doctool RAG extraction, and .pck export.',
     command: 'proot-distro login kali -- /opt/lilith/bin/godot --headless --path /workspace/godot_avatar_stage --check-only --quit',

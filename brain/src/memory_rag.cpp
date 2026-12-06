@@ -1158,7 +1158,13 @@ std::vector<std::string> query_tool_rag(
       low.find("vrm") != std::string::npos || low.find("glb") != std::string::npos ||
       low.find("gltf") != std::string::npos || low.find("rig") != std::string::npos ||
       low.find("skeleton") != std::string::npos || low.find("armature") != std::string::npos ||
-      low.find("doctool") != std::string::npos;
+      low.find("doctool") != std::string::npos || low.find("retopo") != std::string::npos ||
+      low.find("unwrap") != std::string::npos || low.find("pbr") != std::string::npos ||
+      low.find("bake") != std::string::npos || low.find("decimate") != std::string::npos ||
+      low.find("geometry node") != std::string::npos || low.find("manifold") != std::string::npos ||
+      low.find("qa_check") != std::string::npos || low.find(".obj") != std::string::npos ||
+      low.find(".fbx") != std::string::npos || low.find(".stl") != std::string::npos ||
+      low.find("apk") != std::string::npos || low.find("convert") != std::string::npos;
   if (!relevant || !std::filesystem::exists(jsonl_path)) return out;
 
   std::vector<std::string> terms;

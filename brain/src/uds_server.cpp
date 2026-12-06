@@ -5,10 +5,13 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 #include <vector>
@@ -363,6 +366,77 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
       fallback_it->second.set_value(std::move(resp));
       pending_actions_.erase(fallback_it);
     }
+  } else if (type == "LIST_SKILLS") {
+    std::string filter_low = safe_val<std::string>(msg, "filter", "");
+    std::transform(filter_low.begin(), filter_low.end(), filter_low.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    namespace fs = std::filesystem;
+    const std::string repo_dir = "/opt/lilith/skills/blender-skills";
+    const std::string skills_root = repo_dir + "/skills";
+    std::vector<SkillCatalogEntry> entries;
+
+    auto matches_filter = [&](const SkillCatalogEntry& e) {
+      if (filter_low.empty()) return true;
+      std::string hay = e.name + " " + e.category + " " + e.description;
+      std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      return hay.find(filter_low) != std::string::npos;
+    };
+
+    std::error_code ec;
+    if (fs::exists(skills_root, ec) && fs::is_directory(skills_root, ec)) {
+      for (const auto& entry : fs::directory_iterator(skills_root, ec)) {
+        if (!entry.is_directory()) continue;
+        const std::string slug = entry.path().filename().string();
+        const fs::path skill_md = entry.path() / "SKILL.md";
+        if (!fs::exists(skill_md, ec)) continue;
+
+        std::string desc;
+        std::ifstream ifs(skill_md);
+        std::string line;
+        int lines_read = 0;
+        while (std::getline(ifs, line) && lines_read < 25) {
+          ++lines_read;
+          if (line.rfind("description:", 0) == 0) {
+            desc = line.substr(12);
+            while (!desc.empty() && (desc.front() == ' ' || desc.front() == '\"' || desc.front() == '\'')) desc.erase(desc.begin());
+            while (!desc.empty() && (desc.back() == '\"' || desc.back() == '\'' || desc.back() == '\r')) desc.pop_back();
+            break;
+          }
+          if (desc.empty() && !line.empty() && line.front() != '#' && line.rfind("---", 0) != 0) {
+            desc = line;
+          }
+        }
+        int py_count = 0;
+        const fs::path scripts_dir = entry.path() / "scripts";
+        if (fs::exists(scripts_dir, ec) && fs::is_directory(scripts_dir, ec)) {
+          for (const auto& sf : fs::directory_iterator(scripts_dir, ec)) {
+            if (sf.path().extension() == ".py") ++py_count;
+          }
+        }
+        SkillCatalogEntry item{slug, "/" + slug, "Blender 3D", true, desc.substr(0, 140), py_count};
+        if (matches_filter(item)) entries.push_back(std::move(item));
+      }
+      std::sort(entries.begin(), entries.end(), [](const SkillCatalogEntry& a, const SkillCatalogEntry& b) {
+        return a.name < b.name;
+      });
+    } else {
+      static const char* kCuratedBlenderSlugs[] = {
+          "blender-core", "blender-director", "blender-retopology-uv", "blender-asset-qa",
+          "blender-asset-optimization", "blender-hardsurface-modeling", "blender-sculpting",
+          "blender-pbr-materials", "blender-baking", "blender-rigging", "blender-animation",
+          "blender-geometry-nodes", "blender-export-pipelines", "blender-pipeline-automation",
+          "blender-rendering", "blender-simulation"};
+      for (const char* slug : kCuratedBlenderSlugs) {
+        SkillCatalogEntry item{slug, std::string("/") + slug, "Blender 3D", false,
+                               "Lazy Proot Blender skill (run Setup Wizard once online to clone)", 0};
+        if (matches_filter(item)) entries.push_back(std::move(item));
+      }
+    }
+
+    send_line(session, encode_skills_catalog("EL4CTEO/blender-skills", repo_dir, entries));
   } else if (type == "CANCEL_TASK") {
     const auto req_id = safe_val<std::string>(msg, "requestId", "");
     std::lock_guard<std::mutex> lock(cancel_mu_);

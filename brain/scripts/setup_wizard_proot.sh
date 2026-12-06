@@ -5,7 +5,7 @@ set -euo pipefail
 LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys"
+mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys" "$LILITH_OPT/skills"
 mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 
 echo "[1/7] Installing Proot Kali QA, Maths, Offline APK Builder, Media Converters & Red-Team packages..."
@@ -69,11 +69,14 @@ if curl -fsSL "$GODOT_URL" -o "$GODOT_ZIP"; then
   rm -f "$GODOT_ZIP"
 fi
 
-echo "[5/7] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
+echo "[5/7] Cloning lazy EL4CTEO/blender-skills (28 headless modules, no MCP daemon) & syncing wrappers..."
+if [ ! -d "$LILITH_OPT/skills/blender-skills/.git" ]; then
+  git clone --depth 1 https://github.com/EL4CTEO/blender-skills "$LILITH_OPT/skills/blender-skills" || true
+fi
 cp -f "$BRAIN_ROOT/scripts/"*.py "$BRAIN_ROOT/scripts/"*.sh "$LILITH_OPT/scripts/" 2>/dev/null || true
 cp -f "$BRAIN_ROOT/plugins/"*.lua "$LILITH_OPT/plugins/" 2>/dev/null || true
 
-echo "[6/7] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
+echo "[6/7] Building mmap Grimoire + local Godot/Blender 28-Skill RAG corpus..."
 python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
 python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
 

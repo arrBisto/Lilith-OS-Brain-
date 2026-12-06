@@ -523,6 +523,42 @@ inline std::string encode_task_failed(const std::string& error) {
   return nlohmann::json{{"type", "TASK_FAILED"}, {"error", error}}.dump() + "\\n";
 }
 
+struct SkillCatalogEntry {
+  std::string name;
+  std::string triggerCommand;
+  std::string category;
+  bool installed = false;
+  std::string description;
+  int scriptCount = 0;
+};
+
+inline std::string encode_skills_catalog(
+    const std::string& repo,
+    const std::string& installDir,
+    const std::vector<SkillCatalogEntry>& entries) {
+  nlohmann::json arr = nlohmann::json::array();
+  int installed_count = 0;
+  for (const auto& e : entries) {
+    if (e.installed) ++installed_count;
+    arr.push_back({
+        {"name", e.name},
+        {"triggerCommand", e.triggerCommand},
+        {"category", e.category},
+        {"installed", e.installed},
+        {"description", e.description},
+        {"scriptCount", e.scriptCount},
+    });
+  }
+  return nlohmann::json{
+      {"type", "SKILLS_CATALOG"},
+      {"repo", repo},
+      {"installDir", installDir},
+      {"installedCount", installed_count},
+      {"totalCount", static_cast<int>(entries.size())},
+      {"skills", std::move(arr)},
+  }.dump() + "\\n";
+}
+
 }  // namespace lilith::uds
 `,
   },
@@ -1298,10 +1334,13 @@ int main(int argc, char** argv) {
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 #include <vector>
@@ -1656,6 +1695,77 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
       fallback_it->second.set_value(std::move(resp));
       pending_actions_.erase(fallback_it);
     }
+  } else if (type == "LIST_SKILLS") {
+    std::string filter_low = safe_val<std::string>(msg, "filter", "");
+    std::transform(filter_low.begin(), filter_low.end(), filter_low.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    namespace fs = std::filesystem;
+    const std::string repo_dir = "/opt/lilith/skills/blender-skills";
+    const std::string skills_root = repo_dir + "/skills";
+    std::vector<SkillCatalogEntry> entries;
+
+    auto matches_filter = [&](const SkillCatalogEntry& e) {
+      if (filter_low.empty()) return true;
+      std::string hay = e.name + " " + e.category + " " + e.description;
+      std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      return hay.find(filter_low) != std::string::npos;
+    };
+
+    std::error_code ec;
+    if (fs::exists(skills_root, ec) && fs::is_directory(skills_root, ec)) {
+      for (const auto& entry : fs::directory_iterator(skills_root, ec)) {
+        if (!entry.is_directory()) continue;
+        const std::string slug = entry.path().filename().string();
+        const fs::path skill_md = entry.path() / "SKILL.md";
+        if (!fs::exists(skill_md, ec)) continue;
+
+        std::string desc;
+        std::ifstream ifs(skill_md);
+        std::string line;
+        int lines_read = 0;
+        while (std::getline(ifs, line) && lines_read < 25) {
+          ++lines_read;
+          if (line.rfind("description:", 0) == 0) {
+            desc = line.substr(12);
+            while (!desc.empty() && (desc.front() == ' ' || desc.front() == '\\"' || desc.front() == '\\'')) desc.erase(desc.begin());
+            while (!desc.empty() && (desc.back() == '\\"' || desc.back() == '\\'' || desc.back() == '\\r')) desc.pop_back();
+            break;
+          }
+          if (desc.empty() && !line.empty() && line.front() != '#' && line.rfind("---", 0) != 0) {
+            desc = line;
+          }
+        }
+        int py_count = 0;
+        const fs::path scripts_dir = entry.path() / "scripts";
+        if (fs::exists(scripts_dir, ec) && fs::is_directory(scripts_dir, ec)) {
+          for (const auto& sf : fs::directory_iterator(scripts_dir, ec)) {
+            if (sf.path().extension() == ".py") ++py_count;
+          }
+        }
+        SkillCatalogEntry item{slug, "/" + slug, "Blender 3D", true, desc.substr(0, 140), py_count};
+        if (matches_filter(item)) entries.push_back(std::move(item));
+      }
+      std::sort(entries.begin(), entries.end(), [](const SkillCatalogEntry& a, const SkillCatalogEntry& b) {
+        return a.name < b.name;
+      });
+    } else {
+      static const char* kCuratedBlenderSlugs[] = {
+          "blender-core", "blender-director", "blender-retopology-uv", "blender-asset-qa",
+          "blender-asset-optimization", "blender-hardsurface-modeling", "blender-sculpting",
+          "blender-pbr-materials", "blender-baking", "blender-rigging", "blender-animation",
+          "blender-geometry-nodes", "blender-export-pipelines", "blender-pipeline-automation",
+          "blender-rendering", "blender-simulation"};
+      for (const char* slug : kCuratedBlenderSlugs) {
+        SkillCatalogEntry item{slug, std::string("/") + slug, "Blender 3D", false,
+                               "Lazy Proot Blender skill (run Setup Wizard once online to clone)", 0};
+        if (matches_filter(item)) entries.push_back(std::move(item));
+      }
+    }
+
+    send_line(session, encode_skills_catalog("EL4CTEO/blender-skills", repo_dir, entries));
   } else if (type == "CANCEL_TASK") {
     const auto req_id = safe_val<std::string>(msg, "requestId", "");
     std::lock_guard<std::mutex> lock(cancel_mu_);
@@ -2393,6 +2503,104 @@ bool is_blender_rig_request(const uds::InferRequest& req) {
   return mentions_avatar && action_verb;
 }
 
+std::vector<std::string> detect_blender_skill_slugs(const uds::InferRequest& req) {
+  std::vector<std::string> slugs;
+  auto add_slug = [&](const std::string& s) {
+    if (s.empty() || slugs.size() >= 2) return;
+    if (std::find(slugs.begin(), slugs.end(), s) == slugs.end()) slugs.push_back(s);
+  };
+
+  for (const auto& sk : req.activeSkills) {
+    const std::string nm = to_lower_copy(sk.name);
+    const std::string cmd = to_lower_copy(sk.triggerCommand);
+    if (nm.rfind("blender-", 0) == 0) add_slug(nm);
+    else if (cmd.rfind("/blender-", 0) == 0) add_slug(cmd.substr(1));
+  }
+
+  const std::string lp = to_lower_copy(req.prompt);
+  struct Rule { const char* kw; const char* slug; };
+  static constexpr Rule kRules[] = {
+      {"qa_check", "blender-asset-qa"},
+      {"non-manifold", "blender-asset-qa"},
+      {"asset qa", "blender-asset-qa"},
+      {"retopo", "blender-retopology-uv"},
+      {"quadriflow", "blender-retopology-uv"},
+      {"unwrap", "blender-retopology-uv"},
+      {"uv ", "blender-retopology-uv"},
+      {"decimate", "blender-asset-optimization"},
+      {"lod", "blender-asset-optimization"},
+      {"polycount", "blender-asset-optimization"},
+      {"hardsurface", "blender-hardsurface-modeling"},
+      {"hard surface", "blender-hardsurface-modeling"},
+      {"bevel", "blender-hardsurface-modeling"},
+      {"sculpt", "blender-sculpting"},
+      {"pbr", "blender-pbr-materials"},
+      {"principled", "blender-pbr-materials"},
+      {"bake", "blender-baking"},
+      {"geometry node", "blender-geometry-nodes"},
+      {"geonode", "blender-geometry-nodes"},
+      {"rigging", "blender-rigging"},
+      {"animation", "blender-animation"},
+      {"batch_process", "blender-pipeline-automation"},
+      {"export pipeline", "blender-export-pipelines"},
+      {"render", "blender-rendering"},
+  };
+  for (const auto& r : kRules) {
+    if (lp.find(r.kw) != std::string::npos) add_slug(r.slug);
+  }
+  if (slugs.empty() && (lp.find("blender") != std::string::npos || lp.find("bpy") != std::string::npos)) {
+    add_slug("blender-director");
+  }
+  return slugs;
+}
+
+void hydrate_blender_skills_lazy(uds::InferRequest& req, const NdjsonEmitter& emit_ndjson) {
+  const auto slugs = detect_blender_skill_slugs(req);
+  if (slugs.empty()) return;
+
+  namespace fs = std::filesystem;
+  const std::string skills_root = "/opt/lilith/skills/blender-skills/skills";
+  bool loaded_any = false;
+  for (const auto& slug : slugs) {
+    const fs::path md_path = fs::path(skills_root) / slug / "SKILL.md";
+    std::error_code ec;
+    if (!fs::exists(md_path, ec)) continue;
+    std::ifstream ifs(md_path);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (content.size() > 1500) content = content.substr(0, 1500) + "...[truncated]";
+    if (!content.empty()) {
+      req.ragSnippets.push_back("[Lazy Blender SKILL · " + slug + "]\\n" + content);
+      loaded_any = true;
+    }
+  }
+  if (loaded_any) {
+    req.ragSnippets.push_back(
+        "[Blender ARM64 Runtime Guard] Execute one-shot 'blender --background --factory-startup --python'; "
+        "skip live MCP daemon to save Android RAM; check Blender 4.x vs 5.2 API (action.fcurves vs channelbag) and keep Cycles samples low on mobile CPU.");
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Lazy Blender Skills hydrated (" + std::to_string(slugs.size()) + " of 28) -> " + slugs.front()));
+  }
+}
+
+bool is_blender_skill_exec_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  if (lp.find("run blender skill") != std::string::npos ||
+      lp.find("qa_check") != std::string::npos ||
+      lp.find("blender-asset-qa") != std::string::npos ||
+      lp.find("/blender-") != std::string::npos) {
+    return true;
+  }
+  const bool has_model =
+      lp.find(".glb") != std::string::npos || lp.find(".gltf") != std::string::npos ||
+      lp.find(".obj") != std::string::npos || lp.find(".fbx") != std::string::npos ||
+      lp.find(".blend") != std::string::npos;
+  const bool has_skill_verb =
+      lp.find("retopo") != std::string::npos || lp.find("unwrap") != std::string::npos ||
+      lp.find("decimate") != std::string::npos || lp.find("mesh qa") != std::string::npos;
+  return has_model && has_skill_verb;
+}
+
 bool is_godot_cli_request(const uds::InferRequest& req) {
   const std::string lp = to_lower_copy(req.prompt);
   return lp.find("run godot") != std::string::npos ||
@@ -3016,6 +3224,7 @@ void execute_infer_task(
       lower_tab == "build" ||
       is_image_gen_request(req) ||
       is_blender_rig_request(req) ||
+      is_blender_skill_exec_request(req) ||
       is_godot_cli_request(req) ||
       is_apk_build_request(req) ||
       (!req.workspaceRoot.empty() && has_engineering_verb);
@@ -3095,6 +3304,7 @@ void execute_infer_task(
     for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
       enriched_req.ragSnippets.push_back(tool_doc);
     }
+    hydrate_blender_skills_lazy(enriched_req, emit_ndjson);
     if (!req.workspaceRoot.empty()) {
       for (const auto& proj_doc : memory::query_workspace_rag(req.workspaceRoot, req.prompt, 4)) {
         enriched_req.ragSnippets.push_back(proj_doc);
@@ -3347,6 +3557,37 @@ void execute_infer_task(
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
     emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Completed Blender Auto-Rig " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // On-demand EL4CTEO/blender-skills one-shot headless execution (no live MCP daemon in RAM)
+  if (is_blender_skill_exec_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    const auto matched_slugs = detect_blender_skill_slugs(req);
+    const std::string skill_slug = matched_slugs.empty() ? std::string("blender-asset-qa") : matched_slugs.front();
+    std::string model_path = ResidentRuntime::resolve_avatar_model_path(req.prompt);
+    if (model_path.empty()) model_path = req.workspaceRoot.empty() ? std::string("/workspace/model.glb") : (req.workspaceRoot + "/model.glb");
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Blender Skill (Headless · LLM unloaded for LMK safety): " + skill_slug + " -> " + model_path));
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
+    lua_vm.hot_swap_plugin("plugins/blender_skills_wrapper.lua");
+    const std::string out = lua_vm.invoke_command("blender.skill", skill_slug, model_path);
+    coalescer.push("[Blender Skill · " + skill_slug + "]\\n" + out + "\\n");
+    if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Executed Blender skill " + skill_slug));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
@@ -5052,7 +5293,13 @@ std::vector<std::string> query_tool_rag(
       low.find("vrm") != std::string::npos || low.find("glb") != std::string::npos ||
       low.find("gltf") != std::string::npos || low.find("rig") != std::string::npos ||
       low.find("skeleton") != std::string::npos || low.find("armature") != std::string::npos ||
-      low.find("doctool") != std::string::npos;
+      low.find("doctool") != std::string::npos || low.find("retopo") != std::string::npos ||
+      low.find("unwrap") != std::string::npos || low.find("pbr") != std::string::npos ||
+      low.find("bake") != std::string::npos || low.find("decimate") != std::string::npos ||
+      low.find("geometry node") != std::string::npos || low.find("manifold") != std::string::npos ||
+      low.find("qa_check") != std::string::npos || low.find(".obj") != std::string::npos ||
+      low.find(".fbx") != std::string::npos || low.find(".stl") != std::string::npos ||
+      low.find("apk") != std::string::npos || low.find("convert") != std::string::npos;
   if (!relevant || !std::filesystem::exists(jsonl_path)) return out;
 
   std::vector<std::string> terms;
@@ -5693,6 +5940,70 @@ function plugin.apply(ctx)
     local handle = io.popen("proot-distro login kali -- " .. cmd .. " 2>&1")
     if not handle then
       return { ok = false, stderr = "Proot Blender invocation failure" }
+    end
+    local stdout = handle:read("*a")
+    local ok, _, code = handle:close()
+    return { ok = ok == true, exitCode = code or 0, stdout = stdout }
+  end)
+end
+
+return plugin
+`,
+  },
+  {
+    path: 'plugins/blender_skills_wrapper.lua',
+    language: 'lua',
+    subsystem: '03 · Lazy 28-Skill Blender Headless Runner',
+    summary: 'On-demand Cordis LuaJIT plugin invoking EL4CTEO/blender-skills Python workflows via one-shot headless blender --background (zero idle MCP RAM).',
+    content: `-- Cordis-style LuaJIT wrapper for EL4CTEO/blender-skills (28 lazy skills in Proot Kali)
+-- Runs headless one-shot commands only when triggered (skips live MCP daemon to protect Android LMK RAM).
+
+local plugin = {
+  name = "blender-28-skills",
+  inject = { "proot", "tab" },
+}
+
+local TAB_SCHEMA = [[
+{
+  "pluginId": "blender-28-skills",
+  "title": "Blender 28-Skill Pipeline",
+  "layout": "form",
+  "fields": [
+    { "id": "skillName", "type": "select", "label": "Blender Skill", "value": "blender-asset-qa", "options": ["blender-director", "blender-asset-qa", "blender-retopology-uv", "blender-asset-optimization", "blender-rigging", "blender-pbr-materials", "blender-hardsurface-modeling", "blender-geometry-nodes", "blender-export-pipelines", "blender-pipeline-automation", "blender-rendering", "blender-animation"] },
+    { "id": "modelPath", "type": "text", "label": "Input Mesh / Blend File", "value": "/workspace/model.glb" },
+    { "id": "scriptArgs", "type": "text", "label": "Optional Script / Args", "value": "--qa" },
+    { "id": "runSkill", "type": "action", "label": "Run Blender Skill Headless" }
+  ]
+}
+]]
+
+function plugin.apply(ctx)
+  ctx.tab("Blender 28-Skill Pipeline", TAB_SCHEMA)
+
+  ctx.command("blender.skill", function(skill_name, input_path, script_args)
+    local slug = (skill_name and skill_name ~= "") and skill_name or "blender-asset-qa"
+    local src = (input_path and input_path ~= "") and input_path or "/workspace/model.glb"
+    local extra = (script_args and script_args ~= "") and script_args or ""
+    local skill_dir = "/opt/lilith/skills/blender-skills/skills/" .. slug
+    local cmd = string.format(
+      'SKILL_DIR=%q; IN=%q; EXTRA=%q; ' ..
+      'if [ ! -d "$SKILL_DIR" ]; then echo "ERR: Skill %s not installed. Run Setup Wizard online once."; exit 1; fi; ' ..
+      'PY_SCRIPT="$(find "$SKILL_DIR/scripts" -maxdepth 2 -name \\'*.py\\' 2>/dev/null | head -n 1)"; ' ..
+      'if [ -n "$PY_SCRIPT" ]; then blender --background --factory-startup --python "$PY_SCRIPT" -- "$IN" $EXTRA 2>&1; ' ..
+      'else head -n 60 "$SKILL_DIR/SKILL.md"; fi',
+      skill_dir, src, extra, slug
+    )
+
+    local sock = io.popen(string.format("printf '%%s\\n' %q | socat - UNIX-CONNECT:/tmp/lilith_proot_worker.sock 2>/dev/null", cmd))
+    local out = sock and sock:read("*a") or ""
+    if sock then sock:close() end
+    if out ~= "" then
+      return { ok = true, exitCode = 0, stdout = out }
+    end
+
+    local handle = io.popen("proot-distro login kali -- bash -lc " .. string.format("%q", cmd) .. " 2>&1")
+    if not handle then
+      return { ok = false, stderr = "Proot blender-skills invocation failure" }
     end
     local stdout = handle:read("*a")
     local ok, _, code = handle:close()
@@ -6418,7 +6729,7 @@ set -euo pipefail
 LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys"
+mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys" "$LILITH_OPT/skills"
 mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 
 echo "[1/7] Installing Proot Kali QA, Maths, Offline APK Builder, Media Converters & Red-Team packages..."
@@ -6482,11 +6793,14 @@ if curl -fsSL "$GODOT_URL" -o "$GODOT_ZIP"; then
   rm -f "$GODOT_ZIP"
 fi
 
-echo "[5/7] Syncing Brain helper scripts & LuaJIT wrappers into $LILITH_OPT..."
+echo "[5/7] Cloning lazy EL4CTEO/blender-skills (28 headless modules, no MCP daemon) & syncing wrappers..."
+if [ ! -d "$LILITH_OPT/skills/blender-skills/.git" ]; then
+  git clone --depth 1 https://github.com/EL4CTEO/blender-skills "$LILITH_OPT/skills/blender-skills" || true
+fi
 cp -f "$BRAIN_ROOT/scripts/"*.py "$BRAIN_ROOT/scripts/"*.sh "$LILITH_OPT/scripts/" 2>/dev/null || true
 cp -f "$BRAIN_ROOT/plugins/"*.lua "$LILITH_OPT/plugins/" 2>/dev/null || true
 
-echo "[6/7] Building mmap Grimoire + local Godot/Blender API RAG corpus..."
+echo "[6/7] Building mmap Grimoire + local Godot/Blender 28-Skill RAG corpus..."
 python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
 python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
 
@@ -6916,8 +7230,76 @@ def extract_blender_bpy(blender_bin: str) -> list:
     return []
 
 
+def extract_el4cteo_blender_skills(skills_root: str = "/opt/lilith/skills/blender-skills/skills") -> list:
+    """Indexes compact 1-line trigger summaries for all 28 EL4CTEO/blender-skills modules (Stage 1 lazy RAG)."""
+    out = []
+    if os.path.isdir(skills_root):
+        for slug in sorted(os.listdir(skills_root)):
+            sdir = os.path.join(skills_root, slug)
+            smd = os.path.join(sdir, "SKILL.md")
+            if not os.path.isfile(smd):
+                continue
+            desc = ""
+            with open(smd, "r", encoding="utf-8", errors="ignore") as f:
+                for idx, line in enumerate(f):
+                    if idx > 28:
+                        break
+                    s = line.strip()
+                    if s.startswith("description:"):
+                        desc = s.split(":", 1)[1].strip().strip("\\"'")
+                        break
+                    if not desc and s and not s.startswith("#") and not s.startswith("---"):
+                        desc = s
+            py_scripts = []
+            scr_dir = os.path.join(sdir, "scripts")
+            if os.path.isdir(scr_dir):
+                py_scripts = sorted(fn for fn in os.listdir(scr_dir) if fn.endswith(".py"))
+            text = (
+                f"Skill /{slug}: {desc[:260]} "
+                f"(SKILL.md={smd}"
+                + (f"; scripts={','.join(py_scripts[:4])}" if py_scripts else "")
+                + "; run headless via blender --background --python, skip MCP daemon on Android)"
+            )
+            out.append({
+                "id": f"bskill_{slug}",
+                "tool": "blender_skill",
+                "skill": slug,
+                "topic": f"Blender Skill {slug}",
+                "text": text[:680],
+            })
+        if out:
+            return out
+
+    fallback = {
+        "blender-core": "Foundation Blender rules, script boundaries & headless execution.",
+        "blender-director": "Multi-step orchestrator decomposing complex 3D prompts across specialist skills.",
+        "blender-retopology-uv": "Quadriflow/Decimate/Planar retopo, seams, UDIMs & lightmap UV2 packing.",
+        "blender-asset-qa": "Automated qa_check.py geometry gate for non-manifold edges, inverted normals & scale.",
+        "blender-asset-optimization": "LOD chains, mesh decimation, cleanup & polygon budget optimization.",
+        "blender-hardsurface-modeling": "Bevels, booleans, weighted normals & hard-surface modifier stacks.",
+        "blender-sculpting": "Dynamic topology, voxel remesh & organic sculpting cleanup.",
+        "blender-pbr-materials": "Principled BSDF procedural node graphs & PBR texture slot setup.",
+        "blender-baking": "Normal, ambient occlusion, roughness & combined texture map baking (low-sample CPU-safe).",
+        "blender-rigging": "Armatures, bone constraints, control rigs & automatic heat weights.",
+        "blender-animation": "Keyframes, F-curves & NLA actions (note 4.x fcurves vs 5.2 channelbag API).",
+        "blender-geometry-nodes": "Procedural Geometry Nodes trees & parametric scattering.",
+        "blender-export-pipelines": "Engine-ready GLB/GLTF/FBX/USD exports for Godot, Unity & Unreal.",
+        "blender-pipeline-automation": "Headless batch_process.py directory scanning & batch conversion.",
+    }
+    for slug, desc in fallback.items():
+        out.append({
+            "id": f"bskill_{slug}",
+            "tool": "blender_skill",
+            "skill": slug,
+            "topic": f"Blender Skill {slug}",
+            "text": f"Skill /{slug}: {desc} (Clones to /opt/lilith/skills/blender-skills/skills/{slug} on Setup Wizard).",
+        })
+    return out
+
+
 def main(out_path: str = "/opt/lilith/rag/godot_blender_rag.jsonl") -> None:
     chunks = list(CURATED_CHUNKS)
+    chunks.extend(extract_el4cteo_blender_skills())
     chunks.extend(extract_godot_doctool("/opt/lilith/bin/godot"))
     blender_bin = shutil.which("blender") or ""
     chunks.extend(extract_blender_bpy(blender_bin))

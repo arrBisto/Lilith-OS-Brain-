@@ -716,6 +716,104 @@ bool is_blender_rig_request(const uds::InferRequest& req) {
   return mentions_avatar && action_verb;
 }
 
+std::vector<std::string> detect_blender_skill_slugs(const uds::InferRequest& req) {
+  std::vector<std::string> slugs;
+  auto add_slug = [&](const std::string& s) {
+    if (s.empty() || slugs.size() >= 2) return;
+    if (std::find(slugs.begin(), slugs.end(), s) == slugs.end()) slugs.push_back(s);
+  };
+
+  for (const auto& sk : req.activeSkills) {
+    const std::string nm = to_lower_copy(sk.name);
+    const std::string cmd = to_lower_copy(sk.triggerCommand);
+    if (nm.rfind("blender-", 0) == 0) add_slug(nm);
+    else if (cmd.rfind("/blender-", 0) == 0) add_slug(cmd.substr(1));
+  }
+
+  const std::string lp = to_lower_copy(req.prompt);
+  struct Rule { const char* kw; const char* slug; };
+  static constexpr Rule kRules[] = {
+      {"qa_check", "blender-asset-qa"},
+      {"non-manifold", "blender-asset-qa"},
+      {"asset qa", "blender-asset-qa"},
+      {"retopo", "blender-retopology-uv"},
+      {"quadriflow", "blender-retopology-uv"},
+      {"unwrap", "blender-retopology-uv"},
+      {"uv ", "blender-retopology-uv"},
+      {"decimate", "blender-asset-optimization"},
+      {"lod", "blender-asset-optimization"},
+      {"polycount", "blender-asset-optimization"},
+      {"hardsurface", "blender-hardsurface-modeling"},
+      {"hard surface", "blender-hardsurface-modeling"},
+      {"bevel", "blender-hardsurface-modeling"},
+      {"sculpt", "blender-sculpting"},
+      {"pbr", "blender-pbr-materials"},
+      {"principled", "blender-pbr-materials"},
+      {"bake", "blender-baking"},
+      {"geometry node", "blender-geometry-nodes"},
+      {"geonode", "blender-geometry-nodes"},
+      {"rigging", "blender-rigging"},
+      {"animation", "blender-animation"},
+      {"batch_process", "blender-pipeline-automation"},
+      {"export pipeline", "blender-export-pipelines"},
+      {"render", "blender-rendering"},
+  };
+  for (const auto& r : kRules) {
+    if (lp.find(r.kw) != std::string::npos) add_slug(r.slug);
+  }
+  if (slugs.empty() && (lp.find("blender") != std::string::npos || lp.find("bpy") != std::string::npos)) {
+    add_slug("blender-director");
+  }
+  return slugs;
+}
+
+void hydrate_blender_skills_lazy(uds::InferRequest& req, const NdjsonEmitter& emit_ndjson) {
+  const auto slugs = detect_blender_skill_slugs(req);
+  if (slugs.empty()) return;
+
+  namespace fs = std::filesystem;
+  const std::string skills_root = "/opt/lilith/skills/blender-skills/skills";
+  bool loaded_any = false;
+  for (const auto& slug : slugs) {
+    const fs::path md_path = fs::path(skills_root) / slug / "SKILL.md";
+    std::error_code ec;
+    if (!fs::exists(md_path, ec)) continue;
+    std::ifstream ifs(md_path);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (content.size() > 1500) content = content.substr(0, 1500) + "...[truncated]";
+    if (!content.empty()) {
+      req.ragSnippets.push_back("[Lazy Blender SKILL · " + slug + "]\n" + content);
+      loaded_any = true;
+    }
+  }
+  if (loaded_any) {
+    req.ragSnippets.push_back(
+        "[Blender ARM64 Runtime Guard] Execute one-shot 'blender --background --factory-startup --python'; "
+        "skip live MCP daemon to save Android RAM; check Blender 4.x vs 5.2 API (action.fcurves vs channelbag) and keep Cycles samples low on mobile CPU.");
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Lazy Blender Skills hydrated (" + std::to_string(slugs.size()) + " of 28) -> " + slugs.front()));
+  }
+}
+
+bool is_blender_skill_exec_request(const uds::InferRequest& req) {
+  const std::string lp = to_lower_copy(req.prompt);
+  if (lp.find("run blender skill") != std::string::npos ||
+      lp.find("qa_check") != std::string::npos ||
+      lp.find("blender-asset-qa") != std::string::npos ||
+      lp.find("/blender-") != std::string::npos) {
+    return true;
+  }
+  const bool has_model =
+      lp.find(".glb") != std::string::npos || lp.find(".gltf") != std::string::npos ||
+      lp.find(".obj") != std::string::npos || lp.find(".fbx") != std::string::npos ||
+      lp.find(".blend") != std::string::npos;
+  const bool has_skill_verb =
+      lp.find("retopo") != std::string::npos || lp.find("unwrap") != std::string::npos ||
+      lp.find("decimate") != std::string::npos || lp.find("mesh qa") != std::string::npos;
+  return has_model && has_skill_verb;
+}
+
 bool is_godot_cli_request(const uds::InferRequest& req) {
   const std::string lp = to_lower_copy(req.prompt);
   return lp.find("run godot") != std::string::npos ||
@@ -1339,6 +1437,7 @@ void execute_infer_task(
       lower_tab == "build" ||
       is_image_gen_request(req) ||
       is_blender_rig_request(req) ||
+      is_blender_skill_exec_request(req) ||
       is_godot_cli_request(req) ||
       is_apk_build_request(req) ||
       (!req.workspaceRoot.empty() && has_engineering_verb);
@@ -1418,6 +1517,7 @@ void execute_infer_task(
     for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
       enriched_req.ragSnippets.push_back(tool_doc);
     }
+    hydrate_blender_skills_lazy(enriched_req, emit_ndjson);
     if (!req.workspaceRoot.empty()) {
       for (const auto& proj_doc : memory::query_workspace_rag(req.workspaceRoot, req.prompt, 4)) {
         enriched_req.ragSnippets.push_back(proj_doc);
@@ -1670,6 +1770,37 @@ void execute_infer_task(
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
     emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Blender Auto-Rig " + req.requestId));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
+    return;
+  }
+
+  // On-demand EL4CTEO/blender-skills one-shot headless execution (no live MCP daemon in RAM)
+  if (is_blender_skill_exec_request(req)) {
+    ResidentRuntime::instance().unload_llm_for_heavy_task();
+    const auto matched_slugs = detect_blender_skill_slugs(req);
+    const std::string skill_slug = matched_slugs.empty() ? std::string("blender-asset-qa") : matched_slugs.front();
+    std::string model_path = ResidentRuntime::resolve_avatar_model_path(req.prompt);
+    if (model_path.empty()) model_path = req.workspaceRoot.empty() ? std::string("/workspace/model.glb") : (req.workspaceRoot + "/model.glb");
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "Blender Skill (Headless · LLM unloaded for LMK safety): " + skill_slug + " -> " + model_path));
+
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
+    lua_vm.hot_swap_plugin("plugins/blender_skills_wrapper.lua");
+    const std::string out = lua_vm.invoke_command("blender.skill", skill_slug, model_path);
+    coalescer.push("[Blender Skill · " + skill_slug + "]\n" + out + "\n");
+    if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
+
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Executed Blender skill " + skill_slug));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }

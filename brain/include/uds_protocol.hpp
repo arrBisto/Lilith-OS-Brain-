@@ -223,4 +223,40 @@ inline std::string encode_task_failed(const std::string& error) {
   return nlohmann::json{{"type", "TASK_FAILED"}, {"error", error}}.dump() + "\n";
 }
 
+struct SkillCatalogEntry {
+  std::string name;
+  std::string triggerCommand;
+  std::string category;
+  bool installed = false;
+  std::string description;
+  int scriptCount = 0;
+};
+
+inline std::string encode_skills_catalog(
+    const std::string& repo,
+    const std::string& installDir,
+    const std::vector<SkillCatalogEntry>& entries) {
+  nlohmann::json arr = nlohmann::json::array();
+  int installed_count = 0;
+  for (const auto& e : entries) {
+    if (e.installed) ++installed_count;
+    arr.push_back({
+        {"name", e.name},
+        {"triggerCommand", e.triggerCommand},
+        {"category", e.category},
+        {"installed", e.installed},
+        {"description", e.description},
+        {"scriptCount", e.scriptCount},
+    });
+  }
+  return nlohmann::json{
+      {"type", "SKILLS_CATALOG"},
+      {"repo", repo},
+      {"installDir", installDir},
+      {"installedCount", installed_count},
+      {"totalCount", static_cast<int>(entries.size())},
+      {"skills", std::move(arr)},
+  }.dump() + "\n";
+}
+
 }  // namespace lilith::uds

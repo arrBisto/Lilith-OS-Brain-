@@ -35,9 +35,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Plugin & Tool Ecosystem (REA & Craft)',
     layer: 'Plugins & Sandbox',
     summary:
-      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths solver/signer/decryption/RE/converter hooks, ARM64 .so Native Extension Bridge, ctx.tab dynamic UI schemas, Offline APK Builder (Gradle --offline / AAPT2+d8+apksigner), and Proot Kali CLI wrappers for REA and Craft Anything.',
-    components: ['Cordis LuaJIT VM', 'Lifecycle Fibers', 'Offline APK Builder', 'Universal File Converter', 'ARM64 .so Bridge', 'REA & Craft Proot Wrappers'],
-    constraints: ['Never compile Node.js REA, Gradle, or Rust Craft into APK', 'Install heavy SDKs exclusively inside Proot Kali Linux', 'Expose fast C++ sign/verify/ARM64/struct/CRC/convert hooks via ctx.maths'],
+      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths solver/signer/decryption/RE/converter hooks, ARM64 .so Native Extension Bridge, lazy 28-skill EL4CTEO Blender headless runner (two-stage RAG + LIST_SKILLS catalog, zero MCP daemon RAM), Offline APK Builder (Gradle --offline / AAPT2+d8+apksigner), and Proot Kali CLI wrappers for REA and Craft Anything.',
+    components: ['Cordis LuaJIT VM', 'Lazy 28-Skill Blender Runner', 'Offline APK Builder', 'Universal File Converter', 'ARM64 .so Bridge', 'REA & Craft Proot Wrappers'],
+    constraints: ['Never run live Blender MCP daemon or compile Node/Gradle/Rust into APK', 'Hydrate only 1-2 matched SKILL.md files lazily per turn', 'Expose fast C++ sign/verify/ARM64/struct/CRC/convert hooks via ctx.maths'],
     targetSection: 'plugins',
   },
   {
