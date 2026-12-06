@@ -7,15 +7,15 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Core Inference & Speed',
     layer: 'Core Runtime',
     summary:
-      'C++20 llama.cpp core with zero-copy mmap GGUF loading, RAM & draft LCP KV prefix reuse, batched K=4 speculative decoding, top_k(40)+min_p sampling, persistent TLS keep-alive SSE sessions, GBNF JSON grammar, libmtmd vision, Vulkan/OpenCL offload, and ARM big.LITTLE affinity.',
+      'C++20 llama.cpp core (safe baseline armv8.2-a+dotprod+fp16 with opt-in i8mm) featuring zero-copy mmap GGUF, n_ctx overflow compaction guard, RAM & draft LCP KV reuse, batched K=4 speculative decoding, persistent TLS keep-alive SSE, GBNF JSON grammar, full libmtmd offline + online base64 vision, and Vulkan/OpenCL offload.',
     components: [
+      'n_ctx Overflow Compaction Guard',
+      'libmtmd + Online Base64 Vision',
       'RAM & Draft LCP KV Reuse',
       'Batched K=4 Speculative Decoder',
-      'top_k(40) + min_p Sampler Chain',
-      'OnlineSessionPool TLS Keep-Alive',
-      'Vulkan / OpenCL GPU Offload',
+      'Safe ARMv8.2 Baseline (i8mm Opt-In)',
     ],
-    constraints: ['Reuse RAM & draft KV prefixes via llama_memory_seq_rm', 'Skip heavy disk RAG in avatar_chat fast-path', 'Warm verifier & 0.5B draft mmaps on VOICE_PREWARM'],
+    constraints: ['Compact older short_history & ragSnippets before hitting n_ctx limit', 'Inject stb_image/mmproj & base64 inlineData/image_url vision payloads', 'Default LILITH_ARM_I8MM OFF to avoid SIGILL on mid-tier ARM64 SoCs'],
     targetSection: 'scaffold',
   },
   {
@@ -24,9 +24,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Memory, Knowledge & Self-Improvement',
     layer: 'Memory & Knowledge',
     summary:
-      'Three-tier Biological Memory: sliding in-RAM ShortTermMemoryBuffer with idle session pruning, zstd-backed Hippocampus self-healing sleep consolidation (SQLite quick_check, FTS5/vec0 repair, LMDB stale reader cleanup, WAL/KV pruning, mimalloc collection, wake warmup), and SQLite FTS5 BM25 + 384-d sqlite-vec RRF hybrid recall.',
-    components: ['ShortTermMemoryBuffer (RAM)', 'SQLite FTS5 + 384-d RRF Hybrid', 'Self-Healing Sleep Consolidator', 'Tree-sitter AST Workspace RAG', 'LMDB Gotcha KV'],
-    constraints: ['Run PRAGMA quick_check & FTS5/vec0 repair in idle sleep', 'Clear stale LMDB reader locks and prune >256MB KV caches', 'Re-warm Grimoire, Soul Matrix, and WAL buffers on wake'],
+      'Three-tier Biological Memory anchored to unified <app_files_dir> paths: sliding in-RAM ShortTermMemoryBuffer, zstd-backed Hippocampus self-healing sleep consolidation (SQLite quick_check, FTS5/vec0 repair, LMDB cleanup, stale tts_cache/checkpoints/generated pruning, wake warmup), and SQLite-cached Tree-sitter AST Workspace RAG.',
+    components: ['Unified <app_files_dir> Paths', 'SQLite FTS5 + 384-d RRF Hybrid', 'Self-Healing Sleep Consolidator', 'SQLite-Cached AST Workspace RAG', 'RE2 Gotcha Auto-Diagnostics'],
+    constraints: ['Never hardcode /tmp/lilith_os/memory.db; resolve via get_app_data_root()', 'Cache Tree-sitter/brace AST chunks per mtime_ns in workspace_ast_chunks', 'Auto-prune generated/, checkpoints/, and tts_cache/ during sleep pass'],
     targetSection: 'memory',
   },
   {
@@ -35,9 +35,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Plugin & Tool Ecosystem (REA & Craft)',
     layer: 'Plugins & Sandbox',
     summary:
-      'Cordis-inspired LuaJIT VM with lifecycle fibers, reactive dependencies, ctx.maths solver/signer/decryption/RE/converter hooks, ARM64 .so Native Extension Bridge, lazy 28-skill EL4CTEO Blender headless runner (two-stage RAG + LIST_SKILLS catalog, zero MCP daemon RAM), Offline APK Builder (Gradle --offline / AAPT2+d8+apksigner), and Proot Kali CLI wrappers for REA and Craft Anything.',
-    components: ['Cordis LuaJIT VM', 'Lazy 28-Skill Blender Runner', 'Offline APK Builder', 'Universal File Converter', 'ARM64 .so Bridge', 'REA & Craft Proot Wrappers'],
-    constraints: ['Never run live Blender MCP daemon or compile Node/Gradle/Rust into APK', 'Hydrate only 1-2 matched SKILL.md files lazily per turn', 'Expose fast C++ sign/verify/ARM64/struct/CRC/convert hooks via ctx.maths'],
+      'Cordis-inspired LuaJIT VM with GotchaInterceptor + LoopBreaker auto-retry (run_lua_with_gotcha_retry) across all 7 Proot/Lua tools, 4-step Agentic ReAct [TOOL:...] loop (maths, convert, workspace_read, blender_skill, apk_build), lazy 28-skill EL4CTEO Blender runner, Offline APK Builder, and Proot Kali wrappers.',
+    components: ['Gotcha Auto-Retry Wrapper', '4-Step Agentic ReAct Tool Loop', 'Lazy 28-Skill Blender Runner', 'Offline APK Builder', 'Universal File Converter'],
+    constraints: ['Intercept Blender/Godot/APK/Proot failures via RE2 Gotcha rules & auto-retry', 'Validate agentic workspace_read & convert paths against workspace_root', 'Hydrate only 1-2 matched SKILL.md files lazily per turn'],
     targetSection: 'plugins',
   },
   {
@@ -57,9 +57,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Audio, Personality & Soul Matrix',
     layer: 'Cognition & Swarm',
     summary:
-      'mmap Soul Matrix with emotional decay, user mood mirroring, unrestricted Avatar tab banter, Humanization Pre-Processor, whisper.cpp offline STT + prosody, Silero VAD barge-in, and async VoiceClauseStreamer (4-word first flush) feeding sherpa-onnx kokoro-82m + Rubber Band.',
-    components: ['mmap Soul Matrix (40 Emotions)', 'Async VoiceClauseStreamer (4-Word)', 'Silero VAD Barge-In', 'sherpa-onnx Kokoro TTS', 'Rubber Band Pitch/Tempo'],
-    constraints: ['Dispatch TTS clauses on worker thread without blocking decode', 'Unlock all 40 Soul traits exclusively in avatar_chat', 'Trigger Silero VAD barge-in interrupt without lag'],
+      'mmap Soul Matrix under <app_files_dir>/soul_lmdb with emotional decay, user mood mirroring, unrestricted Avatar banter, whisper.cpp STT + prosody, full-duplex VOICE_BARGE_IN cancellation, and async VoiceClauseStreamer synthesizing 16-bit PCM WAV via KokoroTtsStreamer into TTS_AUDIO_FRAME packets.',
+    components: ['mmap Soul Matrix (40 Emotions)', 'Async VoiceClauseStreamer -> WAV', 'Full-Duplex VOICE_BARGE_IN', 'TTS_AUDIO_FRAME Emitter', 'Rubber Band Pitch/Tempo'],
+    constraints: ['Stream synthesized PCM WAV frames via TTS_AUDIO_FRAME without blocking decode', 'Halt active Kokoro synthesis immediately on VOICE_BARGE_IN', 'Unlock all 40 Soul traits exclusively in avatar_chat'],
     targetSection: 'labs',
   },
   {
@@ -68,9 +68,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'API & Network Management',
     layer: 'Core Runtime',
     summary:
-      'SOCK_STREAM NDJSON UDS server paired with an OpenSSL-backed Cloud SSE Router (Gemini, OpenAI, Anthropic, Groq, OpenRouter, DeepSeek) featuring Android CA cert resolution, Blind Vault keys, and offline GGUF Failover.',
-    components: ['NDJSON UDS Server', 'Online Cloud SSE Router', 'OpenSSL Android CA Bundle', 'Blind Vault Client', 'Offline Failover Guard'],
-    constraints: ['Never persist Vault secrets to SQLite/LMDB', 'Resolve Android system/Mozilla CA bundle for TLS', 'Fallback seamlessly to local Dolphin 3B on Failover/Hybrid'],
+      'SOCK_STREAM NDJSON UDS server (supporting VOICE_BARGE_IN, TTS_AUDIO_FRAME, CANCEL_TASK, LIST_SKILLS) paired with OpenSSL Cloud SSE Router (Gemini, OpenAI, Anthropic, Groq, OpenRouter, DeepSeek) featuring multimodal image payloads, Android CA certs, Blind Vault keys, and offline Failover.',
+    components: ['NDJSON UDS Server', 'Multimodal Cloud SSE Router', 'OpenSSL Android CA Bundle', 'Blind Vault Client', 'Offline Failover Guard'],
+    constraints: ['Never persist Vault secrets to SQLite/LMDB', 'Attach inlineData/image/image_url base64 payloads for attached images', 'Fallback seamlessly to local Dolphin 3B on Failover/Hybrid'],
     targetSection: 'uds-harness',
   },
   {
@@ -79,9 +79,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Swarm Mode',
     layer: 'Cognition & Swarm',
     summary:
-      'Four coordinated execution topologies: Relay Swarm (single offline model in RAM sequentially), Parallel Online Swarm, Hybrid Swarm (local orchestrator + cloud workers), and Failover Swarm.',
-    components: ['Relay Swarm (Offline)', 'Parallel Online Swarm', 'Hybrid Orchestrator', 'Failover Router'],
-    constraints: ['Unload previous model mmap before loading next Relay bot', 'Share context exclusively via Scratchpad blackboard', 'Snapshot progress on each bot handoff'],
+      'True Multi-Pass execution topologies: Relay Swarm (Architect -> Critic -> Refiner offline sequential passes), Parallel Swarm (concurrent std::async cloud passes + local/cloud synthesis), Hybrid Swarm (cloud research + local offline synthesis), and Failover Swarm, with miniz compressed disk checkpoints.',
+    components: ['Multi-Pass Relay Swarm', 'Concurrent Parallel Swarm', 'Hybrid Cloud->Local Orchestrator', 'Failover Router'],
+    constraints: ['Persist compressed miniz SwarmCheckpoints after every worker pass', 'Execute concurrent cloud workers via std::async in Parallel mode', 'Share inter-agent state cleanly via Scratchpad blackboard'],
     targetSection: 'labs',
   },
   {
@@ -101,9 +101,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Task Lifecycle & Black Box',
     layer: 'Core Runtime',
     summary:
-      'Deterministic event stream (TASK_STARTED, TASK_HEARTBEAT, TASK_COMPLETED, TASK_FAILED) backed by computational checkpointing of Swarm state and Scratchpad data for crash rollback.',
-    components: ['Lifecycle Emitter', 'Swarm Checkpointer', 'Scratchpad Snapshots', 'backward-cpp Crash Handler'],
-    constraints: ['Emit TASK_HEARTBEAT on long Proot/Swarm steps', 'Support CANCEL_TASK interruption via requestId', 'Restore last checkpoint after SIGSEGV/OOM'],
+      'Deterministic NDJSON event stream backed by SwarmCheckpointer (miniz mz_compress2 deflate to <app_files_dir>/checkpoints/<reqId>.ckpt.z) for crash rollback, cancel propagation, and backward-cpp recovery.',
+    components: ['Lifecycle Emitter', 'miniz SwarmCheckpointer', 'Scratchpad Snapshots', 'backward-cpp Crash Handler'],
+    constraints: ['Persist zlib-compressed JSON checkpoints across Relay/Parallel stages', 'Support CANCEL_TASK & VOICE_BARGE_IN interruption via requestId', 'Restore last checkpoint after SIGSEGV/OOM'],
     targetSection: 'uds-harness',
   },
   {
@@ -112,9 +112,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'The Directive Engine (Rule List)',
     layer: 'Cognition & Swarm',
     summary:
-      'Uses the inja template engine to inject active presets, custom directives, and task rules into the system prompt, guarded by the 3-attempt Loop Breaker.',
-    components: ['inja Template Compiler', 'Active Directive Injector', '3-Attempt Loop Breaker', 'Gotcha Re-evaluation Hook'],
-    constraints: ['Halt repeated failure loops at loopBreakerMaxAttempts (default 3)', 'Cross-check Gotcha List before retry', 'Report loop-breaker abort via TASK_FAILED'],
+      'Uses the inja template engine to inject active presets, custom directives, Agentic [TOOL:...] loop specs, and task rules into the system prompt, guarded by LoopBreaker + RE2 GotchaInterceptor auto-retry.',
+    components: ['inja Template Compiler', 'Active Directive Injector', '3-Attempt Loop Breaker', 'RE2 Gotcha Auto-Retry'],
+    constraints: ['Halt repeated failure loops at loopBreakerMaxAttempts (default 3)', 'Diagnose tool/Proot stderr with GotchaInterceptor before retry', 'Report loop-breaker abort via TASK_FAILED'],
     targetSection: 'uds-harness',
   },
 ];

@@ -5,8 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ARM64 optimization flags for big.LITTLE mobile targets & KleidiAI/dotprod kernels
-option(LILITH_ARM_I8MM "Enable ARMv8.6 i8mm + KleidiAI fast Q4 matrix kernels" ON)
+# ARM64 optimization flags for big.LITTLE mobile targets (keep baseline armv8.2-a+dotprod+fp16 to prevent SIGILL on older/midrange SoCs)
+option(LILITH_ARM_I8MM "Enable ARMv8.6 i8mm + KleidiAI fast Q4 matrix kernels (only enable on Cortex-A510/X2+ targets)" OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   if(LILITH_ARM_I8MM)
     add_compile_options(-march=armv8.2-a+dotprod+fp16+i8mm -O3 -fno-omit-frame-pointer)

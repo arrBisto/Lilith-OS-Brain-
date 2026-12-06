@@ -259,4 +259,28 @@ inline std::string encode_skills_catalog(
   }.dump() + "\n";
 }
 
+inline std::string encode_tts_audio_frame(
+    const std::string& requestId,
+    const std::string& wavPath,
+    int sampleRate,
+    int prePauseMs,
+    float pitchScale,
+    float timeRatio,
+    const std::string& stinger,
+    const std::string& emotionTag,
+    const std::string& text) {
+  return nlohmann::json{
+      {"type", "TTS_AUDIO_FRAME"},
+      {"requestId", requestId},
+      {"wavPath", wavPath},
+      {"sampleRate", sampleRate},
+      {"prePauseMs", prePauseMs},
+      {"pitchScale", pitchScale},
+      {"timeRatio", timeRatio},
+      {"stinger", stinger},
+      {"emotionTag", emotionTag},
+      {"text", text},
+  }.dump() + "\n";
+}
+
 }  // namespace lilith::uds

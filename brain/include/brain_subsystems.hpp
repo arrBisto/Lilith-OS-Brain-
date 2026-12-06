@@ -16,6 +16,8 @@ void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled);
 void wake_warmup_after_sleep();
 void set_shared_output_root(const std::string& app_files_dir);
+std::string get_app_data_root();
+std::string get_memory_db_path();
 std::string get_shared_output_root();
 
 using NdjsonEmitter = std::function<void(const std::string&)>;
@@ -90,8 +92,8 @@ struct SleepConsolidationStats {
   bool abortedEarly = false;
 };
 
-void warmup_sqlite_wal(const std::string& sqlite_path = "/tmp/lilith_os/memory.db");
-void checkpoint_sqlite_wal(const std::string& sqlite_path = "/tmp/lilith_os/memory.db");
+void warmup_sqlite_wal(const std::string& sqlite_path = "");
+void checkpoint_sqlite_wal(const std::string& sqlite_path = "");
 
 class MemoryRouter {
  public:
@@ -100,16 +102,28 @@ class MemoryRouter {
   std::vector<MemoryRouteResult> extract_and_strip_model_tags(std::string& raw_reply) const;
   void persist_route(
       const MemoryRouteResult& route,
-      const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
+      const std::string& sqlite_path = "",
       const std::string& bot_name = "global",
       const std::string& workspace_id = "") const;
   std::vector<std::string> recall_relevant(
       const std::string& prompt,
-      const std::string& sqlite_path = "/tmp/lilith_os/memory.db",
+      const std::string& sqlite_path = "",
       size_t limit = 4,
       const std::string& bot_name = "global",
       const std::string& workspace_id = "") const;
 };
+
+struct GotchaMatch {
+  bool matched = false;
+  std::string title;
+  std::string signature;
+  std::string mitigation;
+  std::string severity = "HIGH";
+};
+
+GotchaMatch inspect_tool_failure(
+    const std::string& tool_output,
+    const std::vector<uds::GotchaContext>& known_gotchas = {});
 
 class SleepConsolidator {
  public:
@@ -118,7 +132,7 @@ class SleepConsolidator {
       const std::function<bool()>& should_abort,
       size_t max_batch = 10,
       bool device_charging = false,
-      const std::string& runtime_root = "/tmp/lilith_os") const;
+      const std::string& runtime_root = "") const;
 };
 
 std::vector<std::string> query_tool_rag(

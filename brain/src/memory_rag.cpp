@@ -175,6 +175,21 @@ class SqliteWalPool {
         nullptr,
         nullptr);
 
+    // Persistent workspace AST chunk cache keyed by canonical root + rel_path + file mtime
+    sqlite3_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS workspace_ast_chunks ("
+        "workspace_root TEXT NOT NULL, "
+        "rel_path TEXT NOT NULL, "
+        "mtime_ns INTEGER NOT NULL, "
+        "chunk_idx INTEGER NOT NULL, "
+        "symbol_name TEXT NOT NULL DEFAULT '', "
+        "block_text TEXT NOT NULL, "
+        "PRIMARY KEY(workspace_root, rel_path, chunk_idx));",
+        nullptr,
+        nullptr,
+        nullptr);
+
     // Safe additive column migrations for pre-existing on-device memory.db files
     static constexpr const char* kMigrations[] = {
         "ALTER TABLE memories ADD COLUMN embedding_blob BLOB;",
@@ -289,13 +304,15 @@ size_t ShortTermMemoryBuffer::prune_idle_sessions(int64_t max_idle_ms) {
 }
 
 void warmup_sqlite_wal(const std::string& sqlite_path) {
+  const std::string resolved = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
   std::unique_lock<std::mutex> lock;
-  (void)SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  (void)SqliteWalPool::instance().acquire_locked(resolved, lock);
 }
 
 void checkpoint_sqlite_wal(const std::string& sqlite_path) {
+  const std::string resolved = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
   std::unique_lock<std::mutex> lock;
-  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved, lock);
   if (db) {
     sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
   }
@@ -385,7 +402,80 @@ class GotchaInterceptor {
     RE2 compiled(pattern, RE2::Quiet);
     return compiled.ok() && RE2::PartialMatch(stderr_log, compiled);
   }
+
+  GotchaMatch diagnose(const std::string& tool_output, const std::vector<uds::GotchaContext>& known_gotchas) const {
+    if (tool_output.empty()) return {};
+    for (const auto& g : known_gotchas) {
+      if (!g.errorSignature.empty() && matches_known_signature(tool_output, g.errorSignature)) {
+        return {true, g.title.empty() ? "Known Gotcha Signature" : g.title, g.errorSignature, g.mitigationRule, "HIGH"};
+      }
+    }
+
+    struct BuiltinRule {
+      const char* rx;
+      const char* title;
+      const char* mitigation;
+      const char* severity;
+    };
+    static constexpr BuiltinRule kBuiltins[] = {
+        {"(?i)(AttributeError:.*fcurves|Channelbag|BLENDER_VERSION)",
+         "Blender 4.x / 5.2 Action API Drift",
+         "Guard bpy animation access across action.fcurves (4.x) and layered channelbag APIs (5.2+).",
+         "MEDIUM"},
+        {"(?i)(Unable to open a display|DISPLAY.*not set|EGL_BAD|X11|glfwInit)",
+         "Headless Display Context Leak",
+         "Force --background --factory-startup or --headless CLI flags inside Proot Kali.",
+         "HIGH"},
+        {"(?i)(proot.*daemon not reachable|Connection refused|/tmp/lilith_proot_worker)",
+         "Proot Worker Socket Offline",
+         "Start /opt/lilith/scripts/proot_worker.sh inside Kali Proot before retrying tool call.",
+         "HIGH"},
+        {"(?i)(OutOfMemoryError|Java heap space|Killed|SIGKILL|Cannot allocate memory)",
+         "Android LMK / JVM Heap Exhaustion",
+         "Unload resident LLM, pass --max-workers=1 / -Xmx512m, or switch Offline APK Compiler to aapt2-direct.",
+         "CRITICAL"},
+        {"(?i)(aapt2: not found|d8: not found|android\.jar.*missing|Could not resolve.*offline mode)",
+         "Missing Offline Android SDK Artifact",
+         "Run setup_wizard_proot.sh while online once to cache aapt2/d8/android.jar, or retry with aapt2-direct mode.",
+         "HIGH"},
+        {"(?i)(No export template|export_presets\.cfg.*not found)",
+         "Godot Export Preset / Template Missing",
+         "Verify export_presets.cfg or downgrade verification to --check-only headless syntax pass.",
+         "MEDIUM"},
+    };
+    for (const auto& r : kBuiltins) {
+      if (matches_known_signature(tool_output, r.rx)) {
+        std::string sig = tool_output.substr(0, std::min<size_t>(160, tool_output.size()));
+        std::replace(sig.begin(), sig.end(), '\n', ' ');
+        return {true, r.title, sig, r.mitigation, r.severity};
+      }
+    }
+
+    static const RE2 kGenericErr("(?i)(?:ERR:|FATAL|Traceback \\(most recent call last\\)|Segmentation fault|exit code [1-9])");
+    if (RE2::PartialMatch(tool_output, kGenericErr)) {
+      std::istringstream iss(tool_output);
+      std::string line;
+      std::string snippet;
+      while (std::getline(iss, line)) {
+        if (RE2::PartialMatch(line, kGenericErr)) {
+          snippet = line.substr(0, 160);
+          break;
+        }
+      }
+      if (snippet.empty()) snippet = tool_output.substr(0, std::min<size_t>(160, tool_output.size()));
+      return {true, "Proot / Tool Execution Error", snippet,
+              "Inspect stderr trace, adjust flags/workspace inputs, and avoid repeating failing args.", "MEDIUM"};
+    }
+    return {};
+  }
 };
+
+GotchaMatch inspect_tool_failure(
+    const std::string& tool_output,
+    const std::vector<uds::GotchaContext>& known_gotchas) {
+  GotchaInterceptor interceptor;
+  return interceptor.diagnose(tool_output, known_gotchas);
+}
 
 std::string MemoryRouter::infer_slot_key(const std::string& utterance) const {
   static const RE2 kBeverage("(?i)\\b(coffee|espresso|matcha|tea|drink|beverage|latte)\\b");
@@ -519,8 +609,9 @@ void MemoryRouter::persist_route(
     indexed_fact = indexed_fact.substr(0, 217) + "...";
   }
 
+  const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
   std::unique_lock<std::mutex> lock;
-  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved_db, lock);
   if (!db) return;
 
   // Deduplicate / reinforce matching active facts before inserting a duplicate row
@@ -648,7 +739,8 @@ std::vector<std::string> MemoryRouter::recall_relevant(
     const std::string& bot_name,
     const std::string& workspace_id) const {
   std::vector<std::string> out;
-  if (limit == 0 || !std::filesystem::exists(sqlite_path)) return out;
+  const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
+  if (limit == 0 || !std::filesystem::exists(resolved_db)) return out;
 
   std::vector<std::string> keywords;
   std::string cur;
@@ -666,7 +758,7 @@ std::vector<std::string> MemoryRouter::recall_relevant(
   const std::string effective_bot = bot_name.empty() ? "global" : bot_name;
 
   std::unique_lock<std::mutex> lock;
-  sqlite3* db = SqliteWalPool::instance().acquire_locked(sqlite_path, lock);
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved_db, lock);
   if (!db) return out;
 
   struct ScoredMem {
@@ -1030,9 +1122,11 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
     }
   }
 
+  const std::string root_dir = runtime_root.empty() ? core::get_app_data_root() : runtime_root;
+
   // 3. LMDB stale reader-lock recovery (prevents Android killed PIDs from blocking Soul/Gotcha writes)
   if (!should_abort()) {
-    const std::string lmdb_dir = runtime_root + "/soul_lmdb";
+    const std::string lmdb_dir = root_dir + "/soul_lmdb";
     std::error_code ec;
     if (fs::exists(lmdb_dir, ec)) {
       MDB_env* env = nullptr;
@@ -1055,7 +1149,7 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
 
   if (!should_abort()) {
     std::error_code ec;
-    const std::string kv_dir = runtime_root + "/kv_cache";
+    const std::string kv_dir = root_dir + "/kv_cache";
     if (fs::exists(kv_dir, ec)) {
       struct KvFile {
         fs::path path;
@@ -1085,16 +1179,19 @@ SleepConsolidationStats SleepConsolidator::run_idle_pass(
       }
     }
 
-    const std::string gen_dir = runtime_root + "/generated";
-    if (fs::exists(gen_dir, ec)) {
-      const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
-      for (const auto& entry : fs::directory_iterator(gen_dir, fs::directory_options::skip_permission_denied, ec)) {
+    auto prune_older_than = [&](const std::string& dir, std::chrono::hours age) {
+      if (!fs::exists(dir, ec)) return;
+      const auto cutoff = fs::file_time_type::clock::now() - age;
+      for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         if (entry.last_write_time(ec) < cutoff) {
           if (fs::remove(entry.path(), ec)) ++stats.cleanedFiles;
         }
       }
-    }
+    };
+    prune_older_than(root_dir + "/generated", std::chrono::hours(24));
+    prune_older_than(root_dir + "/checkpoints", std::chrono::hours(24));
+    prune_older_than(root_dir + "/tts_cache", std::chrono::hours(2));
   }
 
   // 5. Probe Proot worker health & auto-restart Maths daemon if socket fell asleep while charging
@@ -1228,6 +1325,15 @@ std::vector<std::string> query_workspace_rag(
   std::error_code ec;
   if (!fs::exists(workspace_root, ec)) return out;
 
+#if defined(LILITH_HAS_TREESITTER_HEADER)
+  // Verify live tree-sitter parser lifecycle handle when linked via Setup Wizard
+  TSParser* ts_guard = ts_parser_new();
+  const bool ts_runtime_ok = (ts_guard != nullptr);
+  if (ts_guard) ts_parser_delete(ts_guard);
+#else
+  const bool ts_runtime_ok = false;
+#endif
+
   std::string low = prompt;
   std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
@@ -1244,42 +1350,97 @@ std::vector<std::string> query_workspace_rag(
   }
   if (cur.size() >= 3) terms.push_back(cur);
 
+  struct AstChunk {
+    std::string symbol;
+    std::string body;
+  };
   struct ScoredSnippet {
     int score;
     std::string text;
   };
   std::vector<ScoredSnippet> hits;
 
-  auto extract_symbol_chunks = [](const std::string& source) -> std::vector<std::string> {
+  auto extract_ast_blocks = [](const std::string& source, const std::string& ext) -> std::vector<AstChunk> {
     static const RE2 kDeclRx(
-        "(?:^|\\n)\\s*(?:class|struct|enum|fun|func|def|fn|void|int|bool|auto|template|extends|const\\s+auto)\\b[^\\n]{0,100}");
-    std::vector<std::string> blocks;
-    re2::StringPiece sp(source);
+        "^\\s*(?:export\\s+)?(?:async\\s+|public\\s+|private\\s+|protected\\s+|static\\s+|inline\\s+)?"
+        "(?:class|struct|enum|interface|fun|func|def|fn|function|impl|trait|extends|template|void|int|bool|auto|const\\s+auto)\\b([^\\n]{0,96})");
+    const bool indent_lang = (ext == ".py" || ext == ".gd" || ext == ".yaml" || ext == ".yml");
+    std::vector<AstChunk> blocks;
     std::istringstream iss(source);
     std::string line;
-    std::string cur_block;
-    while (std::getline(iss, line)) {
-      const bool is_decl = RE2::PartialMatch(line, kDeclRx);
-      if (is_decl && cur_block.size() >= 80) {
-        blocks.push_back(cur_block);
-        cur_block.clear();
+    std::string cur_sym = "top_level";
+    std::string cur_body;
+    int brace_depth = 0;
+    bool in_block = false;
+    int base_indent = -1;
+
+    auto flush_block = [&]() {
+      if (!cur_body.empty()) {
+        blocks.push_back({cur_sym, cur_body});
+        cur_body.clear();
       }
-      if (cur_block.size() < 420) {
-        if (!cur_block.empty()) cur_block.push_back(' ');
-        size_t first_ns = line.find_first_not_of(" \t");
-        if (first_ns != std::string::npos) cur_block += line.substr(first_ns);
+      in_block = false;
+      brace_depth = 0;
+      base_indent = -1;
+    };
+
+    while (std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      size_t first_ns = line.find_first_not_of(" \t");
+      if (first_ns == std::string::npos) continue;
+      const int indent = static_cast<int>(first_ns);
+
+      std::string decl_tail;
+      const bool is_decl = RE2::PartialMatch(line, kDeclRx, &decl_tail);
+      if (is_decl && (!in_block || cur_body.size() >= 96 || (indent_lang && indent <= base_indent))) {
+        flush_block();
+        in_block = true;
+        base_indent = indent;
+        cur_sym = line.substr(first_ns);
+        if (cur_sym.size() > 64) cur_sym.resize(64);
+      }
+
+      if (cur_body.size() < 480) {
+        if (!cur_body.empty()) cur_body.push_back(' ');
+        cur_body += line.substr(first_ns);
+      }
+
+      if (!indent_lang) {
+        bool in_sq = false;
+        bool in_dq = false;
+        for (size_t i = 0; i < line.size(); ++i) {
+          char ch = line[i];
+          if (ch == '\\' && i + 1 < line.size()) {
+            ++i;
+            continue;
+          }
+          if (ch == '\'' && !in_dq) in_sq = !in_sq;
+          else if (ch == '"' && !in_sq) in_dq = !in_dq;
+          else if (!in_sq && !in_dq) {
+            if (ch == '{') ++brace_depth;
+            else if (ch == '}' && brace_depth > 0) --brace_depth;
+          }
+        }
+        if (in_block && brace_depth == 0 && cur_body.find('{') != std::string::npos && cur_body.size() >= 48) {
+          flush_block();
+        }
+      } else if (cur_body.size() >= 420) {
+        flush_block();
       }
     }
-    if (!cur_block.empty()) blocks.push_back(cur_block);
-    if (blocks.empty() && !source.empty()) blocks.push_back(source.substr(0, 260));
+    flush_block();
+    if (blocks.empty() && !source.empty()) blocks.push_back({"module", source.substr(0, 280)});
     return blocks;
   };
+
+  std::unique_lock<std::mutex> db_lock;
+  sqlite3* cache_db = SqliteWalPool::instance().acquire_locked(core::get_memory_db_path(), db_lock);
 
   size_t files_scanned = 0;
   for (fs::recursive_directory_iterator it(workspace_root, fs::directory_options::skip_permission_denied, ec);
        it != fs::recursive_directory_iterator();
        it.increment(ec)) {
-    if (ec || files_scanned >= 96) break;
+    if (ec || files_scanned >= 128) break;
     const std::string name = it->path().filename().string();
     // Explicitly skip .lilith_project.json Harness metadata and build/vcs directories
     if (it->is_directory(ec)) {
@@ -1293,16 +1454,91 @@ std::vector<std::string> query_workspace_rag(
     if (ec || sz == 0 || sz > 262144) continue;
     ++files_scanned;
 
-    std::ifstream ifs(it->path());
-    if (!ifs.is_open()) continue;
-    std::string content(std::min<size_t>(static_cast<size_t>(sz), 8192), '\0');
-    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
-    content.resize(static_cast<size_t>(ifs.gcount()));
-
     const std::string rel = fs::relative(it->path(), workspace_root, ec).string();
     const std::string file_tag = rel.empty() ? name : rel;
-    for (const auto& block : extract_symbol_chunks(content)) {
-      std::string hay = file_tag + " " + block;
+    const auto mtime_tp = it->last_write_time(ec);
+    const int64_t mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(mtime_tp.time_since_epoch()).count();
+
+    std::vector<AstChunk> blocks;
+    if (cache_db) {
+      sqlite3_stmt* q_stmt = nullptr;
+      if (sqlite3_prepare_v2(
+              cache_db,
+              "SELECT mtime_ns, symbol_name, block_text FROM workspace_ast_chunks "
+              "WHERE workspace_root = ? AND rel_path = ? ORDER BY chunk_idx ASC;",
+              -1,
+              &q_stmt,
+              nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q_stmt, 1, workspace_root.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q_stmt, 2, file_tag.c_str(), -1, SQLITE_TRANSIENT);
+        bool mtime_ok = true;
+        while (sqlite3_step(q_stmt) == SQLITE_ROW) {
+          if (sqlite3_column_int64(q_stmt, 0) != mtime_ns) {
+            mtime_ok = false;
+            blocks.clear();
+            break;
+          }
+          const char* sym_c = reinterpret_cast<const char*>(sqlite3_column_text(q_stmt, 1));
+          const char* body_c = reinterpret_cast<const char*>(sqlite3_column_text(q_stmt, 2));
+          if (body_c) blocks.push_back({sym_c ? sym_c : "", body_c});
+        }
+        sqlite3_finalize(q_stmt);
+        if (!mtime_ok) blocks.clear();
+      }
+    }
+
+    if (blocks.empty()) {
+      std::ifstream ifs(it->path());
+      if (!ifs.is_open()) continue;
+      std::string content(std::min<size_t>(static_cast<size_t>(sz), 16384), '\0');
+      ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+      content.resize(static_cast<size_t>(ifs.gcount()));
+
+      std::string ext = it->path().extension().string();
+      std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      blocks = extract_ast_blocks(content, ext);
+
+      if (cache_db && !blocks.empty()) {
+        sqlite3_stmt* del_stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                cache_db,
+                "DELETE FROM workspace_ast_chunks WHERE workspace_root = ? AND rel_path = ?;",
+                -1,
+                &del_stmt,
+                nullptr) == SQLITE_OK) {
+          sqlite3_bind_text(del_stmt, 1, workspace_root.c_str(), -1, SQLITE_TRANSIENT);
+          sqlite3_bind_text(del_stmt, 2, file_tag.c_str(), -1, SQLITE_TRANSIENT);
+          sqlite3_step(del_stmt);
+          sqlite3_finalize(del_stmt);
+        }
+        sqlite3_stmt* ins_stmt = nullptr;
+        if (sqlite3_prepare_v2(
+                cache_db,
+                "INSERT OR REPLACE INTO workspace_ast_chunks "
+                "(workspace_root, rel_path, mtime_ns, chunk_idx, symbol_name, block_text) VALUES (?, ?, ?, ?, ?, ?);",
+                -1,
+                &ins_stmt,
+                nullptr) == SQLITE_OK) {
+          for (size_t idx = 0; idx < blocks.size(); ++idx) {
+            sqlite3_bind_text(ins_stmt, 1, workspace_root.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins_stmt, 2, file_tag.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(ins_stmt, 3, mtime_ns);
+            sqlite3_bind_int(ins_stmt, 4, static_cast<int>(idx));
+            sqlite3_bind_text(ins_stmt, 5, blocks[idx].symbol.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins_stmt, 6, blocks[idx].body.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(ins_stmt);
+            sqlite3_reset(ins_stmt);
+          }
+          sqlite3_finalize(ins_stmt);
+        }
+      }
+    }
+
+    const std::string tag_prefix = ts_runtime_ok ? "[TreeSitter AST · " : "[AST Block · ";
+    for (const auto& block : blocks) {
+      std::string hay = file_tag + " " + block.symbol + " " + block.body;
       std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
       });
@@ -1310,9 +1546,9 @@ std::vector<std::string> query_workspace_rag(
       for (const auto& t : terms) {
         if (hay.find(t) != std::string::npos) score += 2;
       }
-      std::string compact = block.substr(0, 260);
+      std::string compact = block.body.substr(0, 260);
       std::replace(compact.begin(), compact.end(), '\n', ' ');
-      hits.push_back({score, "[AST Symbol · " + file_tag + "] " + compact});
+      hits.push_back({score, tag_prefix + file_tag + (block.symbol.empty() ? "" : (" :: " + block.symbol)) + "] " + compact});
     }
   }
 

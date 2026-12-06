@@ -437,6 +437,28 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
     }
 
     send_line(session, encode_skills_catalog("EL4CTEO/blender-skills", repo_dir, entries));
+  } else if (type == "VOICE_BARGE_IN") {
+    const auto req_id = safe_val<std::string>(msg, "requestId", "");
+    int cancelled = 0;
+    {
+      std::lock_guard<std::mutex> lock(cancel_mu_);
+      if (!req_id.empty()) {
+        if (auto it = cancel_flags_.find(req_id); it != cancel_flags_.end()) {
+          it->second->store(true, std::memory_order_relaxed);
+          ++cancelled;
+        }
+      } else {
+        for (auto& [_, flag] : cancel_flags_) {
+          flag->store(true, std::memory_order_relaxed);
+          ++cancelled;
+        }
+      }
+    }
+    send_line(
+        session,
+        encode_task_event(
+            "TASK_HEARTBEAT",
+            "VOICE_BARGE_IN acknowledged -> interrupted " + std::to_string(cancelled) + " active task(s)"));
   } else if (type == "CANCEL_TASK") {
     const auto req_id = safe_val<std::string>(msg, "requestId", "");
     std::lock_guard<std::mutex> lock(cancel_mu_);

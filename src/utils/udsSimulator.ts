@@ -12,6 +12,7 @@ const VALID_OUTBOUND_TYPES = new Set([
   'ACTION_RESPONSE',
   'HARNESS_ACTIVITY',
   'VOICE_PREWARM',
+  'VOICE_BARGE_IN',
   'LIST_SKILLS',
   'CANCEL_TASK',
 ]);
@@ -21,6 +22,7 @@ const VALID_INBOUND_TYPES = new Set([
   'TASK_STARTED',
   'TASK_HEARTBEAT',
   'TOKEN_DELTA',
+  'TTS_AUDIO_FRAME',
   'VAULT_SECRET_REQUEST',
   'ACTION_REQUEST',
   'DYNAMIC_TAB_SCHEMA',
@@ -93,6 +95,12 @@ export function validateNdjsonPacket(
     if (parsed.type === 'VOICE_PREWARM') {
       if (typeof parsed.botName !== 'string' || !parsed.botName.length) {
         return { valid: false, note: 'VOICE_PREWARM requires botName' };
+      }
+    }
+
+    if (parsed.type === 'TTS_AUDIO_FRAME') {
+      if (typeof parsed.wavPath !== 'string' || typeof parsed.sampleRate !== 'number') {
+        return { valid: false, note: 'TTS_AUDIO_FRAME requires wavPath and numeric sampleRate' };
       }
     }
 

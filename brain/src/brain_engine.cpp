@@ -19,6 +19,10 @@
 #    define LILITH_HAS_MTMD_HEADER 1
 #    include <mtmd.h>
 #  endif
+#  if __has_include(<mtmd-helper.h>)
+#    define LILITH_HAS_MTMD_HELPER 1
+#    include <mtmd-helper.h>
+#  endif
 #endif
 #if defined(__has_include)
 #  if __has_include(<stb_image.h>)
@@ -28,6 +32,7 @@
 #endif
 #include <cpr/cpr.h>
 #include <inja/inja.hpp>
+#include <re2/re2.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <array>
@@ -42,6 +47,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -282,6 +288,17 @@ void set_shared_output_root(const std::string& app_files_dir) {
   }
 }
 
+std::string get_app_data_root() {
+  std::lock_guard<std::mutex> lock(g_shared_root_mu);
+  std::error_code ec;
+  std::filesystem::create_directories(g_app_files_dir, ec);
+  return g_app_files_dir;
+}
+
+std::string get_memory_db_path() {
+  return get_app_data_root() + "/memory.db";
+}
+
 std::string get_shared_output_root() {
   std::lock_guard<std::mutex> lock(g_shared_root_mu);
   if (!g_shared_output_root.empty()) return g_shared_output_root;
@@ -321,11 +338,12 @@ class ResidentRuntime {
 
   std::shared_ptr<audio::SoulMatrixEngine> get_or_load_soul(const std::string& bot_name) {
     std::shared_ptr<audio::SoulMatrixEngine> entry;
+    const std::string lmdb_dir = get_app_data_root() + "/soul_lmdb";
     {
       std::lock_guard<std::mutex> lock(mu_);
       auto& slot = soul_cache_[bot_name];
       if (!slot) {
-        slot = std::make_shared<audio::SoulMatrixEngine>();
+        slot = std::make_shared<audio::SoulMatrixEngine>(lmdb_dir);
         slot->load_rapport_lmdb(bot_name);
       }
       entry = slot;
@@ -851,11 +869,11 @@ bool parse_file_convert_prompt(const std::string& prompt, std::string& src_out, 
 void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
   pin_thread_cluster(CoreCluster::BigCores, thermal_throttled);
   ResidentRuntime::instance().warm_voice_path(bot_name, model_id, thermal_throttled);
-  memory::warmup_sqlite_wal();
+  memory::warmup_sqlite_wal(get_memory_db_path());
 }
 
 void wake_warmup_after_sleep() {
-  memory::warmup_sqlite_wal();
+  memory::warmup_sqlite_wal(get_memory_db_path());
   // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
   const char* grimoire_path = "/opt/lilith/grimoire/grimoire.bin";
   if (std::filesystem::exists(grimoire_path)) {
@@ -911,6 +929,44 @@ class TokenCoalescer {
   std::chrono::steady_clock::time_point last_flush_;
 };
 
+bool write_pcm16_wav_file(const std::string& path, const std::vector<float>& pcm, int sample_rate) {
+  if (pcm.empty() || sample_rate <= 0) return false;
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+  std::ofstream ofs(path, std::ios::binary);
+  if (!ofs.is_open()) return false;
+  const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * sizeof(int16_t));
+  const uint32_t riff_size = 36u + data_bytes;
+  const uint16_t channels = 1;
+  const uint16_t bits = 16;
+  const uint16_t pcm_fmt = 1;
+  const uint32_t sr = static_cast<uint32_t>(sample_rate);
+  const uint32_t byte_rate = sr * channels * (bits / 8u);
+  const uint16_t block_align = channels * (bits / 8u);
+
+  ofs.write("RIFF", 4);
+  ofs.write(reinterpret_cast<const char*>(&riff_size), 4);
+  ofs.write("WAVEfmt ", 8);
+  const uint32_t fmt_sz = 16;
+  ofs.write(reinterpret_cast<const char*>(&fmt_sz), 4);
+  ofs.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+  ofs.write(reinterpret_cast<const char*>(&channels), 2);
+  ofs.write(reinterpret_cast<const char*>(&sr), 4);
+  ofs.write(reinterpret_cast<const char*>(&byte_rate), 4);
+  ofs.write(reinterpret_cast<const char*>(&block_align), 2);
+  ofs.write(reinterpret_cast<const char*>(&bits), 2);
+  ofs.write("data", 4);
+  ofs.write(reinterpret_cast<const char*>(&data_bytes), 4);
+
+  std::vector<int16_t> s16(pcm.size());
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const float clamped = std::clamp(pcm[i], -1.0f, 1.0f);
+    s16[i] = static_cast<int16_t>(clamped * 32767.0f);
+  }
+  ofs.write(reinterpret_cast<const char*>(s16.data()), static_cast<std::streamsize>(data_bytes));
+  return ofs.good();
+}
+
 // Async clause-by-clause overlap streamer: dispatches the first clause after ~4 words on a dedicated
 // audio worker thread so Kokoro TTS begins speaking while llama.cpp / Cloud SSE continues decoding.
 class VoiceClauseStreamer {
@@ -919,11 +975,15 @@ class VoiceClauseStreamer {
       NdjsonEmitter emit,
       const audio::SoulMatrixEngine& soul,
       bool banter_enabled,
-      bool banter_suppressed)
+      bool banter_suppressed,
+      std::string request_id = "",
+      std::shared_ptr<std::atomic_bool> cancel_flag = nullptr)
       : emit_(std::move(emit)),
         soul_(soul),
         banter_enabled_(banter_enabled),
-        banter_suppressed_(banter_suppressed) {
+        banter_suppressed_(banter_suppressed),
+        request_id_(std::move(request_id)),
+        cancel_flag_(std::move(cancel_flag)) {
     worker_ = std::thread([this]() { run_worker(); });
   }
 
@@ -966,6 +1026,18 @@ class VoiceClauseStreamer {
 
  private:
   void run_worker() {
+    audio::KokoroTtsStreamer kokoro;
+    const std::string kokoro_dir = "/opt/lilith/models/kokoro-en-v0_19";
+    if (std::filesystem::exists(kokoro_dir + "/model.onnx")) {
+      (void)kokoro.init(kokoro_dir);
+    }
+    const std::string tts_dir = get_app_data_root() + "/tts_cache";
+    std::string safe_id;
+    for (unsigned char c : request_id_) {
+      if (std::isalnum(c) || c == '-' || c == '_') safe_id.push_back(static_cast<char>(c));
+    }
+    if (safe_id.empty()) safe_id = "voice";
+
     while (true) {
       std::string clause;
       {
@@ -975,9 +1047,34 @@ class VoiceClauseStreamer {
         clause = std::move(queue_.front());
         queue_.pop_front();
       }
+      if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) continue;
+
       auto chunks = soul_.humanize_and_chunk(clause, banter_enabled_, banter_suppressed_);
       for (const auto& chunk : chunks) {
+        if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) break;
         if (chunk.isTechnical || chunk.text.empty()) continue;
+
+        std::string wav_path;
+        int sample_rate = 24000;
+        if (kokoro.is_ready()) {
+          auto pcm = kokoro.synthesize_clause_with_prosody(chunk, 0, &sample_rate);
+          if (!pcm.empty()) {
+            const std::string out_wav = tts_dir + "/" + safe_id + "_" + std::to_string(++clause_seq_) + ".wav";
+            if (write_pcm16_wav_file(out_wav, pcm, sample_rate)) {
+              wav_path = out_wav;
+            }
+          }
+        }
+        emit_(uds::encode_tts_audio_frame(
+            request_id_,
+            wav_path,
+            sample_rate,
+            chunk.prePauseMs,
+            chunk.pitchScale,
+            chunk.timeRatio,
+            chunk.audioStinger,
+            chunk.emotionTag,
+            chunk.text));
         emit_(uds::encode_task_event(
             "TASK_HEARTBEAT",
             "TTS_CLAUSE_READY[pitch=" + std::to_string(chunk.pitchScale) +
@@ -991,9 +1088,12 @@ class VoiceClauseStreamer {
   const audio::SoulMatrixEngine& soul_;
   bool banter_enabled_ = true;
   bool banter_suppressed_ = false;
+  std::string request_id_;
+  std::shared_ptr<std::atomic_bool> cancel_flag_;
   bool first_clause_ = true;
   std::string clause_buf_;
   int word_count_ = 0;
+  uint64_t clause_seq_ = 0;
 
   std::mutex mu_;
   std::condition_variable cv_;
@@ -1039,8 +1139,10 @@ class OnlineSessionPool {
 // Saves/restores evaluated KV prefix for static bot prompt + inja directives across Relay Swarm switches
 class PrefixKvCache {
  public:
-  explicit PrefixKvCache(std::string cache_dir = "/tmp/lilith_os/kv_cache") : cache_dir_(std::move(cache_dir)) {
-    std::filesystem::create_directories(cache_dir_);
+  explicit PrefixKvCache(std::string cache_dir = "")
+      : cache_dir_(cache_dir.empty() ? (get_app_data_root() + "/kv_cache") : std::move(cache_dir)) {
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir_, ec);
   }
 
   std::string cache_path_for(const std::string& model_id, const std::string& system_prompt) const {
@@ -1086,6 +1188,49 @@ class PrefixKvCache {
  private:
   std::string cache_dir_;
 };
+
+std::string base64_encode_bytes(const uint8_t* data, size_t len) {
+  static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+    if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+    if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+    out.push_back(kTbl[(v >> 18) & 0x3F]);
+    out.push_back(kTbl[(v >> 12) & 0x3F]);
+    out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 0x3F] : '=');
+    out.push_back((i + 2 < len) ? kTbl[v & 0x3F] : '=');
+  }
+  return out;
+}
+
+bool load_safe_image_base64(const std::string& file_path, std::string& out_mime, std::string& out_b64) {
+  namespace fs = std::filesystem;
+  if (file_path.empty() || file_path.find("..") != std::string::npos) return false;
+  std::error_code ec;
+  if (!fs::exists(file_path, ec) || !fs::is_regular_file(file_path, ec)) return false;
+  const auto sz = fs::file_size(file_path, ec);
+  if (ec || sz == 0 || sz > (4ULL * 1024ULL * 1024ULL)) return false;
+
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  std::vector<uint8_t> buf(static_cast<size_t>(sz));
+  ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  if (buf.size() < 4) return false;
+
+  if (buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47) out_mime = "image/png";
+  else if (buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) out_mime = "image/jpeg";
+  else if (buf.size() >= 12 && buf[0] == 'R' && buf[1] == 'I' && buf[8] == 'W' && buf[9] == 'E') out_mime = "image/webp";
+  else {
+    const std::string ext = to_lower_copy(fs::path(file_path).extension().string());
+    if (ext == ".png") out_mime = "image/png";
+    else if (ext == ".webp") out_mime = "image/webp";
+    else out_mime = "image/jpeg";
+  }
+  out_b64 = base64_encode_bytes(buf.data(), buf.size());
+  return !out_b64.empty();
+}
 
 std::string format_chat_prompt_with_template(
     const llama_model* model,
@@ -1155,17 +1300,33 @@ bool stream_online_llm_sse(
     const uds::InferRequest& req,
     const std::string& system_prompt,
     const std::vector<memory::ShortTermTurn>& history,
+    const std::string& prompt_override,
     const std::string& api_key,
     const std::shared_ptr<std::atomic_bool>& cancel_flag,
     bool voice_avatar_mode,
+    bool stream_to_client,
     TokenCoalescer& coalescer,
     VoiceClauseStreamer& clause_tts,
     std::string& out_reply,
     std::string& out_error) {
   const std::string clean_model = strip_provider_prefix(req.modelId);
+  const std::string& user_text = prompt_override.empty() ? req.prompt : prompt_override;
   std::string url;
   cpr::Header headers{{"Content-Type", "application/json"}, {"Accept", "text/event-stream"}};
   nlohmann::json body;
+
+  struct EncodedImg {
+    std::string mime;
+    std::string b64;
+  };
+  std::vector<EncodedImg> images;
+  for (const auto& att : req.attachments) {
+    if (!att.isImage || images.size() >= 2) continue;
+    EncodedImg img;
+    if (load_safe_image_base64(att.displayName, img.mime, img.b64)) {
+      images.push_back(std::move(img));
+    }
+  }
 
   if (provider == OnlineProvider::Gemini) {
     url = "https://generativelanguage.googleapis.com/v1beta/models/" + clean_model + ":streamGenerateContent?alt=sse";
@@ -1174,7 +1335,12 @@ bool stream_online_llm_sse(
     for (const auto& turn : history) {
       contents.push_back({{"role", turn.role == "assistant" ? "model" : "user"}, {"parts", {{{"text", turn.content}}}}});
     }
-    contents.push_back({{"role", "user"}, {"parts", {{{"text", req.prompt}}}}});
+    nlohmann::json user_parts = nlohmann::json::array();
+    user_parts.push_back({{"text", user_text}});
+    for (const auto& img : images) {
+      user_parts.push_back({{"inlineData", {{"mimeType", img.mime}, {"data", img.b64}}}});
+    }
+    contents.push_back({{"role", "user"}, {"parts", std::move(user_parts)}});
     body = {
         {"systemInstruction", {{"parts", {{{"text", system_prompt}}}}}},
         {"contents", contents},
@@ -1188,7 +1354,16 @@ bool stream_online_llm_sse(
     for (const auto& turn : history) {
       msgs.push_back({{"role", turn.role == "assistant" ? "assistant" : "user"}, {"content", turn.content}});
     }
-    msgs.push_back({{"role", "user"}, {"content", req.prompt}});
+    if (images.empty()) {
+      msgs.push_back({{"role", "user"}, {"content", user_text}});
+    } else {
+      nlohmann::json parts = nlohmann::json::array();
+      for (const auto& img : images) {
+        parts.push_back({{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", img.mime}, {"data", img.b64}}}});
+      }
+      parts.push_back({{"type", "text"}, {"text", user_text}});
+      msgs.push_back({{"role", "user"}, {"content", std::move(parts)}});
+    }
     body = {
         {"model", clean_model},
         {"max_tokens", voice_avatar_mode ? 256 : 1536},
@@ -1213,7 +1388,16 @@ bool stream_online_llm_sse(
     for (const auto& turn : history) {
       msgs.push_back({{"role", turn.role == "assistant" ? "assistant" : "user"}, {"content", turn.content}});
     }
-    msgs.push_back({{"role", "user"}, {"content", req.prompt}});
+    if (images.empty()) {
+      msgs.push_back({{"role", "user"}, {"content", user_text}});
+    } else {
+      nlohmann::json parts = nlohmann::json::array();
+      parts.push_back({{"type", "text"}, {"text", user_text}});
+      for (const auto& img : images) {
+        parts.push_back({{"type", "image_url"}, {"image_url", {{"url", "data:" + img.mime + ";base64," + img.b64}}}});
+      }
+      msgs.push_back({{"role", "user"}, {"content", std::move(parts)}});
+    }
     body = {
         {"model", clean_model},
         {"stream", true},
@@ -1226,8 +1410,10 @@ bool stream_online_llm_sse(
   auto emit_delta = [&](const std::string& delta) {
     if (delta.empty()) return;
     out_reply += delta;
-    if (voice_avatar_mode) clause_tts.push_token(delta);
-    coalescer.push(delta);
+    if (stream_to_client) {
+      if (voice_avatar_mode) clause_tts.push_token(delta);
+      coalescer.push(delta);
+    }
   };
 
   auto on_chunk = [&](const std::string_view data, intptr_t) -> bool {
@@ -1300,7 +1486,8 @@ class DirectiveEngine {
       bool voice_avatar_mode,
       bool avatar_unrestricted,
       bool task_locked_in,
-      bool banter_suppressed) const {
+      bool banter_suppressed,
+      bool agentic_tools_enabled = false) const {
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
         {"bot_prompt", req.activeBotPrompt},
@@ -1313,6 +1500,7 @@ class DirectiveEngine {
         {"banter", (req.soulBanterEnabled || avatar_unrestricted) && !banter_suppressed && !task_locked_in},
         {"avatar_unrestricted", avatar_unrestricted && !task_locked_in},
         {"task_locked_in", task_locked_in},
+        {"agentic_tools", agentic_tools_enabled},
         {"soul_blend", soul_blend},
         {"wit_style", wit_style},
         {"user_mood", user_mood},
@@ -1341,20 +1529,24 @@ class DirectiveEngine {
     static constexpr const char* kTemplate =
         "Identity: {{ bot_name }}\n"
         "{{ bot_prompt }}\n"
-        "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}{% if harness_tab != "" %} | Tab={{ harness_tab }}{% endif %}\n"
-        "{% if active_project_name != "" or workspace_root != "" %}Active-Project: {{ active_project_name }} | WorkspaceRoot: {{ workspace_root }}\n{% endif %}"
+        "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}{% if harness_tab != \"\" %} | Tab={{ harness_tab }}{% endif %}\n"
+        "{% if active_project_name != \"\" or workspace_root != \"\" %}Active-Project: {{ active_project_name }} | WorkspaceRoot: {{ workspace_root }}\n{% endif %}"
         "Soul={{ soul_blend }}\n"
         "Wit-Style={{ wit_style }}\n"
-        "{% if user_mood != "Neutral" %}User-Mood-Read={{ user_mood }} ({{ user_mood_cue }})\n{% endif %}"
+        "{% if user_mood != \"Neutral\" %}User-Mood-Read={{ user_mood }} ({{ user_mood_cue }})\n{% endif %}"
         "{% if task_locked_in %}Task-Lock-In: STRICT_ENGINEERING (Locked in on coding/build/project execution—zero small talk, zero NSFW/dirty banter, maximum technical precision).\n{% endif %}"
+        "{% if agentic_tools %}Agentic-Tools (max 4 steps): To run a local tool and inspect output before answering, emit ONE tag: "
+        "[TOOL:maths]{\"expr\":\"...\"}[/TOOL], [TOOL:convert]{\"src\":\"...\",\"dst\":\"...\"}[/TOOL], "
+        "[TOOL:workspace_read]{\"path\":\"...\"}[/TOOL], [TOOL:blender_skill]{\"slug\":\"...\",\"target\":\"...\"}[/TOOL], or "
+        "[TOOL:apk_build]{\"mode\":\"auto\"}[/TOOL]. Wait for [TOOL_RESULT] before concluding.\n{% endif %}"
         "{% if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\n"
         "{% else if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & unfiltered offline wit allowed)\n{% endif %}"
         "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [laugh], [sigh], [scoff], [groan], [gasp].\n"
         "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\n"
-        "{% if spoken_ack_mode == "EXPLICIT_CASUAL" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\n"
+        "{% if spoken_ack_mode == \"EXPLICIT_CASUAL\" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\n"
         "{% else %}Memory-Ack: Capture implicit details silently—never say 'I saved that to memory'.\n{% endif %}{% endif %}"
         "{% if barge_in_interrupted %}Notice: User just cut off your previous TTS turn—react briefly and naturally.\n{% endif %}"
-        "{% if inside_joke != "" %}Callback-Hook: {{ inside_joke }}\n{% endif %}"
+        "{% if inside_joke != \"\" %}Callback-Hook: {{ inside_joke }}\n{% endif %}"
         "{% for d in directives %}- Directive: {{ d }}\n{% endfor %}"
         "{% for s in skills %}- Skill [{{ s.cat }}] {{ s.name }}: {{ s.cmd }}\n{% endfor %}"
         "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\n{% endfor %}"
@@ -1396,6 +1588,86 @@ struct SwarmCheckpoint {
   std::string swarmMode;
   int stepIndex = 0;
   std::string scratchpadSnapshot;
+};
+
+class SwarmCheckpointer {
+ public:
+  explicit SwarmCheckpointer(std::string req_id, std::string swarm_mode)
+      : request_id_(std::move(req_id)), swarm_mode_(std::move(swarm_mode)) {
+    std::string safe;
+    for (unsigned char c : request_id_) {
+      if (std::isalnum(c) || c == '-' || c == '_') safe.push_back(static_cast<char>(c));
+    }
+    if (safe.empty()) safe = "default";
+    const std::string dir = get_app_data_root() + "/checkpoints";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    path_ = dir + "/" + safe + ".ckpt.z";
+  }
+
+  bool save_step(int step_index, const std::string& model_id, const std::string& scratchpad, const std::string& partial_output) const {
+    nlohmann::json payload = {
+        {"requestId", request_id_},
+        {"swarmMode", swarm_mode_},
+        {"stepIndex", step_index},
+        {"modelId", model_id},
+        {"scratchpad", scratchpad},
+        {"partialOutput", partial_output},
+    };
+    const std::string raw = payload.dump();
+    mz_ulong dst_len = mz_compressBound(static_cast<mz_ulong>(raw.size()));
+    std::vector<uint8_t> out(8 + dst_len);
+    const uint64_t orig_sz = static_cast<uint64_t>(raw.size());
+    std::memcpy(out.data(), &orig_sz, 8);
+    if (mz_compress2(
+            out.data() + 8,
+            &dst_len,
+            reinterpret_cast<const unsigned char*>(raw.data()),
+            static_cast<mz_ulong>(raw.size()),
+            MZ_DEFAULT_LEVEL) != MZ_OK) {
+      return false;
+    }
+    out.resize(8 + dst_len);
+    std::ofstream ofs(path_, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    return ofs.good();
+  }
+
+  bool try_load(SwarmCheckpoint& out_ckpt) const {
+    std::error_code ec;
+    if (!std::filesystem::exists(path_, ec)) return false;
+    const auto fsz = std::filesystem::file_size(path_, ec);
+    if (ec || fsz <= 8 || fsz > (8ULL * 1024ULL * 1024ULL)) return false;
+    std::ifstream ifs(path_, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::vector<uint8_t> comp(static_cast<size_t>(fsz));
+    ifs.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()));
+    uint64_t orig_sz = 0;
+    std::memcpy(&orig_sz, comp.data(), 8);
+    if (orig_sz == 0 || orig_sz > (16ULL * 1024ULL * 1024ULL)) return false;
+    mz_ulong dst_len = static_cast<mz_ulong>(orig_sz);
+    std::string raw(static_cast<size_t>(orig_sz), '\0');
+    if (mz_uncompress(
+            reinterpret_cast<unsigned char*>(raw.data()),
+            &dst_len,
+            comp.data() + 8,
+            static_cast<mz_ulong>(comp.size() - 8)) != MZ_OK) {
+      return false;
+    }
+    auto j = nlohmann::json::parse(raw, nullptr, false);
+    if (j.is_discarded()) return false;
+    out_ckpt.requestId = j.value("requestId", request_id_);
+    out_ckpt.swarmMode = j.value("swarmMode", swarm_mode_);
+    out_ckpt.stepIndex = j.value("stepIndex", 0);
+    out_ckpt.scratchpadSnapshot = j.value("scratchpad", "");
+    return true;
+  }
+
+ private:
+  std::string request_id_;
+  std::string swarm_mode_;
+  std::string path_;
 };
 
 void execute_infer_task(
@@ -1459,15 +1731,16 @@ void execute_infer_task(
 
   // Automatic spoken memory extraction, contradiction archiving, & async SQLite persistence off TTFT path
   memory::MemoryRouter mem_router;
+  const std::string mem_db_path = get_memory_db_path();
   auto user_mem = mem_router.route_user_utterance(req.prompt);
   if (user_mem.tier != memory::MemoryTier::ShortTermRam) {
     emit_ndjson(uds::encode_task_event(
         "TASK_HEARTBEAT",
         "MemoryRouter -> " + user_mem.tierLabel + " [" + user_mem.slotKey +
             (user_mem.isCorrection ? ", supersedes prior" : "") + "]: " + user_mem.extractedFact));
-    std::thread([user_mem, soul, bot = req.activeBotName, ws = req.workspaceRoot]() {
+    std::thread([user_mem, soul, mem_db_path, bot = req.activeBotName, ws = req.workspaceRoot]() {
       memory::MemoryRouter async_router;
-      async_router.persist_route(user_mem, "/tmp/lilith_os/memory.db", bot, ws);
+      async_router.persist_route(user_mem, mem_db_path, bot, ws);
       if (user_mem.tier == memory::MemoryTier::HippocampusZstd) {
         soul->save_callback_hook_lmdb(bot, user_mem.extractedFact);
       }
@@ -1480,6 +1753,8 @@ void execute_infer_task(
   const bool banter_suppressed = task_locked_in || (!avatar_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
   const bool effective_banter = avatar_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
   const bool voice_avatar_mode = avatar_unrestricted || (req.mode == "Standard" && req.reasoningMode == "Fast" && !task_locked_in);
+  const bool agentic_tools_enabled =
+      !voice_avatar_mode && (req.reasoningMode == "Agentic" || req.reasoningMode == "Deep Think" || task_locked_in);
   const std::string soul_blend = soul->format_inja_blend(effective_banter, banter_suppressed);
   const std::string inside_joke = soul->load_callback_hook_lmdb(req.activeBotName);
   const std::string spoken_ack_mode =
@@ -1496,7 +1771,7 @@ void execute_infer_task(
   uds::InferRequest enriched_req = req;
   for (const auto& recalled : mem_router.recall_relevant(
            req.prompt,
-           "/tmp/lilith_os/memory.db",
+           mem_db_path,
            4,
            req.activeBotName,
            task_locked_in ? req.workspaceRoot : "")) {
@@ -1587,23 +1862,76 @@ void execute_infer_task(
   const std::string active_wit_cue = task_locked_in
       ? "locked in on engineering execution — crisp, zero small talk, zero fluff"
       : soul->wit_prompt_cue();
-  const std::string system_prompt = directives.render_system_prompt(
-      enriched_req,
-      soul_blend,
-      active_wit_cue,
-      soul->user_mood_label(),
-      soul->user_mood_cue(),
-      inside_joke,
-      spoken_ack_mode,
-      soul->was_barge_in_interrupted(),
-      voice_avatar_mode,
-      avatar_unrestricted,
-      task_locked_in,
-      banter_suppressed);
+  auto render_sys_prompt = [&](const uds::InferRequest& target_req) {
+    return directives.render_system_prompt(
+        target_req,
+        soul_blend,
+        active_wit_cue,
+        soul->user_mood_label(),
+        soul->user_mood_cue(),
+        inside_joke,
+        spoken_ack_mode,
+        soul->was_barge_in_interrupted(),
+        voice_avatar_mode,
+        avatar_unrestricted,
+        task_locked_in,
+        banter_suppressed,
+        agentic_tools_enabled);
+  };
+  const std::string system_prompt = render_sys_prompt(enriched_req);
   soul->clear_barge_in();
 
   LoopBreaker breaker(req.loopBreakerMaxAttempts);
   TokenCoalescer coalescer(emit_ndjson, voice_avatar_mode);
+  SwarmCheckpointer checkpointer(req.requestId, req.swarmMode);
+  SwarmCheckpoint recovered_ckpt;
+  if (checkpointer.try_load(recovered_ckpt) && recovered_ckpt.stepIndex > 0) {
+    enriched_req.scratchpad += "\n[Resumed Checkpoint Step " + std::to_string(recovered_ckpt.stepIndex) + "]";
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "SwarmCheckpointer restored prior zlib snapshot step=" + std::to_string(recovered_ckpt.stepIndex)));
+  }
+
+  // Executes a Cordis Lua Proot tool with automatic GotchaInterceptor inspection + LoopBreaker mitigation retry
+  auto run_lua_with_gotcha_retry = [&](const std::string& plugin_path,
+                                       const std::string& cmd,
+                                       const std::string& arg1,
+                                       std::string arg2) -> std::string {
+    std::unique_lock<std::mutex> lua_lock;
+    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
+        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
+          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
+        },
+        lua_lock);
+    lua_vm.set_workspace(req.workspaceRoot);
+    lua_vm.hot_swap_plugin(plugin_path);
+
+    std::string out = lua_vm.invoke_command(cmd, arg1, arg2);
+    auto diag = memory::inspect_tool_failure(out, enriched_req.gotchas);
+    if (diag.matched) {
+      emit_ndjson(uds::encode_gotcha_record(
+          diag.title, diag.signature, "Detected during " + cmd + " (" + arg1 + ")", diag.mitigation, diag.severity));
+      if (breaker.record_attempt(cmd + ":" + diag.signature)) {
+        std::string next_arg2 = arg2;
+        if (cmd == "apk.build" && arg2 != "aapt2-direct") next_arg2 = "aapt2-direct";
+        else if (cmd == "godot.run" && arg2 == "--export-pack") next_arg2 = "--check-only";
+        else if (diag.title == "Proot Worker Socket Offline") std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "Gotcha Auto-Retry [" + cmd + "] (" + diag.title + ") -> " + diag.mitigation));
+        const std::string retry_out = lua_vm.invoke_command(cmd, arg1, next_arg2);
+        auto retry_diag = memory::inspect_tool_failure(retry_out, enriched_req.gotchas);
+        if (!retry_diag.matched) {
+          return retry_out + "\n[Auto-Healed via Gotcha Guard: " + diag.mitigation + "]";
+        }
+        return retry_out + "\n[Gotcha Mitigation Hint: " + retry_diag.mitigation + "]";
+      } else {
+        out += "\n[LoopBreaker Halted Retry: " + diag.mitigation + "]";
+      }
+    }
+    return out;
+  };
 
   emit_ndjson(uds::encode_task_event("TASK_STARTED", req.requestId + " (" + req.mode + "/" + req.swarmMode + ")"));
 
@@ -1755,15 +2083,7 @@ void execute_infer_task(
       }
     }
 
-    std::unique_lock<std::mutex> lua_lock;
-    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
-        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-        },
-        lua_lock);
-    lua_vm.set_workspace(req.workspaceRoot);
-    lua_vm.hot_swap_plugin("plugins/blender_avatar_wrapper.lua");
-    const std::string out = lua_vm.invoke_command("blender.autorig", avatar_path, out_glb);
+    const std::string out = run_lua_with_gotcha_retry("plugins/blender_avatar_wrapper.lua", "blender.autorig", avatar_path, out_glb);
     if (std::filesystem::exists(out_glb)) ::chmod(out_glb.c_str(), 0644);
     coalescer.push("[Blender Avatar Rig] " + avatar_path + " -> " + out_glb + "\n" + out + "\n");
 
@@ -1786,15 +2106,7 @@ void execute_infer_task(
         "TASK_HEARTBEAT",
         "Blender Skill (Headless · LLM unloaded for LMK safety): " + skill_slug + " -> " + model_path));
 
-    std::unique_lock<std::mutex> lua_lock;
-    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
-        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-        },
-        lua_lock);
-    lua_vm.set_workspace(req.workspaceRoot);
-    lua_vm.hot_swap_plugin("plugins/blender_skills_wrapper.lua");
-    const std::string out = lua_vm.invoke_command("blender.skill", skill_slug, model_path);
+    const std::string out = run_lua_with_gotcha_retry("plugins/blender_skills_wrapper.lua", "blender.skill", skill_slug, model_path);
     coalescer.push("[Blender Skill · " + skill_slug + "]\n" + out + "\n");
     if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
 
@@ -1814,16 +2126,8 @@ void execute_infer_task(
     const std::string project_dir =
         req.workspaceRoot.empty() ? std::string("/workspace/godot_avatar_stage") : req.workspaceRoot;
 
-    std::unique_lock<std::mutex> lua_lock;
-    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
-        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-        },
-        lua_lock);
-    lua_vm.set_workspace(req.workspaceRoot);
-    lua_vm.hot_swap_plugin("plugins/godot_cli_wrapper.lua");
     emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Godot 4 Headless CLI -> " + mode_flag + " (" + project_dir + ")"));
-    const std::string out = lua_vm.invoke_command("godot.run", project_dir, mode_flag);
+    const std::string out = run_lua_with_gotcha_retry("plugins/godot_cli_wrapper.lua", "godot.run", project_dir, mode_flag);
     coalescer.push("[Godot 4 CLI " + mode_flag + "]\n" + out + "\n");
     if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
 
@@ -1850,15 +2154,7 @@ void execute_infer_task(
         "TASK_HEARTBEAT",
         "Offline APK Builder: unloaded resident LLM for LMK safety · compiling " + project_dir + " (" + build_mode + ")"));
 
-    std::unique_lock<std::mutex> lua_lock;
-    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
-        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-        },
-        lua_lock);
-    lua_vm.set_workspace(req.workspaceRoot);
-    lua_vm.hot_swap_plugin("plugins/apk_builder_wrapper.lua");
-    const std::string out = lua_vm.invoke_command("apk.build", project_dir, build_mode);
+    const std::string out = run_lua_with_gotcha_retry("plugins/apk_builder_wrapper.lua", "apk.build", project_dir, build_mode);
     coalescer.push("[Offline APK Compiler]\n" + out + "\n");
 
     const size_t apk_pos = out.find("APK_OK path=");
@@ -1868,13 +2164,6 @@ void execute_infer_task(
       const std::string apk_path = (p_end == std::string::npos) ? out.substr(p_start) : out.substr(p_start, p_end - p_start);
       const auto elf_chk = maths::MathsEngine::instance().scan_blob_entropy(apk_path);
       if (elf_chk.ok) coalescer.push("[APK Integrity] " + elf_chk.latexOrSummary + "\n");
-    } else if (out.find("ERR:") != std::string::npos) {
-      emit_ndjson(uds::encode_gotcha_record(
-          "Offline APK Build Failure",
-          out.substr(0, 180),
-          "Missing cached SDK/Gradle dependency or Java/Manifest syntax error during offline APK build",
-          "Run setup_wizard_proot.sh while online once to cache aapt2/d8/android.jar or switch to aapt2-direct mode",
-          "HIGH"));
     }
     if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
 
@@ -1906,15 +2195,7 @@ void execute_infer_task(
         emit_ndjson(uds::encode_task_event(
             "TASK_HEARTBEAT",
             "File Converter: delegating " + conv_src + " -> " + conv_dst + " to Proot converter"));
-        std::unique_lock<std::mutex> lua_lock;
-        auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
-            [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-              emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-            },
-            lua_lock);
-        lua_vm.set_workspace(req.workspaceRoot);
-        lua_vm.hot_swap_plugin("plugins/file_converter_wrapper.lua");
-        const std::string out = lua_vm.invoke_command("file.convert", conv_src, conv_dst);
+        const std::string out = run_lua_with_gotcha_retry("plugins/file_converter_wrapper.lua", "file.convert", conv_src, conv_dst);
         coalescer.push("[File Converter · Proot] " + out + "\n");
       }
       if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
@@ -1928,23 +2209,13 @@ void execute_infer_task(
 
   // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.
   if (req.mode == "REA" || req.mode == "Craft") {
-    std::unique_lock<std::mutex> lua_lock;
-    auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
-        [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
-          emit_ndjson(uds::encode_dynamic_tab(title, schemaJson));
-        },
-        lua_lock);
-    lua_vm.set_workspace(req.workspaceRoot);
-
     if (req.mode == "REA") {
-      lua_vm.hot_swap_plugin("plugins/rea_wrapper.lua");
       const std::string rea_target = find_rea_target_in_workspace(req.workspaceRoot);
       emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Dispatching morluto/rea inside workspace -> " + rea_target));
-      const std::string out = lua_vm.invoke_command("rea.analyze", rea_target, "cfg-decompile");
+      const std::string out = run_lua_with_gotcha_retry("plugins/rea_wrapper.lua", "rea.analyze", rea_target, "cfg-decompile");
       coalescer.push(out + "\n");
       if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
     } else {
-      lua_vm.hot_swap_plugin("plugins/craft_anything_wrapper.lua");
       if (req.swarmMode == "Hybrid" || req.swarmMode == "Parallel") {
         auto secret = lookup_vault("GITHUB_PAT");
         if (!secret.found) {
@@ -1964,7 +2235,7 @@ void execute_infer_task(
           "TASK_HEARTBEAT",
           "Dispatching storytold/craft-anything" +
               (req.workspaceRoot.empty() ? std::string("") : (" in " + req.workspaceRoot))));
-      const std::string out = lua_vm.invoke_command("craft.run", req.prompt, "true");
+      const std::string out = run_lua_with_gotcha_retry("plugins/craft_anything_wrapper.lua", "craft.run", req.prompt, "true");
       coalescer.push(out + "\n");
       if (!req.workspaceRoot.empty()) {
         const std::string manifest_rel = "craft_manifest.json";
@@ -1976,58 +2247,17 @@ void execute_infer_task(
       }
     }
   } else {
-    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed);
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed, req.requestId, cancel_flag);
     std::string model_reply;
+    std::string active_scratchpad = enriched_req.scratchpad;
 
-    std::string effective_model_id = req.modelId;
-    const OnlineProvider online_provider = classify_online_provider(req.modelId);
-    bool handled_online = false;
-
-    if (online_provider != OnlineProvider::None) {
-      const char* alias = provider_vault_alias(online_provider);
-      emit_ndjson(uds::encode_task_event(
-          "TASK_HEARTBEAT",
-          std::string("Online Router -> ") + provider_label(online_provider) +
-              " (" + strip_provider_prefix(req.modelId) + ") · requesting Blind Vault " + alias));
-      const auto secret = lookup_vault ? lookup_vault(alias) : uds::VaultSecretResponse{};
-      if (secret.found && !secret.secret.empty()) {
-        std::string online_err;
-        handled_online = stream_online_llm_sse(
-            online_provider,
-            req,
-            system_prompt,
-            short_history,
-            secret.secret,
-            cancel_flag,
-            voice_avatar_mode,
-            coalescer,
-            clause_tts,
-            model_reply,
-            online_err);
-        if (handled_online) {
-          clause_tts.shutdown();
-          coalescer.push("\n");
-        } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
-          effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
-          emit_ndjson(uds::encode_task_event(
-              "TASK_HEARTBEAT",
-              "Cloud SSE failed (" + online_err + ") -> Failing over to offline " + effective_model_id));
-        } else {
-          coalescer.push("[Online Error] " + online_err + "\n");
-          handled_online = true;
-        }
-      } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
-        effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
-        emit_ndjson(uds::encode_task_event(
-            "TASK_HEARTBEAT",
-            std::string("Vault alias ") + alias + " missing -> Failing over to offline " + effective_model_id));
-      } else {
-        emit_ndjson(uds::encode_task_failed(std::string("Blind Vault missing secret alias: ") + alias));
-        return;
-      }
-    }
-
-    if (!handled_online) {
+    auto run_local_llama_turn = [&](const std::string& local_model_id,
+                                    const std::string& turn_prompt,
+                                    const std::vector<memory::ShortTermTurn>& turn_history,
+                                    bool stream_to_client,
+                                    int step_idx,
+                                    std::string& out_reply) -> bool {
+      out_reply.clear();
       llama_model_params verifier_params = llama_model_default_params();
       verifier_params.use_mmap = true;
       verifier_params.use_mlock = false;
@@ -2036,7 +2266,6 @@ void execute_infer_task(
 #endif
 
       // Lock decode & batch threads strictly to the 4 pinned cores (4-7 Big or 0-3 LITTLE)
-      // to prevent cross-cluster barrier stalls on Android big.LITTLE SoCs.
       llama_context_params ctx_params = llama_context_default_params();
       ctx_params.n_ctx = 4096;
       ctx_params.n_threads = 4;
@@ -2047,280 +2276,590 @@ void execute_infer_task(
       ctx_params.type_v = GGML_TYPE_Q8_0;
       ctx_params.flash_attn = true;
 
-      const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(effective_model_id, system_prompt);
-      PrefixKvCache kv_cache;
-      const std::string prefix_file = kv_cache.cache_path_for(effective_model_id, system_prompt);
-
-      SwarmCheckpoint ckpt{req.requestId, req.swarmMode, 1, req.scratchpad};
       llama_model* model = nullptr;
       llama_context* ctx = nullptr;
       std::string mmproj_path;
       std::unique_lock<std::mutex> llama_lock;
-      if (ResidentRuntime::instance().ensure_llama_ready(effective_model_id, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
-        if (!mmproj_path.empty()) {
-          emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+      if (!ResidentRuntime::instance().ensure_llama_ready(local_model_id, verifier_params, ctx_params, model, ctx, mmproj_path, llama_lock)) {
+        out_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + local_model_id +
+                    " (scanning /Download/Ai offline models & models/" +
+                    (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
+        if (stream_to_client) {
+          if (voice_avatar_mode) clause_tts.push_token(out_reply);
+          coalescer.push(out_reply + "\n");
         }
+        return false;
+      }
 
-        // Optional speculative 0.5B draft decoding when thermal headroom allows
-        llama_model* draft_model = nullptr;
-        llama_context* draft_ctx = nullptr;
-        const bool speculative_active = ResidentRuntime::instance().ensure_draft_ready(
-            effective_model_id, req.thermalThrottled, verifier_params, ctx_params, draft_model, draft_ctx);
+      if (!mmproj_path.empty()) {
+        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Vision projector paired -> " + mmproj_path));
+      }
 
-        const llama_vocab* vocab = llama_model_get_vocab(model);
-        const std::string formatted_prompt = format_chat_prompt_with_template(model, system_prompt, short_history, req.prompt);
+      llama_model* draft_model = nullptr;
+      llama_context* draft_ctx = nullptr;
+      const bool speculative_active = ResidentRuntime::instance().ensure_draft_ready(
+          local_model_id, req.thermalThrottled, verifier_params, ctx_params, draft_model, draft_ctx);
 
-        std::vector<llama_token> prompt_tokens(formatted_prompt.size() + 8);
-        int n_prompt = llama_tokenize(
-            vocab,
-            formatted_prompt.data(),
-            static_cast<int32_t>(formatted_prompt.size()),
-            prompt_tokens.data(),
-            static_cast<int32_t>(prompt_tokens.size()),
-            true,
-            true);
-        if (n_prompt > 0) {
-          prompt_tokens.resize(static_cast<size_t>(n_prompt));
+      const llama_vocab* vocab = llama_model_get_vocab(model);
+      const int max_tokens = voice_avatar_mode ? 96 : 384;
+      const size_t safe_prompt_budget =
+          ctx_params.n_ctx > static_cast<uint32_t>(max_tokens + 48) ? static_cast<size_t>(ctx_params.n_ctx - max_tokens - 48) : 512;
 
-#if defined(LILITH_HAS_MTMD_HEADER) && defined(LILITH_HAS_STB_IMAGE)
-          if (!mmproj_path.empty()) {
-            for (const auto& att : enriched_req.attachments) {
-              if (att.isImage && std::filesystem::exists(att.displayName)) {
-                int img_w = 0, img_h = 0, img_c = 0;
-                unsigned char* pixels = stbi_load(att.displayName.c_str(), &img_w, &img_h, &img_c, 3);
-                if (pixels) {
-                  mtmd_context_params mctx_params = mtmd_context_params_default();
-                  mctx_params.use_gpu = !req.thermalThrottled;
-                  if (mtmd_context* mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mctx_params)) {
-                    mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(img_w), static_cast<uint32_t>(img_h), pixels);
-                    emit_ndjson(uds::encode_task_event(
-                        "TASK_HEARTBEAT",
-                        "mtmd encoded vision frame (" + std::to_string(img_w) + "x" + std::to_string(img_h) + ")"));
-                    if (bmp) mtmd_bitmap_free(bmp);
-                    mtmd_free(mctx);
-                  }
-                  stbi_image_free(pixels);
-                }
-              }
-            }
-          }
-#endif
+      // Prompt / KV Context Overflow Compaction Guard
+      uds::InferRequest budgeted_req = enriched_req;
+      budgeted_req.scratchpad = active_scratchpad;
+      std::vector<memory::ShortTermTurn> compacted_history = turn_history;
+      std::string budgeted_user_prompt = turn_prompt;
+      std::string active_sys_prompt = render_sys_prompt(budgeted_req);
+      std::string formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
 
-          // Compute Longest Common Prefix (LCP) against live RAM KV tokens first, then disk KV fallback
-          const auto& prev_ram_tokens = ResidentRuntime::instance().cached_prompt_tokens();
-          size_t ram_lcp = 0;
-          while (ram_lcp < prev_ram_tokens.size() && ram_lcp < prompt_tokens.size() &&
-                 prev_ram_tokens[ram_lcp] == prompt_tokens[ram_lcp]) {
-            ++ram_lcp;
-          }
+      auto tokenize_prompt = [&](const std::string& txt, std::vector<llama_token>& toks) {
+        toks.resize(txt.size() + 16);
+        int n = llama_tokenize(
+            vocab, txt.data(), static_cast<int32_t>(txt.size()), toks.data(), static_cast<int32_t>(toks.size()), true, true);
+        if (n > 0) toks.resize(static_cast<size_t>(n));
+        else toks.clear();
+      };
 
-          size_t eval_offset = 0;
-          bool disk_kv_hit = false;
-          if (ram_lcp >= 16 && ram_lcp < prompt_tokens.size()) {
-            llama_memory_seq_rm(llama_get_memory(ctx), 0, static_cast<llama_pos>(ram_lcp), -1);
-            eval_offset = ram_lcp;
-          } else {
-            std::vector<llama_token> disk_prefix_tokens;
-            disk_kv_hit = kv_cache.try_load_prefix(ctx, prefix_file, disk_prefix_tokens);
-            if (disk_kv_hit && disk_prefix_tokens.size() < prompt_tokens.size() &&
-                std::equal(disk_prefix_tokens.begin(), disk_prefix_tokens.end(), prompt_tokens.begin())) {
-              eval_offset = disk_prefix_tokens.size();
-            } else {
-              llama_memory_clear(llama_get_memory(ctx), true);
-            }
-          }
-
-          emit_ndjson(uds::encode_task_event(
-              "TASK_HEARTBEAT",
-              std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
-                  (ram_lcp >= 16 ? (" · KV=RAM_LCP(" + std::to_string(ram_lcp) + " tok skipped)")
-                                 : (disk_kv_hit ? " · KV=DISK_HIT" : (in_ram_kv_hit ? " · KV=RAM_REUSE" : " · KV=PREFIX_MISS"))) +
-                  (speculative_active ? " · Speculative=Batched0.5B(K=4)" : " · SingleDecode")));
-
-          if (eval_offset < prompt_tokens.size()) {
-            llama_decode(ctx, llama_batch_get_one(
-                prompt_tokens.data() + eval_offset,
-                static_cast<int32_t>(prompt_tokens.size() - eval_offset)));
-          }
-          ResidentRuntime::instance().set_cached_prompt_tokens(prompt_tokens);
-          if (ram_lcp < 16 && !disk_kv_hit) {
-            const size_t save_len = std::min<size_t>(prompt_tokens.size(), 1024);
-            std::vector<llama_token> prefix_slice(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(save_len));
-            kv_cache.save_prefix(ctx, prefix_file, prefix_slice);
-          }
-
-          auto sparams = llama_sampler_chain_default_params();
-          llama_sampler* sampler = llama_sampler_chain_init(sparams);
-          if (llama_sampler* gbnf = make_tool_json_grammar_sampler(vocab, req.prompt)) {
-            llama_sampler_chain_add(sampler, gbnf);
-          }
-          llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
-          llama_sampler_chain_add(sampler, llama_sampler_init_min_p(0.05f, 1));
-          llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
-          llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
-          llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-
-          // Synchronize draft KV with LCP prefix reuse too when speculative decoding is active
-          llama_sampler* draft_sampler = nullptr;
-          if (speculative_active && draft_ctx) {
-            const auto& prev_draft = ResidentRuntime::instance().cached_draft_tokens();
-            size_t draft_lcp = 0;
-            while (draft_lcp < prev_draft.size() && draft_lcp < prompt_tokens.size() &&
-                   prev_draft[draft_lcp] == prompt_tokens[draft_lcp]) {
-              ++draft_lcp;
-            }
-            size_t draft_off = 0;
-            if (draft_lcp >= 16 && draft_lcp < prompt_tokens.size()) {
-              llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, static_cast<llama_pos>(draft_lcp), -1);
-              draft_off = draft_lcp;
-            } else {
-              llama_memory_clear(llama_get_memory(draft_ctx), true);
-            }
-            if (draft_off < prompt_tokens.size()) {
-              llama_decode(draft_ctx, llama_batch_get_one(
-                  prompt_tokens.data() + draft_off,
-                  static_cast<int32_t>(prompt_tokens.size() - draft_off)));
-            }
-            ResidentRuntime::instance().set_cached_draft_tokens(prompt_tokens);
-            auto dparams = llama_sampler_chain_default_params();
-            draft_sampler = llama_sampler_chain_init(dparams);
-            llama_sampler_chain_add(draft_sampler, llama_sampler_init_greedy());
-          }
-
-          auto emit_tok_piece = [&](llama_token t) {
-            char piece_buf[128];
-            const int piece_len = llama_token_to_piece(vocab, t, piece_buf, sizeof(piece_buf), 0, true);
-            if (piece_len > 0) {
-              std::string piece(piece_buf, static_cast<size_t>(piece_len));
-              model_reply += piece;
-              if (voice_avatar_mode) clause_tts.push_token(piece);
-              coalescer.push(piece);
-            }
-          };
-
-          constexpr int kDraftK = 4;
-          llama_batch spec_batch = llama_batch_init(kDraftK, 0, 1);
-          llama_pos ctx_pos = static_cast<llama_pos>(prompt_tokens.size());
-          llama_pos draft_pos = static_cast<llama_pos>(prompt_tokens.size());
-
-          const int max_tokens = voice_avatar_mode ? 96 : 384;
-          int generated = 0;
-          while (generated < max_tokens) {
-            if (cancel_flag->load(std::memory_order_relaxed)) break;
-
-            if (speculative_active && draft_ctx && draft_sampler && (max_tokens - generated) >= kDraftK) {
-              std::vector<llama_token> draft_toks;
-              draft_toks.reserve(kDraftK);
-              for (int k = 0; k < kDraftK; ++k) {
-                llama_token dt = llama_sampler_sample(draft_sampler, draft_ctx, -1);
-                if (llama_vocab_is_eog(vocab, dt)) break;
-                draft_toks.push_back(dt);
-                if (llama_decode(draft_ctx, llama_batch_get_one(&dt, 1)) != 0) break;
-              }
-
-              llama_token v0 = llama_sampler_sample(sampler, ctx, -1);
-              if (llama_vocab_is_eog(vocab, v0)) break;
-              emit_tok_piece(v0);
-              ++generated;
-
-              if (draft_toks.empty() || v0 != draft_toks[0] || draft_toks.size() == 1) {
-                if (llama_decode(ctx, llama_batch_get_one(&v0, 1)) != 0) break;
-                ++ctx_pos;
-                llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, draft_pos, -1);
-                if (llama_decode(draft_ctx, llama_batch_get_one(&v0, 1)) != 0) break;
-                ++draft_pos;
-                continue;
-              }
-
-              // Submit all K draft tokens in ONE batched verifier pass for parallel verification
-              const int32_t m = static_cast<int32_t>(draft_toks.size());
-              spec_batch.n_tokens = m;
-              for (int32_t k = 0; k < m; ++k) {
-                spec_batch.token[k] = draft_toks[static_cast<size_t>(k)];
-                spec_batch.pos[k] = ctx_pos + k;
-                spec_batch.n_seq_id[k] = 1;
-                spec_batch.seq_id[k][0] = 0;
-                spec_batch.logits[k] = 1;
-              }
-              if (llama_decode(ctx, spec_batch) != 0) break;
-
-              bool mismatch = false;
-              bool hit_eog = false;
-              for (int32_t k = 0; k < m - 1 && generated < max_tokens; ++k) {
-                llama_token vk = llama_sampler_sample(sampler, ctx, k);
-                if (llama_vocab_is_eog(vocab, vk)) {
-                  hit_eog = true;
-                  break;
-                }
-                emit_tok_piece(vk);
-                ++generated;
-                if (vk != draft_toks[static_cast<size_t>(k + 1)]) {
-                  const llama_pos keep_end = ctx_pos + k + 1;
-                  llama_memory_seq_rm(llama_get_memory(ctx), 0, keep_end, -1);
-                  if (llama_decode(ctx, llama_batch_get_one(&vk, 1)) != 0) {
-                    hit_eog = true;
-                    break;
-                  }
-                  ctx_pos = keep_end + 1;
-
-                  const llama_pos draft_keep_end = draft_pos + k + 1;
-                  llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, draft_keep_end, -1);
-                  if (llama_decode(draft_ctx, llama_batch_get_one(&vk, 1)) != 0) {
-                    hit_eog = true;
-                    break;
-                  }
-                  draft_pos = draft_keep_end + 1;
-                  mismatch = true;
-                  break;
-                }
-              }
-              if (hit_eog || generated >= max_tokens) break;
-              if (!mismatch) {
-                ctx_pos += m;
-                draft_pos += m;
-                llama_token bonus = llama_sampler_sample(sampler, ctx, m - 1);
-                if (llama_vocab_is_eog(vocab, bonus)) break;
-                emit_tok_piece(bonus);
-                ++generated;
-                if (llama_decode(ctx, llama_batch_get_one(&bonus, 1)) != 0) break;
-                ++ctx_pos;
-                if (llama_decode(draft_ctx, llama_batch_get_one(&bonus, 1)) != 0) break;
-                ++draft_pos;
-              }
-              continue;
-            }
-
-            llama_token tok = llama_sampler_sample(sampler, ctx, -1);
-            if (llama_vocab_is_eog(vocab, tok)) break;
-            emit_tok_piece(tok);
-            ++generated;
-            if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
-            ++ctx_pos;
-          }
-          llama_batch_free(spec_batch);
-          if (draft_sampler) llama_sampler_free(draft_sampler);
-          llama_sampler_free(sampler);
-          clause_tts.shutdown();
-          coalescer.push("\n");
-        }
-      } else {
+      std::vector<llama_token> prompt_tokens;
+      tokenize_prompt(formatted_prompt, prompt_tokens);
+      bool compacted = false;
+      while (prompt_tokens.size() > safe_prompt_budget && compacted_history.size() > 1) {
+        compacted_history.erase(compacted_history.begin());
+        formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+        tokenize_prompt(formatted_prompt, prompt_tokens);
+        compacted = true;
+      }
+      while (prompt_tokens.size() > safe_prompt_budget && budgeted_req.ragSnippets.size() > 1) {
+        budgeted_req.ragSnippets.pop_back();
+        active_sys_prompt = render_sys_prompt(budgeted_req);
+        formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+        tokenize_prompt(formatted_prompt, prompt_tokens);
+        compacted = true;
+      }
+      if (prompt_tokens.size() > safe_prompt_budget && budgeted_user_prompt.size() > 1024) {
+        budgeted_user_prompt = budgeted_user_prompt.substr(0, 512) + "\n...[trimmed for n_ctx]...\n" +
+                               budgeted_user_prompt.substr(budgeted_user_prompt.size() - 512);
+        formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+        tokenize_prompt(formatted_prompt, prompt_tokens);
+        compacted = true;
+      }
+      if (compacted) {
         emit_ndjson(uds::encode_task_event(
             "TASK_HEARTBEAT",
-            std::string("Checkpoint ") + std::to_string(ckpt.stepIndex) +
-                (in_ram_kv_hit ? " · KV=RAM_HIT" : " · KV=PREFIX_MISS") +
-                " · prefix=" + prefix_file));
-        model_reply = "Speculative 0.5B(mlock)+3B(mmap) Q8_0 KV ready for " + effective_model_id +
-                      " (scanning /Download/Ai offline models & models/" +
-                      (mmproj_path.empty() ? "" : ", mmproj paired") + ").";
-        clause_tts.push_token(model_reply);
-        clause_tts.shutdown();
-        coalescer.push(model_reply + "\n");
+            "Context Guard compacted prompt -> " + std::to_string(prompt_tokens.size()) + " tok (budget " +
+                std::to_string(safe_prompt_budget) + ")"));
+      }
+      if (prompt_tokens.empty()) return false;
+
+      // Offline Multimodal libmtmd image encoding + chunk prefill
+      bool vision_prefilled = false;
+      llama_pos ctx_pos = static_cast<llama_pos>(prompt_tokens.size());
+#if defined(LILITH_HAS_MTMD_HEADER) && defined(LILITH_HAS_STB_IMAGE) && defined(LILITH_HAS_MTMD_HELPER)
+      if (!mmproj_path.empty()) {
+        std::vector<mtmd_bitmap*> bitmaps;
+        std::vector<unsigned char*> pixel_ptrs;
+        for (const auto& att : budgeted_req.attachments) {
+          if (!att.isImage || bitmaps.size() >= 2) continue;
+          if (!std::filesystem::exists(att.displayName)) continue;
+          int img_w = 0, img_h = 0, img_c = 0;
+          unsigned char* pixels = stbi_load(att.displayName.c_str(), &img_w, &img_h, &img_c, 3);
+          if (!pixels) continue;
+          pixel_ptrs.push_back(pixels);
+          if (mtmd_bitmap* bmp = mtmd_bitmap_init(static_cast<uint32_t>(img_w), static_cast<uint32_t>(img_h), pixels)) {
+            bitmaps.push_back(bmp);
+            emit_ndjson(uds::encode_task_event(
+                "TASK_HEARTBEAT",
+                "mtmd prepared frame (" + std::to_string(img_w) + "x" + std::to_string(img_h) + ")"));
+          }
+        }
+        if (!bitmaps.empty()) {
+          mtmd_context_params mctx_params = mtmd_context_params_default();
+          mctx_params.use_gpu = !req.thermalThrottled;
+          if (mtmd_context* mctx = mtmd_init_from_file(mmproj_path.c_str(), model, mctx_params)) {
+            std::string media_prefix;
+            const char* marker = mtmd_default_marker();
+            for (size_t i = 0; i < bitmaps.size(); ++i) {
+              media_prefix += (marker ? marker : "<__media__>");
+              media_prefix += "\n";
+            }
+            const std::string mtmd_prompt = media_prefix + formatted_prompt;
+            mtmd_input_text inp_txt{};
+            inp_txt.text = mtmd_prompt.c_str();
+            inp_txt.add_special = true;
+            inp_txt.parse_special = true;
+            if constexpr (requires(mtmd_input_text t) { t.text_len; }) {
+              inp_txt.text_len = mtmd_prompt.size();
+            }
+            mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+            if (chunks && mtmd_tokenize(mctx, chunks, &inp_txt, bitmaps.data(), bitmaps.size()) == 0) {
+              llama_memory_clear(llama_get_memory(ctx), true);
+              llama_pos n_past = 0;
+              if (mtmd_helper_eval_chunks(mctx, ctx, chunks, 0, 0, ctx_params.n_batch, true, &n_past) == 0 && n_past > 0) {
+                vision_prefilled = true;
+                ctx_pos = n_past;
+                ResidentRuntime::instance().set_cached_prompt_tokens({});
+                emit_ndjson(uds::encode_task_event(
+                    "TASK_HEARTBEAT",
+                    "mtmd injected " + std::to_string(bitmaps.size()) + " vision frame(s) -> n_past=" + std::to_string(n_past)));
+              }
+            }
+            if (chunks) mtmd_input_chunks_free(chunks);
+            mtmd_free(mctx);
+          }
+          for (mtmd_bitmap* bmp : bitmaps) mtmd_bitmap_free(bmp);
+          for (unsigned char* px : pixel_ptrs) stbi_image_free(px);
+        }
+      }
+#endif
+
+      const bool in_ram_kv_hit = ResidentRuntime::instance().check_and_update_prefix_kv(local_model_id, active_sys_prompt);
+      PrefixKvCache kv_cache;
+      const std::string prefix_file = kv_cache.cache_path_for(local_model_id, active_sys_prompt);
+
+      if (!vision_prefilled) {
+        const auto& prev_ram_tokens = ResidentRuntime::instance().cached_prompt_tokens();
+        size_t ram_lcp = 0;
+        while (ram_lcp < prev_ram_tokens.size() && ram_lcp < prompt_tokens.size() &&
+               prev_ram_tokens[ram_lcp] == prompt_tokens[ram_lcp]) {
+          ++ram_lcp;
+        }
+
+        size_t eval_offset = 0;
+        bool disk_kv_hit = false;
+        if (ram_lcp >= 16 && ram_lcp < prompt_tokens.size()) {
+          llama_memory_seq_rm(llama_get_memory(ctx), 0, static_cast<llama_pos>(ram_lcp), -1);
+          eval_offset = ram_lcp;
+        } else {
+          std::vector<llama_token> disk_prefix_tokens;
+          disk_kv_hit = kv_cache.try_load_prefix(ctx, prefix_file, disk_prefix_tokens);
+          if (disk_kv_hit && disk_prefix_tokens.size() < prompt_tokens.size() &&
+              std::equal(disk_prefix_tokens.begin(), disk_prefix_tokens.end(), prompt_tokens.begin())) {
+            eval_offset = disk_prefix_tokens.size();
+          } else {
+            llama_memory_clear(llama_get_memory(ctx), true);
+          }
+        }
+
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Checkpoint ") + std::to_string(step_idx) +
+                (ram_lcp >= 16 ? (" · KV=RAM_LCP(" + std::to_string(ram_lcp) + " tok skipped)")
+                               : (disk_kv_hit ? " · KV=DISK_HIT" : (in_ram_kv_hit ? " · KV=RAM_REUSE" : " · KV=PREFIX_MISS"))) +
+                (speculative_active && !vision_prefilled ? " · Speculative=Batched0.5B(K=4)" : " · SingleDecode")));
+
+        if (eval_offset < prompt_tokens.size()) {
+          if (llama_decode(ctx, llama_batch_get_one(
+                  prompt_tokens.data() + eval_offset,
+                  static_cast<int32_t>(prompt_tokens.size() - eval_offset))) != 0) {
+            return false;
+          }
+        }
+        ResidentRuntime::instance().set_cached_prompt_tokens(prompt_tokens);
+        if (ram_lcp < 16 && !disk_kv_hit) {
+          const size_t save_len = std::min<size_t>(prompt_tokens.size(), 1024);
+          std::vector<llama_token> prefix_slice(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(save_len));
+          kv_cache.save_prefix(ctx, prefix_file, prefix_slice);
+        }
+      }
+
+      auto sparams = llama_sampler_chain_default_params();
+      llama_sampler* sampler = llama_sampler_chain_init(sparams);
+      if (llama_sampler* gbnf = make_tool_json_grammar_sampler(vocab, turn_prompt)) {
+        llama_sampler_chain_add(sampler, gbnf);
+      }
+      llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+      llama_sampler_chain_add(sampler, llama_sampler_init_min_p(0.05f, 1));
+      llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.92f, 1));
+      llama_sampler_chain_add(sampler, llama_sampler_init_temp(voice_avatar_mode ? 0.72f : 0.45f));
+      llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+      const bool use_speculative = speculative_active && !vision_prefilled && draft_ctx != nullptr;
+      llama_sampler* draft_sampler = nullptr;
+      if (use_speculative) {
+        const auto& prev_draft = ResidentRuntime::instance().cached_draft_tokens();
+        size_t draft_lcp = 0;
+        while (draft_lcp < prev_draft.size() && draft_lcp < prompt_tokens.size() &&
+               prev_draft[draft_lcp] == prompt_tokens[draft_lcp]) {
+          ++draft_lcp;
+        }
+        size_t draft_off = 0;
+        if (draft_lcp >= 16 && draft_lcp < prompt_tokens.size()) {
+          llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, static_cast<llama_pos>(draft_lcp), -1);
+          draft_off = draft_lcp;
+        } else {
+          llama_memory_clear(llama_get_memory(draft_ctx), true);
+        }
+        if (draft_off < prompt_tokens.size()) {
+          llama_decode(draft_ctx, llama_batch_get_one(
+              prompt_tokens.data() + draft_off,
+              static_cast<int32_t>(prompt_tokens.size() - draft_off)));
+        }
+        ResidentRuntime::instance().set_cached_draft_tokens(prompt_tokens);
+        auto dparams = llama_sampler_chain_default_params();
+        draft_sampler = llama_sampler_chain_init(dparams);
+        llama_sampler_chain_add(draft_sampler, llama_sampler_init_greedy());
+      }
+
+      auto emit_tok_piece = [&](llama_token t) {
+        char piece_buf[128];
+        const int piece_len = llama_token_to_piece(vocab, t, piece_buf, sizeof(piece_buf), 0, true);
+        if (piece_len > 0) {
+          std::string piece(piece_buf, static_cast<size_t>(piece_len));
+          out_reply += piece;
+          if (stream_to_client) {
+            if (voice_avatar_mode) clause_tts.push_token(piece);
+            coalescer.push(piece);
+          }
+        }
+      };
+
+      constexpr int kDraftK = 4;
+      llama_batch spec_batch = llama_batch_init(kDraftK, 0, 1);
+      llama_pos draft_pos = static_cast<llama_pos>(prompt_tokens.size());
+
+      int generated = 0;
+      while (generated < max_tokens && static_cast<uint32_t>(ctx_pos) < ctx_params.n_ctx) {
+        if (cancel_flag->load(std::memory_order_relaxed)) break;
+
+        if (use_speculative && draft_sampler && (max_tokens - generated) >= kDraftK) {
+          std::vector<llama_token> draft_toks;
+          draft_toks.reserve(kDraftK);
+          for (int k = 0; k < kDraftK; ++k) {
+            llama_token dt = llama_sampler_sample(draft_sampler, draft_ctx, -1);
+            if (llama_vocab_is_eog(vocab, dt)) break;
+            draft_toks.push_back(dt);
+            if (llama_decode(draft_ctx, llama_batch_get_one(&dt, 1)) != 0) break;
+          }
+
+          llama_token v0 = llama_sampler_sample(sampler, ctx, -1);
+          if (llama_vocab_is_eog(vocab, v0)) break;
+          emit_tok_piece(v0);
+          ++generated;
+
+          if (draft_toks.empty() || v0 != draft_toks[0] || draft_toks.size() == 1) {
+            if (llama_decode(ctx, llama_batch_get_one(&v0, 1)) != 0) break;
+            ++ctx_pos;
+            llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, draft_pos, -1);
+            if (llama_decode(draft_ctx, llama_batch_get_one(&v0, 1)) != 0) break;
+            ++draft_pos;
+            continue;
+          }
+
+          const int32_t m = static_cast<int32_t>(draft_toks.size());
+          spec_batch.n_tokens = m;
+          for (int32_t k = 0; k < m; ++k) {
+            spec_batch.token[k] = draft_toks[static_cast<size_t>(k)];
+            spec_batch.pos[k] = ctx_pos + k;
+            spec_batch.n_seq_id[k] = 1;
+            spec_batch.seq_id[k][0] = 0;
+            spec_batch.logits[k] = 1;
+          }
+          if (llama_decode(ctx, spec_batch) != 0) break;
+
+          bool mismatch = false;
+          bool hit_eog = false;
+          for (int32_t k = 0; k < m - 1 && generated < max_tokens; ++k) {
+            llama_token vk = llama_sampler_sample(sampler, ctx, k);
+            if (llama_vocab_is_eog(vocab, vk)) {
+              hit_eog = true;
+              break;
+            }
+            emit_tok_piece(vk);
+            ++generated;
+            if (vk != draft_toks[static_cast<size_t>(k + 1)]) {
+              const llama_pos keep_end = ctx_pos + k + 1;
+              llama_memory_seq_rm(llama_get_memory(ctx), 0, keep_end, -1);
+              if (llama_decode(ctx, llama_batch_get_one(&vk, 1)) != 0) {
+                hit_eog = true;
+                break;
+              }
+              ctx_pos = keep_end + 1;
+
+              const llama_pos draft_keep_end = draft_pos + k + 1;
+              llama_memory_seq_rm(llama_get_memory(draft_ctx), 0, draft_keep_end, -1);
+              if (llama_decode(draft_ctx, llama_batch_get_one(&vk, 1)) != 0) {
+                hit_eog = true;
+                break;
+              }
+              draft_pos = draft_keep_end + 1;
+              mismatch = true;
+              break;
+            }
+          }
+          if (hit_eog || generated >= max_tokens) break;
+          if (!mismatch) {
+            ctx_pos += m;
+            draft_pos += m;
+            llama_token bonus = llama_sampler_sample(sampler, ctx, m - 1);
+            if (llama_vocab_is_eog(vocab, bonus)) break;
+            emit_tok_piece(bonus);
+            ++generated;
+            if (llama_decode(ctx, llama_batch_get_one(&bonus, 1)) != 0) break;
+            ++ctx_pos;
+            if (llama_decode(draft_ctx, llama_batch_get_one(&bonus, 1)) != 0) break;
+            ++draft_pos;
+          }
+          continue;
+        }
+
+        llama_token tok = llama_sampler_sample(sampler, ctx, -1);
+        if (llama_vocab_is_eog(vocab, tok)) break;
+        emit_tok_piece(tok);
+        ++generated;
+        if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+        ++ctx_pos;
+      }
+      llama_batch_free(spec_batch);
+      if (draft_sampler) llama_sampler_free(draft_sampler);
+      llama_sampler_free(sampler);
+      if (stream_to_client && !out_reply.empty()) {
+        coalescer.push("\n");
+      }
+      return true;
+    };
+
+    auto run_unified_turn = [&](const std::string& turn_prompt,
+                                const std::vector<memory::ShortTermTurn>& turn_history,
+                                bool stream_to_client,
+                                int step_idx,
+                                std::string& out_reply) -> bool {
+      std::string effective_model_id = req.modelId;
+      const OnlineProvider online_provider = classify_online_provider(req.modelId);
+      if (online_provider != OnlineProvider::None) {
+        const char* alias = provider_vault_alias(online_provider);
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            std::string("Online Router -> ") + provider_label(online_provider) +
+                " (" + strip_provider_prefix(req.modelId) + ") · requesting Blind Vault " + alias));
+        const auto secret = lookup_vault ? lookup_vault(alias) : uds::VaultSecretResponse{};
+        if (secret.found && !secret.secret.empty()) {
+          std::string online_err;
+          uds::InferRequest step_req = enriched_req;
+          step_req.scratchpad = active_scratchpad;
+          const std::string step_sys = render_sys_prompt(step_req);
+          if (stream_online_llm_sse(
+                  online_provider,
+                  step_req,
+                  step_sys,
+                  turn_history,
+                  turn_prompt,
+                  secret.secret,
+                  cancel_flag,
+                  voice_avatar_mode,
+                  stream_to_client,
+                  coalescer,
+                  clause_tts,
+                  out_reply,
+                  online_err)) {
+            if (stream_to_client) coalescer.push("\n");
+            return true;
+          }
+          if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
+            effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
+            emit_ndjson(uds::encode_task_event(
+                "TASK_HEARTBEAT",
+                "Cloud SSE failed (" + online_err + ") -> Failing over to offline " + effective_model_id));
+          } else {
+            out_reply = "[Online Error] " + online_err;
+            if (stream_to_client) coalescer.push(out_reply + "\n");
+            return false;
+          }
+        } else if (req.swarmMode == "Failover" || req.swarmMode == "Hybrid") {
+          effective_model_id = "Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf";
+          emit_ndjson(uds::encode_task_event(
+              "TASK_HEARTBEAT",
+              std::string("Vault alias ") + alias + " missing -> Failing over to offline " + effective_model_id));
+        } else {
+          emit_ndjson(uds::encode_task_failed(std::string("Blind Vault missing secret alias: ") + alias));
+          return false;
+        }
+      }
+      return run_local_llama_turn(effective_model_id, turn_prompt, turn_history, stream_to_client, step_idx, out_reply);
+    };
+
+    // Multi-Pass Swarm Orchestration (Relay / Parallel / Hybrid) when outside ultra-low-latency voice chat
+    std::string initial_prompt = req.prompt;
+    int base_step = 1;
+    if (!voice_avatar_mode && !cancel_flag->load(std::memory_order_relaxed)) {
+      if (req.swarmMode == "Relay") {
+        std::string plan_reply;
+        const std::string planner_prompt =
+            "Relay Pass 1 (Planner): Summarize constraints, risks, and ordered steps in <=5 bullets for: " + req.prompt;
+        (void)run_unified_turn(planner_prompt, short_history, false, 1, plan_reply);
+        if (!plan_reply.empty()) {
+          active_scratchpad += "\n[Relay Pass 1 Plan]\n" + plan_reply.substr(0, 700);
+          (void)checkpointer.save_step(1, req.modelId, active_scratchpad, plan_reply);
+          emit_ndjson(uds::encode_scratchpad_update(active_scratchpad));
+          emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Relay Swarm Pass 1 checkpointed -> launching Worker Pass 2"));
+          base_step = 2;
+          initial_prompt = "Execute Relay Pass 2 cleanly using Scratchpad plan for: " + req.prompt;
+        }
+      } else if (req.swarmMode == "Hybrid") {
+        std::string local_plan;
+        const std::string local_model = classify_online_provider(req.modelId) == OnlineProvider::None
+                                            ? req.modelId
+                                            : std::string("Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf");
+        emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Hybrid Swarm Pass 1 (Local Planner): " + local_model));
+        (void)run_local_llama_turn(
+            local_model,
+            "Hybrid Pass 1 (Private Local Planner): Outline key constraints & implementation plan for: " + req.prompt,
+            short_history,
+            false,
+            1,
+            local_plan);
+        if (!local_plan.empty()) {
+          active_scratchpad += "\n[Hybrid Local Plan]\n" + local_plan.substr(0, 700);
+          (void)checkpointer.save_step(1, local_model, active_scratchpad, local_plan);
+          emit_ndjson(uds::encode_scratchpad_update(active_scratchpad));
+          base_step = 2;
+        }
+      } else if (req.swarmMode == "Parallel") {
+        const OnlineProvider op = classify_online_provider(req.modelId);
+        if (op != OnlineProvider::None && lookup_vault) {
+          const auto secret = lookup_vault(provider_vault_alias(op));
+          if (secret.found && !secret.secret.empty()) {
+            emit_ndjson(uds::encode_task_event("TASK_HEARTBEAT", "Parallel Swarm: launching 2 concurrent verification/critic branches"));
+            auto fut_critic = std::async(std::launch::async, [&]() {
+              std::string critic_out, err;
+              TokenCoalescer null_coal([](const std::string&) {}, false);
+              VoiceClauseStreamer null_tts([](const std::string&) {}, *soul, false, true, "", cancel_flag);
+              (void)stream_online_llm_sse(
+                  op,
+                  enriched_req,
+                  system_prompt,
+                  short_history,
+                  "Parallel Branch B (Gotcha & Edge-Case Audit): List potential pitfalls, security flaws, or edge cases in <=4 bullets for: " +
+                      req.prompt,
+                  secret.secret,
+                  cancel_flag,
+                  false,
+                  false,
+                  null_coal,
+                  null_tts,
+                  critic_out,
+                  err);
+              return critic_out;
+            });
+            std::string audit = fut_critic.get();
+            if (!audit.empty()) {
+              active_scratchpad += "\n[Parallel Critic Audit]\n" + audit.substr(0, 600);
+              (void)checkpointer.save_step(1, req.modelId, active_scratchpad, audit);
+              emit_ndjson(uds::encode_scratchpad_update(active_scratchpad));
+              base_step = 2;
+            }
+          }
+        } else {
+          auto fut_audit = std::async(std::launch::async, [&]() {
+            return maths::MathsEngine::instance().try_pre_llm_solve(req.prompt).latexOrSummary;
+          });
+          const std::string aux = fut_audit.get();
+          if (!aux.empty()) active_scratchpad += "\n[Parallel Auxiliary Solver]\n" + aux;
+        }
       }
     }
 
+    // Bounded 4-step Agentic ReAct Tool Loop
+    auto dispatch_agent_tool = [&](const std::string& name, const std::string& args_json) -> std::string {
+      auto j = nlohmann::json::parse(args_json, nullptr, false);
+      if (j.is_discarded()) return "ERR: invalid tool JSON";
+      if (name == "maths") {
+        const std::string expr = j.value("expr", "");
+        if (expr.empty()) return "ERR: missing expr";
+        auto pre = maths::MathsEngine::instance().try_pre_llm_solve(expr);
+        if (pre.ok) return pre.latexOrSummary;
+        auto sc = maths::MathsEngine::instance().evaluate_scalar_with_svg(expr);
+        return sc.ok ? sc.latexOrSummary : ("ERR: evaluation failed for " + expr);
+      }
+      if (name == "convert") {
+        std::string src = j.value("src", "");
+        std::string dst = j.value("dst", "");
+        if (!req.workspaceRoot.empty() && !src.empty() && src[0] != '/') {
+          src = resolve_safe_workspace_path(req.workspaceRoot, src);
+        }
+        if (!req.workspaceRoot.empty() && !dst.empty() && dst[0] != '/' && dst.find('/') != std::string::npos) {
+          dst = resolve_safe_workspace_path(req.workspaceRoot, dst);
+        }
+        if (src.empty() || dst.empty()) return "ERR: unsafe or missing src/dst path";
+        auto native_res = maths::MathsEngine::instance().convert_file(src, dst);
+        if (native_res.ok) return native_res.latexOrSummary;
+        return run_lua_with_gotcha_retry("plugins/file_converter_wrapper.lua", "file.convert", src, dst);
+      }
+      if (name == "workspace_read") {
+        const std::string rel = j.value("path", "");
+        const std::string safe = resolve_safe_workspace_path(req.workspaceRoot, rel);
+        if (safe.empty()) return "ERR: path denied (outside workspaceRoot or protected .lilith_project.json)";
+        std::ifstream ifs(safe);
+        if (!ifs.is_open()) return "ERR: file not readable: " + rel;
+        std::string content(4096, '\0');
+        ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+        content.resize(static_cast<size_t>(ifs.gcount()));
+        return content;
+      }
+      if (name == "blender_skill") {
+        ResidentRuntime::instance().unload_llm_for_heavy_task();
+        const std::string slug = j.value("slug", "blender-asset-qa");
+        std::string target = j.value("target", "");
+        if (!req.workspaceRoot.empty() && !target.empty() && target[0] != '/') {
+          target = resolve_safe_workspace_path(req.workspaceRoot, target);
+        }
+        if (target.empty()) target = req.workspaceRoot.empty() ? std::string("/workspace/model.glb") : (req.workspaceRoot + "/model.glb");
+        return run_lua_with_gotcha_retry("plugins/blender_skills_wrapper.lua", "blender.skill", slug, target);
+      }
+      if (name == "apk_build") {
+        ResidentRuntime::instance().unload_llm_for_heavy_task();
+        const std::string mode = j.value("mode", "auto");
+        const std::string proj = req.workspaceRoot.empty() ? std::string("/workspace/android_app") : req.workspaceRoot;
+        return run_lua_with_gotcha_retry("plugins/apk_builder_wrapper.lua", "apk.build", proj, mode);
+      }
+      return "ERR: unknown tool " + name;
+    };
+
+    std::vector<memory::ShortTermTurn> loop_history = short_history;
+    std::string step_prompt = initial_prompt;
+    static const RE2 kToolCallRx("(?s)\\[TOOL:([a-z_]+)\\](\\{.*?\\})\\[/TOOL\\]");
+    const int max_agent_steps = agentic_tools_enabled ? 4 : 1;
+
+    for (int step = 0; step < max_agent_steps; ++step) {
+      if (cancel_flag->load(std::memory_order_relaxed)) break;
+      std::string turn_out;
+      (void)run_unified_turn(step_prompt, loop_history, true, base_step + step, turn_out);
+      model_reply = turn_out;
+
+      std::string tool_name, tool_args;
+      if (!agentic_tools_enabled || step + 1 >= max_agent_steps ||
+          !RE2::PartialMatch(turn_out, kToolCallRx, &tool_name, &tool_args)) {
+        (void)checkpointer.save_step(base_step + step, req.modelId, active_scratchpad, model_reply);
+        break;
+      }
+      if (!breaker.record_attempt("agent_tool:" + tool_name + ":" + tool_args)) {
+        emit_ndjson(uds::encode_gotcha_record(
+            "Agentic LoopBreaker Triggered",
+            tool_name + ":" + tool_args.substr(0, 80),
+            "Repeated identical tool call without convergence",
+            "Abort tool recursion and synthesize final answer from accumulated Scratchpad",
+            "HIGH"));
+        break;
+      }
+
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "Agentic Tool Step " + std::to_string(step + 1) + "/4 -> " + tool_name));
+      const std::string tool_res = dispatch_agent_tool(tool_name, tool_args);
+      active_scratchpad += "\n[Tool " + tool_name + " Result]\n" + tool_res.substr(0, 480);
+      (void)checkpointer.save_step(base_step + step, req.modelId, active_scratchpad, tool_res);
+      emit_ndjson(uds::encode_scratchpad_update(active_scratchpad));
+
+      loop_history.push_back({"assistant", turn_out, 0});
+      step_prompt = "[TOOL_RESULT name=" + tool_name + "]\n" + tool_res +
+                    "\n[/TOOL_RESULT]\nContinue or give final concise answer.";
+    }
+
+    clause_tts.shutdown();
+
     auto model_tags = mem_router.extract_and_strip_model_tags(model_reply);
     for (const auto& tag_route : model_tags) {
-      mem_router.persist_route(tag_route, "/tmp/lilith_os/memory.db", req.activeBotName, req.workspaceRoot);
+      mem_router.persist_route(tag_route, mem_db_path, req.activeBotName, req.workspaceRoot);
     }
     if (!model_reply.empty()) {
       memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "user", req.prompt);

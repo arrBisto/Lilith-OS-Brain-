@@ -89,6 +89,7 @@ export type OutboundMessage =
     }
   | { type: 'HARNESS_ACTIVITY'; building: boolean; taskLabel?: string; charging?: boolean }
   | { type: 'VOICE_PREWARM'; botName: string; modelId?: string; thermalThrottled?: boolean }
+  | { type: 'VOICE_BARGE_IN'; requestId?: string }
   | { type: 'LIST_SKILLS'; filter?: string }
   | { type: 'CANCEL_TASK'; requestId: string };
 
@@ -97,6 +98,18 @@ export type InboundMessage =
   | { type: 'TASK_STARTED'; detail: string }
   | { type: 'TASK_HEARTBEAT'; detail: string }
   | { type: 'TOKEN_DELTA'; delta: string }
+  | {
+      type: 'TTS_AUDIO_FRAME';
+      requestId: string;
+      wavPath: string;
+      sampleRate: number;
+      prePauseMs: number;
+      pitchScale: number;
+      timeRatio: number;
+      stinger: string;
+      emotionTag: string;
+      text: string;
+    }
   | { type: 'VAULT_SECRET_REQUEST'; alias: string }
   | {
       type: 'ACTION_REQUEST';
