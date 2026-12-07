@@ -68,9 +68,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'API & Network Management',
     layer: 'Core Runtime',
     summary:
-      'SOCK_STREAM NDJSON UDS server (supporting VOICE_BARGE_IN, TTS_AUDIO_FRAME, CANCEL_TASK, LIST_SKILLS) paired with OpenSSL Cloud SSE Router (Gemini, OpenAI, Anthropic, Groq, OpenRouter, DeepSeek) featuring multimodal image payloads, Android CA certs, Blind Vault keys, and offline Failover.',
-    components: ['NDJSON UDS Server', 'Multimodal Cloud SSE Router', 'OpenSSL Android CA Bundle', 'Blind Vault Client', 'Offline Failover Guard'],
-    constraints: ['Never persist Vault secrets to SQLite/LMDB', 'Attach inlineData/image/image_url base64 payloads for attached images', 'Fallback seamlessly to local Dolphin 3B on Failover/Hybrid'],
+      'SOCK_STREAM NDJSON UDS server (supporting VOICE_BARGE_IN, TTS_AUDIO_FRAME, CANCEL_TASK, LIST_SKILLS) paired with OpenSSL Cloud SSE Router (Gemini, OpenAI, Anthropic, Groq, OpenRouter, DeepSeek) featuring prefix-cache-safe payloads (Anthropic cache_control: ephemeral, invariant system prefix, cached-token reporting), multimodal image payloads, Android CA certs, Blind Vault keys, and offline Failover.',
+    components: ['NDJSON UDS Server', 'Prompt-Cache Cloud SSE Router', 'OpenSSL Android CA Bundle', 'Blind Vault Client', 'Offline Failover Guard'],
+    constraints: ['Never persist Vault secrets to SQLite/LMDB', 'Attach cache_control: ephemeral & keep static system prefix invariant', 'Fallback seamlessly to local Dolphin 3B on Failover/Hybrid'],
     targetSection: 'uds-harness',
   },
   {
@@ -112,9 +112,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'The Directive Engine (Rule List)',
     layer: 'Cognition & Swarm',
     summary:
-      'Uses the inja template engine to inject active presets, custom directives, Agentic [TOOL:...] loop specs, and task rules into the system prompt, guarded by LoopBreaker + RE2 GotchaInterceptor auto-retry.',
-    components: ['inja Template Compiler', 'Active Directive Injector', '3-Attempt Loop Breaker', 'RE2 Gotcha Auto-Retry'],
-    constraints: ['Halt repeated failure loops at loopBreakerMaxAttempts (default 3)', 'Diagnose tool/Proot stderr with GotchaInterceptor before retry', 'Report loop-breaker abort via TASK_FAILED'],
+      'Uses the inja template engine to split static invariant instructions (cached system prefix) from volatile per-turn context (<turn_context> user prefix: Soul, mood, lazy skills, RAG, summary, scratchpad) so Gemini, Anthropic, DeepSeek, OpenAI, and llama.cpp reuse prefix KV/prompt caches, guarded by LoopBreaker + RE2 GotchaInterceptor auto-retry.',
+    components: ['Static/Dynamic Prompt Splitter', 'inja Template Compiler', '3-Attempt Loop Breaker', 'RE2 Gotcha Auto-Retry'],
+    constraints: ['Keep static system prompt byte-identical across turns for 75-90% prefix cache hits', 'Isolate changing Soul/RAG/summary state into <turn_context> on active user turn', 'Halt repeated failure loops at loopBreakerMaxAttempts (default 3)'],
     targetSection: 'uds-harness',
   },
 ];
