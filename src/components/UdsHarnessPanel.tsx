@@ -42,6 +42,7 @@ type PresetId =
   | 'loop-breaker'
   | 'screen-web'
   | 'proot-shell'
+  | 'compact-mem'
   | 'active-project';
 
 const LOCAL_MODEL_OPTIONS = [
@@ -295,6 +296,17 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setLilithNsfw(false);
       setAllowDeviceActions(false);
       setPrompt('/proot [netBlocked=true] uname -a && ls -la');
+    } else if (preset === 'compact-mem') {
+      setHarnessTab('agent_chat');
+      setMode('Standard');
+      setReasoningMode('Fast');
+      setSwarmMode('Relay');
+      setModelId('gemini-2.5-flash');
+      setThermalThrottled(false);
+      setSoulBanterEnabled(false);
+      setLilithNsfw(false);
+      setAllowDeviceActions(false);
+      setPrompt('/compact');
     } else if (preset === 'active-project') {
       setHarnessTab('projects');
       setMode('Craft');
@@ -438,6 +450,30 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       });
       schedule(720, () => {
         emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · proot-shell exited with status 0` });
+      });
+      return;
+    }
+
+    if (prompt.trim().toLowerCase().startsWith('/compact')) {
+      schedule(160, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: 'Manual /compact persisted Hippocampus (zstd) + 2 Long-Term fact(s) ($0 cloud cost)',
+        });
+      });
+      schedule(420, () => {
+        emitInbound({
+          type: 'TOKEN_DELTA',
+          delta:
+            '[Memory Compactor · Local Offline GGUF · $0 Cloud Tokens]\n' +
+            'Archived 8 turn(s) -> Hippocampus (zstd + FTS) + 2 Long-Term SQLite fact(s). Retained 4 recent turn(s).\n\n' +
+            '[Conversation Summary So Far]\n' +
+            '- Decided to run rolling offline compaction at >10 turns / >3200 chars or >70% n_ctx\n' +
+            '- Active workspace stays pinned with persistent short_term_sessions SQLite carry-forward\n',
+        });
+      });
+      schedule(700, () => {
+        emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} (compact)` });
       });
       return;
     }
@@ -1185,6 +1221,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                   ['active-project', 'Active Project'],
                   ['screen-web', 'Screen & Web Click'],
                   ['proot-shell', 'Proot Terminal'],
+                  ['compact-mem', '/compact'],
                   ['rea', 'REA Proot'],
                   ['craft-vault', 'Craft + Vault'],
                   ['loop-breaker', 'Loop Breaker'],

@@ -24,9 +24,9 @@ export const SUBSYSTEMS: SubsystemSpec[] = [
     title: 'Memory, Knowledge & Self-Improvement',
     layer: 'Memory & Knowledge',
     summary:
-      'Three-tier Biological Memory anchored to unified <app_files_dir> paths: sliding in-RAM ShortTermMemoryBuffer, zstd-backed Hippocampus self-healing sleep consolidation (SQLite quick_check, FTS5/vec0 repair, LMDB cleanup, stale tts_cache/checkpoints/generated pruning, wake warmup), and SQLite-cached Tree-sitter AST Workspace RAG.',
-    components: ['Unified <app_files_dir> Paths', 'SQLite FTS5 + 384-d RRF Hybrid', 'Self-Healing Sleep Consolidator', 'SQLite-Cached AST Workspace RAG', 'RE2 Gotcha Auto-Diagnostics'],
-    constraints: ['Never hardcode /tmp/lilith_os/memory.db; resolve via get_app_data_root()', 'Cache Tree-sitter/brace AST chunks per mtime_ns in workspace_ast_chunks', 'Auto-prune generated/, checkpoints/, and tts_cache/ during sleep pass'],
+      'Three-tier Biological Memory anchored to unified <app_files_dir> paths: persistent ShortTermMemoryBuffer with zero-cloud-cost Rolling Auto-Compactor (>10 turns / >3,200 chars / >70% n_ctx / manual /compact) summarizing aged turns into Hippocampus zstd + Long-Term SQLite + short_term_sessions survival across restarts, self-healing sleep consolidation, and SQLite-cached Tree-sitter AST Workspace RAG.',
+    components: ['Unified <app_files_dir> Paths', 'Rolling Auto-Compactor ($0)', 'SQLite FTS5 + 384-d RRF Hybrid', 'Self-Healing Sleep Consolidator', 'SQLite-Cached AST Workspace RAG'],
+    constraints: ['Summarize aged turns offline before RAM/n_ctx eviction into Hippocampus + Long-Term SQLite', 'Persist short_term_sessions + rolling summary cleanly on SIGTERM/shutdown', 'Cache Tree-sitter/brace AST chunks per mtime_ns in workspace_ast_chunks'],
     targetSection: 'memory',
   },
   {

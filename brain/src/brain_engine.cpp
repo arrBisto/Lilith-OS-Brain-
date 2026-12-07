@@ -593,6 +593,99 @@ class ResidentRuntime {
     return true;
   }
 
+  // Free zero-cloud-cost local GGUF summarizer using 0.5B draft (preferred) or already-loaded local model
+  bool try_summarize_local_offline(
+      const std::string& summary_prompt,
+      bool thermal_throttled,
+      std::string& out_summary) {
+    out_summary.clear();
+    std::unique_lock<std::mutex> lock(llama_mu_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+
+    llama_model* sum_model = nullptr;
+    llama_context* sum_ctx = nullptr;
+    bool using_verifier_ctx = false;
+
+    if (draft_model_ && draft_ctx_) {
+      sum_model = draft_model_;
+      sum_ctx = draft_ctx_;
+    } else if (!thermal_throttled && !resolve_gguf_path("qwen2.5-0.5b-Q8_0.gguf").empty()) {
+      llama_model_params mparams = llama_model_default_params();
+      mparams.use_mmap = true;
+      mparams.use_mlock = false;
+      llama_context_params cparams = llama_context_default_params();
+      cparams.n_ctx = 2048;
+      cparams.n_threads = 4;
+      cparams.n_threads_batch = 4;
+      cparams.n_batch = 256;
+      cparams.n_ubatch = 128;
+      cparams.flash_attn = true;
+      if (ensure_draft_ready("compactor", thermal_throttled, mparams, cparams, sum_model, sum_ctx)) {
+        last_draft_tokens_.clear();
+      }
+    }
+    if ((!sum_model || !sum_ctx) && llama_model_ && llama_ctx_) {
+      sum_model = llama_model_;
+      sum_ctx = llama_ctx_;
+      using_verifier_ctx = true;
+    }
+    if (!sum_model || !sum_ctx) return false;
+
+    const llama_vocab* vocab = llama_model_get_vocab(sum_model);
+    if (!vocab) return false;
+
+    const std::string formatted =
+        "<|im_start|>system\nSummarize the conversation concisely in 3-4 compact bullet lines (120-180 tokens max): capture decisions, user facts/preferences, file paths/commands, and open threads.<|im_end|>\n"
+        "<|im_start|>user\n" +
+        summary_prompt + "<|im_end|>\n<|im_start|>assistant\n";
+
+    std::vector<llama_token> toks(formatted.size() + 16);
+    const int n_tok = llama_tokenize(
+        vocab,
+        formatted.data(),
+        static_cast<int32_t>(formatted.size()),
+        toks.data(),
+        static_cast<int32_t>(toks.size()),
+        true,
+        true);
+    if (n_tok <= 0) return false;
+    toks.resize(static_cast<size_t>(n_tok));
+    if (toks.size() > 1400) return false;
+
+    llama_memory_clear(llama_get_memory(sum_ctx), true);
+    if (using_verifier_ctx) last_prompt_tokens_.clear();
+    else last_draft_tokens_.clear();
+
+    if (llama_decode(sum_ctx, llama_batch_get_one(toks.data(), static_cast<int32_t>(toks.size()))) != 0) {
+      return false;
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler* sampler = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.2f));
+    llama_sampler_chain_add(sampler, llama_sampler_init_dist(42));
+
+    std::string generated;
+    char piece[256];
+    for (int i = 0; i < 160; ++i) {
+      const llama_token tok = llama_sampler_sample(sampler, sum_ctx, -1);
+      if (llama_vocab_is_eog(vocab, tok)) break;
+      const int n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
+      if (n > 0) generated.append(piece, static_cast<size_t>(n));
+      llama_token next_tok = tok;
+      if (llama_decode(sum_ctx, llama_batch_get_one(&next_tok, 1)) != 0) break;
+    }
+    llama_sampler_free(sampler);
+    llama_memory_clear(llama_get_memory(sum_ctx), true);
+
+    while (!generated.empty() && std::isspace(static_cast<unsigned char>(generated.front()))) generated.erase(generated.begin());
+    while (!generated.empty() && std::isspace(static_cast<unsigned char>(generated.back()))) generated.pop_back();
+    if (generated.size() < 24) return false;
+    if (generated.size() > 720) generated = generated.substr(0, 717) + "...";
+    out_summary = std::move(generated);
+    return true;
+  }
+
   // Caller holds llama_lock from ensure_llama_ready
   const std::vector<llama_token>& cached_prompt_tokens() const { return last_prompt_tokens_; }
   void set_cached_prompt_tokens(std::vector<llama_token> toks) { last_prompt_tokens_ = std::move(toks); }
@@ -897,7 +990,9 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
 }
 
 void wake_warmup_after_sleep() {
-  memory::warmup_sqlite_wal(get_memory_db_path());
+  const std::string db_path = get_memory_db_path();
+  memory::warmup_sqlite_wal(db_path);
+  memory::ShortTermMemoryBuffer::instance().warmup_all_from_sqlite(db_path);
   // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
   const std::string grimoire_path = resolve_staged_asset_path("grimoire/grimoire.bin", "/opt/lilith/grimoire/grimoire.bin");
   if (!grimoire_path.empty()) {
@@ -1511,7 +1606,8 @@ class DirectiveEngine {
       bool avatar_unrestricted,
       bool task_locked_in,
       bool banter_suppressed,
-      bool agentic_tools_enabled = false) const {
+      bool agentic_tools_enabled = false,
+      const std::string& conversation_summary = "") const {
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
         {"bot_prompt", req.activeBotPrompt},
@@ -1539,6 +1635,7 @@ class DirectiveEngine {
         {"gotchas", nlohmann::json::array()},
         {"rag_snippets", req.ragSnippets},
         {"attachments", nlohmann::json::array()},
+        {"conversation_summary", conversation_summary},
         {"scratchpad", req.scratchpad},
     };
     for (const auto& s : req.activeSkills) {
@@ -1578,6 +1675,7 @@ class DirectiveEngine {
         "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\n{% endfor %}"
         "{% for r in rag_snippets %}- RAG: {{ r }}\n{% endfor %}"
         "{% for a in attachments %}- Attachment ({{ a.name }}): {{ a.snippet }}\n{% endfor %}"
+        "{% if conversation_summary != \"\" %}[Conversation Summary So Far]\n{{ conversation_summary }}\n{% endif %}"
         "Scratchpad:\n{{ scratchpad }}\n";
 
     static std::mutex tmpl_mu;
@@ -1790,6 +1888,102 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(effective_banter, banter_suppressed)));
 
+  // Restore prior session from SQLite on restart, then run zero-cloud-cost rolling compaction if threshold exceeded
+  memory::ShortTermMemoryBuffer::instance().load_session_from_sqlite(short_session_key, mem_db_path);
+
+  auto extract_compact_digest = [](const std::string& prior_summary,
+                                   const std::vector<memory::ShortTermTurn>& turns,
+                                   const std::string& focus_hint) -> std::string {
+    std::vector<std::string> bullets;
+    if (!prior_summary.empty()) {
+      std::string prior = prior_summary;
+      if (prior.size() > 260) prior = prior.substr(0, 257) + "...";
+      bullets.push_back(prior);
+    }
+    for (const auto& t : turns) {
+      std::string line = t.content;
+      std::replace(line.begin(), line.end(), '\n', ' ');
+      while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.erase(line.begin());
+      if (line.empty()) continue;
+      if (line.size() > 120) line = line.substr(0, 117) + "...";
+      bullets.push_back(std::string("- ") + (t.role == "assistant" ? "Assistant: " : "User: ") + line);
+      if (bullets.size() >= 6) break;
+    }
+    std::string digest;
+    if (!focus_hint.empty()) digest += "Focus: " + focus_hint + "\n";
+    for (size_t i = 0; i < bullets.size(); ++i) {
+      if (i > 0) digest += "\n";
+      digest += bullets[i];
+    }
+    if (digest.size() > 720) digest = digest.substr(0, 717) + "...";
+    return digest;
+  };
+
+  auto run_session_compaction = [&](size_t keep_recent_turns,
+                                    size_t max_pop_turns,
+                                    const std::string& focus_hint,
+                                    bool& out_used_local_llm,
+                                    size_t& out_promoted_lt) -> std::string {
+    out_used_local_llm = false;
+    out_promoted_lt = 0;
+    const std::string prior_sum = memory::ShortTermMemoryBuffer::instance().session_summary(short_session_key);
+    const auto aged_turns = memory::ShortTermMemoryBuffer::instance().pop_oldest_for_compaction(
+        short_session_key, keep_recent_turns, max_pop_turns);
+    if (aged_turns.empty()) return prior_sum;
+
+    std::string sum_input;
+    if (!focus_hint.empty()) sum_input += "Focus priority: " + focus_hint + "\n";
+    if (!prior_sum.empty()) sum_input += "Previous summary:\n" + prior_sum + "\n";
+    sum_input += "Turns to compact:\n";
+    for (const auto& t : aged_turns) {
+      std::string clipped = t.content.substr(0, 320);
+      std::replace(clipped.begin(), clipped.end(), '\n', ' ');
+      sum_input += (t.role == "assistant" ? "Assistant: " : "User: ") + clipped + "\n";
+    }
+    if (sum_input.size() > 2600) sum_input = sum_input.substr(0, 2600);
+
+    std::string digest;
+    if (ResidentRuntime::instance().try_summarize_local_offline(sum_input, req.thermalThrottled, digest)) {
+      out_used_local_llm = true;
+    } else {
+      digest = extract_compact_digest(prior_sum, aged_turns, focus_hint);
+    }
+
+    if (!digest.empty()) {
+      out_promoted_lt = mem_router.persist_compaction_digest(
+          short_session_key, digest, aged_turns, mem_db_path, req.activeBotName, req.workspaceRoot);
+      memory::ShortTermMemoryBuffer::instance().apply_compacted_summary(short_session_key, digest);
+      memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
+    }
+    return digest;
+  };
+
+  const bool is_manual_compact = [&]() {
+    std::string trimmed = req.prompt;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
+    const std::string low = to_lower_copy(trimmed);
+    return low == "/compact" || low.rfind("/compact ", 0) == 0 || low.rfind("/compact\n", 0) == 0;
+  }();
+
+  if (!is_manual_compact) {
+    const size_t cur_turns = memory::ShortTermMemoryBuffer::instance().session_turn_count(short_session_key);
+    const size_t cur_chars = memory::ShortTermMemoryBuffer::instance().session_chars(short_session_key);
+    if (cur_turns > 10 || cur_chars > 3200) {
+      const size_t keep_recent = (voice_avatar_mode && !task_locked_in) ? 4 : 6;
+      bool used_local_llm = false;
+      size_t lt_promoted = 0;
+      const std::string digest = run_session_compaction(keep_recent, 8, "", used_local_llm, lt_promoted);
+      if (!digest.empty()) {
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "Auto-Compactor: summarized aged turns -> Hippocampus (zstd) + Long-Term (" +
+                std::to_string(lt_promoted) + " facts, " + (used_local_llm ? "local GGUF $0)" : "extractive $0)")));
+      }
+    }
+  }
+
+  std::string conversation_summary = memory::ShortTermMemoryBuffer::instance().session_summary(short_session_key);
+
   // Scoped SQLite FTS5 + sqlite-vec hybrid recall + short-term sliding turn window; skip heavy disk RAG on fast voice chat
   const auto short_history = memory::ShortTermMemoryBuffer::instance().recent_turns(
       short_session_key,
@@ -1904,7 +2098,8 @@ void execute_infer_task(
         avatar_unrestricted,
         task_locked_in,
         banter_suppressed,
-        agentic_tools_enabled);
+        agentic_tools_enabled,
+        conversation_summary);
   };
   const std::string system_prompt = render_sys_prompt(enriched_req);
   soul->clear_barge_in();
@@ -2144,6 +2339,41 @@ void execute_infer_task(
       emit_ndjson(uds::encode_token_delta("\n[exit " + std::to_string(code) + "]\n"));
     }
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId + " (proot-shell exit=" + std::to_string(code) + ")"));
+    return;
+  }
+
+  // Manual /compact Fast-Path (0 cloud tokens burned; flushes aged turns into Hippocampus + Long-Term SQLite)
+  if (is_manual_compact) {
+    std::string focus_hint = req.prompt;
+    while (!focus_hint.empty() && std::isspace(static_cast<unsigned char>(focus_hint.front()))) focus_hint.erase(focus_hint.begin());
+    if (focus_hint.size() >= 8) focus_hint.erase(0, 8);
+    while (!focus_hint.empty() && std::isspace(static_cast<unsigned char>(focus_hint.front()))) focus_hint.erase(focus_hint.begin());
+
+    const size_t before_turns = memory::ShortTermMemoryBuffer::instance().session_turn_count(short_session_key);
+    const size_t keep_recent = before_turns > 4 ? 4 : (before_turns > 2 ? 2 : 0);
+    bool used_local_llm = false;
+    size_t lt_promoted = 0;
+    const std::string digest = run_session_compaction(keep_recent, 24, focus_hint, used_local_llm, lt_promoted);
+    const size_t after_turns = memory::ShortTermMemoryBuffer::instance().session_turn_count(short_session_key);
+
+    if (digest.empty()) {
+      coalescer.push("[Memory Compactor] Session already compact (" + std::to_string(after_turns) + " active turns in RAM).\n");
+    } else {
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "Manual /compact persisted Hippocampus (zstd) + " + std::to_string(lt_promoted) + " Long-Term fact(s) ($0 cloud cost)"));
+      coalescer.push(
+          std::string("[Memory Compactor · ") + (used_local_llm ? "Local Offline GGUF" : "Offline Extractive") +
+          " · $0 Cloud Tokens]\n" +
+          "Archived " + std::to_string(before_turns > after_turns ? before_turns - after_turns : 0) +
+          " turn(s) -> Hippocampus (zstd + FTS) + " + std::to_string(lt_promoted) +
+          " Long-Term SQLite fact(s). Retained " + std::to_string(after_turns) + " recent turn(s).\n\n" +
+          "[Conversation Summary So Far]\n" + digest + "\n");
+    }
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Compacted session " + short_session_key));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId + " (compact)"));
     return;
   }
 
@@ -2509,11 +2739,13 @@ void execute_infer_task(
       const int max_tokens = voice_avatar_mode ? 96 : 384;
       const size_t safe_prompt_budget =
           ctx_params.n_ctx > static_cast<uint32_t>(max_tokens + 48) ? static_cast<size_t>(ctx_params.n_ctx - max_tokens - 48) : 512;
+      const size_t threshold_70pct = (safe_prompt_budget * 70) / 100;
 
-      // Prompt / KV Context Overflow Compaction Guard
+      // Prompt / KV Context Overflow Compaction Guard (>70% n_ctx folds dropped turns into persistent digest)
       uds::InferRequest budgeted_req = enriched_req;
       budgeted_req.scratchpad = active_scratchpad;
       std::vector<memory::ShortTermTurn> compacted_history = turn_history;
+      std::vector<memory::ShortTermTurn> dropped_turns;
       std::string budgeted_user_prompt = turn_prompt;
       std::string active_sys_prompt = render_sys_prompt(budgeted_req);
       std::string formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
@@ -2529,11 +2761,28 @@ void execute_infer_task(
       std::vector<llama_token> prompt_tokens;
       tokenize_prompt(formatted_prompt, prompt_tokens);
       bool compacted = false;
-      while (prompt_tokens.size() > safe_prompt_budget && compacted_history.size() > 1) {
+      while ((prompt_tokens.size() > safe_prompt_budget && compacted_history.size() > 1) ||
+             (prompt_tokens.size() > threshold_70pct && compacted_history.size() > 6)) {
+        dropped_turns.push_back(std::move(compacted_history.front()));
         compacted_history.erase(compacted_history.begin());
         formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
         tokenize_prompt(formatted_prompt, prompt_tokens);
         compacted = true;
+      }
+      if (!dropped_turns.empty()) {
+        const std::string folded_digest = extract_compact_digest(conversation_summary, dropped_turns, "");
+        if (!folded_digest.empty()) {
+          conversation_summary = folded_digest;
+          memory::ShortTermMemoryBuffer::instance().apply_compacted_summary(short_session_key, folded_digest);
+          active_sys_prompt = render_sys_prompt(budgeted_req);
+          formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+          tokenize_prompt(formatted_prompt, prompt_tokens);
+          std::thread([short_session_key, folded_digest, dropped_turns, mem_db_path, bot = req.activeBotName, ws = req.workspaceRoot]() {
+            memory::MemoryRouter async_router;
+            (void)async_router.persist_compaction_digest(short_session_key, folded_digest, dropped_turns, mem_db_path, bot, ws);
+            memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
+          }).detach();
+        }
       }
       while (prompt_tokens.size() > safe_prompt_budget && budgeted_req.ragSnippets.size() > 1) {
         budgeted_req.ragSnippets.pop_back();
@@ -3069,6 +3318,7 @@ void execute_infer_task(
     if (!model_reply.empty()) {
       memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "user", req.prompt);
       memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "assistant", model_reply);
+      memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
     }
   }
 

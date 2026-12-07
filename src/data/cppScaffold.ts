@@ -769,6 +769,18 @@ class ShortTermMemoryBuffer {
       const std::string& session_key,
       size_t max_turns = 8,
       size_t max_chars = 3600) const;
+  std::string session_summary(const std::string& session_key) const;
+  size_t session_chars(const std::string& session_key) const;
+  size_t session_turn_count(const std::string& session_key) const;
+  std::vector<ShortTermTurn> pop_oldest_for_compaction(
+      const std::string& session_key,
+      size_t keep_recent_turns,
+      size_t max_pop_turns = 8);
+  void apply_compacted_summary(const std::string& session_key, const std::string& digest);
+  void save_session_to_sqlite(const std::string& session_key, const std::string& sqlite_path = "") const;
+  void save_all_to_sqlite(const std::string& sqlite_path = "") const;
+  void load_session_from_sqlite(const std::string& session_key, const std::string& sqlite_path = "");
+  void warmup_all_from_sqlite(const std::string& sqlite_path = "");
   void clear_session(const std::string& session_key);
   size_t prune_idle_sessions(int64_t max_idle_ms = 7200000);
 
@@ -806,6 +818,16 @@ class MemoryRouter {
       const std::string& prompt,
       const std::string& sqlite_path = "",
       size_t limit = 4,
+      const std::string& bot_name = "global",
+      const std::string& workspace_id = "") const;
+  std::vector<std::string> extract_durable_facts_from_turns(
+      const std::vector<ShortTermTurn>& turns,
+      const std::string& digest) const;
+  size_t persist_compaction_digest(
+      const std::string& session_key,
+      const std::string& digest,
+      const std::vector<ShortTermTurn>& archived_turns,
+      const std::string& sqlite_path = "",
       const std::string& bot_name = "global",
       const std::string& workspace_id = "") const;
 };
@@ -1393,7 +1415,9 @@ int main(int argc, char** argv) {
 
   server.run_accept_loop();
   server.request_stop();
-  spdlog::info("Clean shutdown complete (exit 0)");
+  lilith::memory::ShortTermMemoryBuffer::instance().save_all_to_sqlite(lilith::core::get_memory_db_path());
+  lilith::memory::checkpoint_sqlite_wal(lilith::core::get_memory_db_path());
+  spdlog::info("Clean shutdown complete (saved short-term sessions & WAL checkpoint, exit 0)");
   return 0;
 }
 `,
@@ -2498,6 +2522,99 @@ class ResidentRuntime {
     return true;
   }
 
+  // Free zero-cloud-cost local GGUF summarizer using 0.5B draft (preferred) or already-loaded local model
+  bool try_summarize_local_offline(
+      const std::string& summary_prompt,
+      bool thermal_throttled,
+      std::string& out_summary) {
+    out_summary.clear();
+    std::unique_lock<std::mutex> lock(llama_mu_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+
+    llama_model* sum_model = nullptr;
+    llama_context* sum_ctx = nullptr;
+    bool using_verifier_ctx = false;
+
+    if (draft_model_ && draft_ctx_) {
+      sum_model = draft_model_;
+      sum_ctx = draft_ctx_;
+    } else if (!thermal_throttled && !resolve_gguf_path("qwen2.5-0.5b-Q8_0.gguf").empty()) {
+      llama_model_params mparams = llama_model_default_params();
+      mparams.use_mmap = true;
+      mparams.use_mlock = false;
+      llama_context_params cparams = llama_context_default_params();
+      cparams.n_ctx = 2048;
+      cparams.n_threads = 4;
+      cparams.n_threads_batch = 4;
+      cparams.n_batch = 256;
+      cparams.n_ubatch = 128;
+      cparams.flash_attn = true;
+      if (ensure_draft_ready("compactor", thermal_throttled, mparams, cparams, sum_model, sum_ctx)) {
+        last_draft_tokens_.clear();
+      }
+    }
+    if ((!sum_model || !sum_ctx) && llama_model_ && llama_ctx_) {
+      sum_model = llama_model_;
+      sum_ctx = llama_ctx_;
+      using_verifier_ctx = true;
+    }
+    if (!sum_model || !sum_ctx) return false;
+
+    const llama_vocab* vocab = llama_model_get_vocab(sum_model);
+    if (!vocab) return false;
+
+    const std::string formatted =
+        "<|im_start|>system\\nSummarize the conversation concisely in 3-4 compact bullet lines (120-180 tokens max): capture decisions, user facts/preferences, file paths/commands, and open threads.<|im_end|>\\n"
+        "<|im_start|>user\\n" +
+        summary_prompt + "<|im_end|>\\n<|im_start|>assistant\\n";
+
+    std::vector<llama_token> toks(formatted.size() + 16);
+    const int n_tok = llama_tokenize(
+        vocab,
+        formatted.data(),
+        static_cast<int32_t>(formatted.size()),
+        toks.data(),
+        static_cast<int32_t>(toks.size()),
+        true,
+        true);
+    if (n_tok <= 0) return false;
+    toks.resize(static_cast<size_t>(n_tok));
+    if (toks.size() > 1400) return false;
+
+    llama_memory_clear(llama_get_memory(sum_ctx), true);
+    if (using_verifier_ctx) last_prompt_tokens_.clear();
+    else last_draft_tokens_.clear();
+
+    if (llama_decode(sum_ctx, llama_batch_get_one(toks.data(), static_cast<int32_t>(toks.size()))) != 0) {
+      return false;
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler* sampler = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.2f));
+    llama_sampler_chain_add(sampler, llama_sampler_init_dist(42));
+
+    std::string generated;
+    char piece[256];
+    for (int i = 0; i < 160; ++i) {
+      const llama_token tok = llama_sampler_sample(sampler, sum_ctx, -1);
+      if (llama_vocab_is_eog(vocab, tok)) break;
+      const int n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
+      if (n > 0) generated.append(piece, static_cast<size_t>(n));
+      llama_token next_tok = tok;
+      if (llama_decode(sum_ctx, llama_batch_get_one(&next_tok, 1)) != 0) break;
+    }
+    llama_sampler_free(sampler);
+    llama_memory_clear(llama_get_memory(sum_ctx), true);
+
+    while (!generated.empty() && std::isspace(static_cast<unsigned char>(generated.front()))) generated.erase(generated.begin());
+    while (!generated.empty() && std::isspace(static_cast<unsigned char>(generated.back()))) generated.pop_back();
+    if (generated.size() < 24) return false;
+    if (generated.size() > 720) generated = generated.substr(0, 717) + "...";
+    out_summary = std::move(generated);
+    return true;
+  }
+
   // Caller holds llama_lock from ensure_llama_ready
   const std::vector<llama_token>& cached_prompt_tokens() const { return last_prompt_tokens_; }
   void set_cached_prompt_tokens(std::vector<llama_token> toks) { last_prompt_tokens_ = std::move(toks); }
@@ -2802,7 +2919,9 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
 }
 
 void wake_warmup_after_sleep() {
-  memory::warmup_sqlite_wal(get_memory_db_path());
+  const std::string db_path = get_memory_db_path();
+  memory::warmup_sqlite_wal(db_path);
+  memory::ShortTermMemoryBuffer::instance().warmup_all_from_sqlite(db_path);
   // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
   const std::string grimoire_path = resolve_staged_asset_path("grimoire/grimoire.bin", "/opt/lilith/grimoire/grimoire.bin");
   if (!grimoire_path.empty()) {
@@ -3416,7 +3535,8 @@ class DirectiveEngine {
       bool avatar_unrestricted,
       bool task_locked_in,
       bool banter_suppressed,
-      bool agentic_tools_enabled = false) const {
+      bool agentic_tools_enabled = false,
+      const std::string& conversation_summary = "") const {
     nlohmann::json data = {
         {"bot_name", req.activeBotName},
         {"bot_prompt", req.activeBotPrompt},
@@ -3444,6 +3564,7 @@ class DirectiveEngine {
         {"gotchas", nlohmann::json::array()},
         {"rag_snippets", req.ragSnippets},
         {"attachments", nlohmann::json::array()},
+        {"conversation_summary", conversation_summary},
         {"scratchpad", req.scratchpad},
     };
     for (const auto& s : req.activeSkills) {
@@ -3483,6 +3604,7 @@ class DirectiveEngine {
         "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\\n{% endfor %}"
         "{% for r in rag_snippets %}- RAG: {{ r }}\\n{% endfor %}"
         "{% for a in attachments %}- Attachment ({{ a.name }}): {{ a.snippet }}\\n{% endfor %}"
+        "{% if conversation_summary != \\"\\" %}[Conversation Summary So Far]\\n{{ conversation_summary }}\\n{% endif %}"
         "Scratchpad:\\n{{ scratchpad }}\\n";
 
     static std::mutex tmpl_mu;
@@ -3695,6 +3817,102 @@ void execute_infer_task(
 
   emit_ndjson(uds::encode_dynamic_tab("Avatar Expression State", soul->format_avatar_state_json(effective_banter, banter_suppressed)));
 
+  // Restore prior session from SQLite on restart, then run zero-cloud-cost rolling compaction if threshold exceeded
+  memory::ShortTermMemoryBuffer::instance().load_session_from_sqlite(short_session_key, mem_db_path);
+
+  auto extract_compact_digest = [](const std::string& prior_summary,
+                                   const std::vector<memory::ShortTermTurn>& turns,
+                                   const std::string& focus_hint) -> std::string {
+    std::vector<std::string> bullets;
+    if (!prior_summary.empty()) {
+      std::string prior = prior_summary;
+      if (prior.size() > 260) prior = prior.substr(0, 257) + "...";
+      bullets.push_back(prior);
+    }
+    for (const auto& t : turns) {
+      std::string line = t.content;
+      std::replace(line.begin(), line.end(), '\\n', ' ');
+      while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.erase(line.begin());
+      if (line.empty()) continue;
+      if (line.size() > 120) line = line.substr(0, 117) + "...";
+      bullets.push_back(std::string("- ") + (t.role == "assistant" ? "Assistant: " : "User: ") + line);
+      if (bullets.size() >= 6) break;
+    }
+    std::string digest;
+    if (!focus_hint.empty()) digest += "Focus: " + focus_hint + "\\n";
+    for (size_t i = 0; i < bullets.size(); ++i) {
+      if (i > 0) digest += "\\n";
+      digest += bullets[i];
+    }
+    if (digest.size() > 720) digest = digest.substr(0, 717) + "...";
+    return digest;
+  };
+
+  auto run_session_compaction = [&](size_t keep_recent_turns,
+                                    size_t max_pop_turns,
+                                    const std::string& focus_hint,
+                                    bool& out_used_local_llm,
+                                    size_t& out_promoted_lt) -> std::string {
+    out_used_local_llm = false;
+    out_promoted_lt = 0;
+    const std::string prior_sum = memory::ShortTermMemoryBuffer::instance().session_summary(short_session_key);
+    const auto aged_turns = memory::ShortTermMemoryBuffer::instance().pop_oldest_for_compaction(
+        short_session_key, keep_recent_turns, max_pop_turns);
+    if (aged_turns.empty()) return prior_sum;
+
+    std::string sum_input;
+    if (!focus_hint.empty()) sum_input += "Focus priority: " + focus_hint + "\\n";
+    if (!prior_sum.empty()) sum_input += "Previous summary:\\n" + prior_sum + "\\n";
+    sum_input += "Turns to compact:\\n";
+    for (const auto& t : aged_turns) {
+      std::string clipped = t.content.substr(0, 320);
+      std::replace(clipped.begin(), clipped.end(), '\\n', ' ');
+      sum_input += (t.role == "assistant" ? "Assistant: " : "User: ") + clipped + "\\n";
+    }
+    if (sum_input.size() > 2600) sum_input = sum_input.substr(0, 2600);
+
+    std::string digest;
+    if (ResidentRuntime::instance().try_summarize_local_offline(sum_input, req.thermalThrottled, digest)) {
+      out_used_local_llm = true;
+    } else {
+      digest = extract_compact_digest(prior_sum, aged_turns, focus_hint);
+    }
+
+    if (!digest.empty()) {
+      out_promoted_lt = mem_router.persist_compaction_digest(
+          short_session_key, digest, aged_turns, mem_db_path, req.activeBotName, req.workspaceRoot);
+      memory::ShortTermMemoryBuffer::instance().apply_compacted_summary(short_session_key, digest);
+      memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
+    }
+    return digest;
+  };
+
+  const bool is_manual_compact = [&]() {
+    std::string trimmed = req.prompt;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
+    const std::string low = to_lower_copy(trimmed);
+    return low == "/compact" || low.rfind("/compact ", 0) == 0 || low.rfind("/compact\\n", 0) == 0;
+  }();
+
+  if (!is_manual_compact) {
+    const size_t cur_turns = memory::ShortTermMemoryBuffer::instance().session_turn_count(short_session_key);
+    const size_t cur_chars = memory::ShortTermMemoryBuffer::instance().session_chars(short_session_key);
+    if (cur_turns > 10 || cur_chars > 3200) {
+      const size_t keep_recent = (voice_avatar_mode && !task_locked_in) ? 4 : 6;
+      bool used_local_llm = false;
+      size_t lt_promoted = 0;
+      const std::string digest = run_session_compaction(keep_recent, 8, "", used_local_llm, lt_promoted);
+      if (!digest.empty()) {
+        emit_ndjson(uds::encode_task_event(
+            "TASK_HEARTBEAT",
+            "Auto-Compactor: summarized aged turns -> Hippocampus (zstd) + Long-Term (" +
+                std::to_string(lt_promoted) + " facts, " + (used_local_llm ? "local GGUF $0)" : "extractive $0)")));
+      }
+    }
+  }
+
+  std::string conversation_summary = memory::ShortTermMemoryBuffer::instance().session_summary(short_session_key);
+
   // Scoped SQLite FTS5 + sqlite-vec hybrid recall + short-term sliding turn window; skip heavy disk RAG on fast voice chat
   const auto short_history = memory::ShortTermMemoryBuffer::instance().recent_turns(
       short_session_key,
@@ -3809,7 +4027,8 @@ void execute_infer_task(
         avatar_unrestricted,
         task_locked_in,
         banter_suppressed,
-        agentic_tools_enabled);
+        agentic_tools_enabled,
+        conversation_summary);
   };
   const std::string system_prompt = render_sys_prompt(enriched_req);
   soul->clear_barge_in();
@@ -4049,6 +4268,41 @@ void execute_infer_task(
       emit_ndjson(uds::encode_token_delta("\\n[exit " + std::to_string(code) + "]\\n"));
     }
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId + " (proot-shell exit=" + std::to_string(code) + ")"));
+    return;
+  }
+
+  // Manual /compact Fast-Path (0 cloud tokens burned; flushes aged turns into Hippocampus + Long-Term SQLite)
+  if (is_manual_compact) {
+    std::string focus_hint = req.prompt;
+    while (!focus_hint.empty() && std::isspace(static_cast<unsigned char>(focus_hint.front()))) focus_hint.erase(focus_hint.begin());
+    if (focus_hint.size() >= 8) focus_hint.erase(0, 8);
+    while (!focus_hint.empty() && std::isspace(static_cast<unsigned char>(focus_hint.front()))) focus_hint.erase(focus_hint.begin());
+
+    const size_t before_turns = memory::ShortTermMemoryBuffer::instance().session_turn_count(short_session_key);
+    const size_t keep_recent = before_turns > 4 ? 4 : (before_turns > 2 ? 2 : 0);
+    bool used_local_llm = false;
+    size_t lt_promoted = 0;
+    const std::string digest = run_session_compaction(keep_recent, 24, focus_hint, used_local_llm, lt_promoted);
+    const size_t after_turns = memory::ShortTermMemoryBuffer::instance().session_turn_count(short_session_key);
+
+    if (digest.empty()) {
+      coalescer.push("[Memory Compactor] Session already compact (" + std::to_string(after_turns) + " active turns in RAM).\\n");
+    } else {
+      emit_ndjson(uds::encode_task_event(
+          "TASK_HEARTBEAT",
+          "Manual /compact persisted Hippocampus (zstd) + " + std::to_string(lt_promoted) + " Long-Term fact(s) ($0 cloud cost)"));
+      coalescer.push(
+          std::string("[Memory Compactor · ") + (used_local_llm ? "Local Offline GGUF" : "Offline Extractive") +
+          " · $0 Cloud Tokens]\\n" +
+          "Archived " + std::to_string(before_turns > after_turns ? before_turns - after_turns : 0) +
+          " turn(s) -> Hippocampus (zstd + FTS) + " + std::to_string(lt_promoted) +
+          " Long-Term SQLite fact(s). Retained " + std::to_string(after_turns) + " recent turn(s).\\n\\n" +
+          "[Conversation Summary So Far]\\n" + digest + "\\n");
+    }
+    soul->save_rapport_lmdb(req.activeBotName);
+    coalescer.flush();
+    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\\n- Compacted session " + short_session_key));
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId + " (compact)"));
     return;
   }
 
@@ -4414,11 +4668,13 @@ void execute_infer_task(
       const int max_tokens = voice_avatar_mode ? 96 : 384;
       const size_t safe_prompt_budget =
           ctx_params.n_ctx > static_cast<uint32_t>(max_tokens + 48) ? static_cast<size_t>(ctx_params.n_ctx - max_tokens - 48) : 512;
+      const size_t threshold_70pct = (safe_prompt_budget * 70) / 100;
 
-      // Prompt / KV Context Overflow Compaction Guard
+      // Prompt / KV Context Overflow Compaction Guard (>70% n_ctx folds dropped turns into persistent digest)
       uds::InferRequest budgeted_req = enriched_req;
       budgeted_req.scratchpad = active_scratchpad;
       std::vector<memory::ShortTermTurn> compacted_history = turn_history;
+      std::vector<memory::ShortTermTurn> dropped_turns;
       std::string budgeted_user_prompt = turn_prompt;
       std::string active_sys_prompt = render_sys_prompt(budgeted_req);
       std::string formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
@@ -4434,11 +4690,28 @@ void execute_infer_task(
       std::vector<llama_token> prompt_tokens;
       tokenize_prompt(formatted_prompt, prompt_tokens);
       bool compacted = false;
-      while (prompt_tokens.size() > safe_prompt_budget && compacted_history.size() > 1) {
+      while ((prompt_tokens.size() > safe_prompt_budget && compacted_history.size() > 1) ||
+             (prompt_tokens.size() > threshold_70pct && compacted_history.size() > 6)) {
+        dropped_turns.push_back(std::move(compacted_history.front()));
         compacted_history.erase(compacted_history.begin());
         formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
         tokenize_prompt(formatted_prompt, prompt_tokens);
         compacted = true;
+      }
+      if (!dropped_turns.empty()) {
+        const std::string folded_digest = extract_compact_digest(conversation_summary, dropped_turns, "");
+        if (!folded_digest.empty()) {
+          conversation_summary = folded_digest;
+          memory::ShortTermMemoryBuffer::instance().apply_compacted_summary(short_session_key, folded_digest);
+          active_sys_prompt = render_sys_prompt(budgeted_req);
+          formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+          tokenize_prompt(formatted_prompt, prompt_tokens);
+          std::thread([short_session_key, folded_digest, dropped_turns, mem_db_path, bot = req.activeBotName, ws = req.workspaceRoot]() {
+            memory::MemoryRouter async_router;
+            (void)async_router.persist_compaction_digest(short_session_key, folded_digest, dropped_turns, mem_db_path, bot, ws);
+            memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
+          }).detach();
+        }
       }
       while (prompt_tokens.size() > safe_prompt_budget && budgeted_req.ragSnippets.size() > 1) {
         budgeted_req.ragSnippets.pop_back();
@@ -4974,6 +5247,7 @@ void execute_infer_task(
     if (!model_reply.empty()) {
       memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "user", req.prompt);
       memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "assistant", model_reply);
+      memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
     }
   }
 
@@ -5032,6 +5306,7 @@ void execute_infer_task(
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -5182,7 +5457,12 @@ class SqliteWalPool {
         "chunk_idx INTEGER NOT NULL, "
         "symbol_name TEXT NOT NULL DEFAULT '', "
         "block_text TEXT NOT NULL, "
-        "PRIMARY KEY(workspace_root, rel_path, chunk_idx));",
+        "PRIMARY KEY(workspace_root, rel_path, chunk_idx));"
+        "CREATE TABLE IF NOT EXISTS short_term_sessions ("
+        "session_key TEXT PRIMARY KEY, "
+        "summary TEXT NOT NULL DEFAULT '', "
+        "turns_json TEXT NOT NULL DEFAULT '[]', "
+        "updated_at INTEGER NOT NULL DEFAULT 0);",
         nullptr,
         nullptr,
         nullptr);
@@ -5228,8 +5508,14 @@ class SqliteWalPool {
 }  // namespace
 
 struct ShortTermMemoryBuffer::Impl {
+  struct SessionData {
+    std::string rollingSummary;
+    std::deque<ShortTermTurn> turns;
+    int64_t lastTouchedMs = 0;
+    bool loadedFromDisk = false;
+  };
   std::mutex mu;
-  std::unordered_map<std::string, std::deque<ShortTermTurn>> sessions;
+  std::unordered_map<std::string, SessionData> sessions;
 };
 
 ShortTermMemoryBuffer::Impl& ShortTermMemoryBuffer::state() {
@@ -5249,9 +5535,10 @@ void ShortTermMemoryBuffer::push_turn(const std::string& session_key, const std:
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
   std::lock_guard<std::mutex> lock(state().mu);
-  auto& dq = state().sessions[key];
-  dq.push_back(ShortTermTurn{role, content, now_ms});
-  while (dq.size() > 16) dq.pop_front();
+  auto& sess = state().sessions[key];
+  sess.turns.push_back(ShortTermTurn{role, content, now_ms});
+  sess.lastTouchedMs = now_ms;
+  while (sess.turns.size() > 24) sess.turns.pop_front();
 }
 
 std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
@@ -5261,11 +5548,11 @@ std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
   const std::string key = session_key.empty() ? std::string("default") : session_key;
   std::lock_guard<std::mutex> lock(state().mu);
   auto it = state().sessions.find(key);
-  if (it == state().sessions.end() || it->second.empty()) return {};
+  if (it == state().sessions.end() || it->second.turns.empty()) return {};
 
   std::vector<ShortTermTurn> selected;
   size_t total_chars = 0;
-  const auto& dq = it->second;
+  const auto& dq = it->second.turns;
   for (auto rit = dq.rbegin(); rit != dq.rend() && selected.size() < max_turns; ++rit) {
     const size_t sz = rit->content.size();
     if (!selected.empty() && total_chars + sz > max_chars) break;
@@ -5274,6 +5561,222 @@ std::vector<ShortTermTurn> ShortTermMemoryBuffer::recent_turns(
   }
   std::reverse(selected.begin(), selected.end());
   return selected;
+}
+
+std::string ShortTermMemoryBuffer::session_summary(const std::string& session_key) const {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto it = state().sessions.find(key);
+  return it == state().sessions.end() ? std::string{} : it->second.rollingSummary;
+}
+
+size_t ShortTermMemoryBuffer::session_chars(const std::string& session_key) const {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto it = state().sessions.find(key);
+  if (it == state().sessions.end()) return 0;
+  size_t total = it->second.rollingSummary.size();
+  for (const auto& t : it->second.turns) total += t.content.size();
+  return total;
+}
+
+size_t ShortTermMemoryBuffer::session_turn_count(const std::string& session_key) const {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto it = state().sessions.find(key);
+  return it == state().sessions.end() ? 0 : it->second.turns.size();
+}
+
+std::vector<ShortTermTurn> ShortTermMemoryBuffer::pop_oldest_for_compaction(
+    const std::string& session_key,
+    size_t keep_recent_turns,
+    size_t max_pop_turns) {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto it = state().sessions.find(key);
+  if (it == state().sessions.end() || it->second.turns.empty()) return {};
+
+  auto& dq = it->second.turns;
+  if (dq.size() <= keep_recent_turns) return {};
+  const size_t excess = dq.size() - keep_recent_turns;
+  const size_t pop_n = std::min(excess, max_pop_turns);
+  std::vector<ShortTermTurn> popped;
+  popped.reserve(pop_n);
+  for (size_t i = 0; i < pop_n; ++i) {
+    popped.push_back(std::move(dq.front()));
+    dq.pop_front();
+  }
+  return popped;
+}
+
+void ShortTermMemoryBuffer::apply_compacted_summary(const std::string& session_key, const std::string& digest) {
+  if (digest.empty()) return;
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto& sess = state().sessions[key];
+  sess.rollingSummary = digest.size() > 820 ? (digest.substr(0, 817) + "...") : digest;
+  sess.lastTouchedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+}
+
+void ShortTermMemoryBuffer::save_session_to_sqlite(const std::string& session_key, const std::string& sqlite_path) const {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  std::string summary_copy;
+  std::vector<ShortTermTurn> turns_copy;
+  int64_t touched_ms = 0;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    auto it = state().sessions.find(key);
+    if (it == state().sessions.end()) return;
+    summary_copy = it->second.rollingSummary;
+    turns_copy.assign(it->second.turns.begin(), it->second.turns.end());
+    touched_ms = it->second.lastTouchedMs;
+  }
+
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto& t : turns_copy) {
+    arr.push_back({{"role", t.role}, {"content", t.content}, {"ts", t.timestampMs}});
+  }
+  const std::string turns_json = arr.dump();
+  const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
+  std::unique_lock<std::mutex> db_lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved_db, db_lock);
+  if (!db) return;
+
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "INSERT OR REPLACE INTO short_term_sessions (session_key, summary, turns_json, updated_at) "
+          "VALUES (?, ?, ?, ?);",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, summary_copy.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, turns_json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, touched_ms);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+}
+
+void ShortTermMemoryBuffer::save_all_to_sqlite(const std::string& sqlite_path) const {
+  std::vector<std::string> keys;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    keys.reserve(state().sessions.size());
+    for (const auto& [k, _] : state().sessions) keys.push_back(k);
+  }
+  for (const auto& k : keys) {
+    save_session_to_sqlite(k, sqlite_path);
+  }
+}
+
+void ShortTermMemoryBuffer::load_session_from_sqlite(const std::string& session_key, const std::string& sqlite_path) {
+  const std::string key = session_key.empty() ? std::string("default") : session_key;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    auto it = state().sessions.find(key);
+    if (it != state().sessions.end() && it->second.loadedFromDisk) return;
+  }
+
+  const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
+  if (!std::filesystem::exists(resolved_db)) return;
+  std::unique_lock<std::mutex> db_lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved_db, db_lock);
+  if (!db) return;
+
+  std::string summary;
+  std::deque<ShortTermTurn> loaded_turns;
+  int64_t updated_at = 0;
+  bool found = false;
+
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT summary, turns_json, updated_at FROM short_term_sessions WHERE session_key = ?;",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(stmt, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+      found = true;
+      const char* sum_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      const char* json_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      updated_at = sqlite3_column_int64(stmt, 2);
+      if (sum_c) summary = sum_c;
+      if (json_c) {
+        auto arr = nlohmann::json::parse(json_c, nullptr, false);
+        if (arr.is_array()) {
+          for (const auto& item : arr) {
+            ShortTermTurn t;
+            t.role = item.value("role", "user");
+            t.content = item.value("content", "");
+            t.timestampMs = item.value("ts", int64_t{0});
+            if (!t.content.empty()) loaded_turns.push_back(std::move(t));
+          }
+        }
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+
+  std::lock_guard<std::mutex> lock(state().mu);
+  auto& sess = state().sessions[key];
+  sess.loadedFromDisk = true;
+  if (found && sess.turns.empty() && sess.rollingSummary.empty()) {
+    sess.rollingSummary = std::move(summary);
+    sess.turns = std::move(loaded_turns);
+    sess.lastTouchedMs = updated_at;
+  }
+}
+
+void ShortTermMemoryBuffer::warmup_all_from_sqlite(const std::string& sqlite_path) {
+  const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
+  if (!std::filesystem::exists(resolved_db)) return;
+  std::unique_lock<std::mutex> db_lock;
+  sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved_db, db_lock);
+  if (!db) return;
+
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db,
+          "SELECT session_key, summary, turns_json, updated_at FROM short_term_sessions ORDER BY updated_at DESC LIMIT 12;",
+          -1,
+          &stmt,
+          nullptr) == SQLITE_OK) {
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const char* key_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      const char* sum_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      const char* json_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+      const int64_t updated_at = sqlite3_column_int64(stmt, 3);
+      if (!key_c) continue;
+
+      std::deque<ShortTermTurn> loaded_turns;
+      if (json_c) {
+        auto arr = nlohmann::json::parse(json_c, nullptr, false);
+        if (arr.is_array()) {
+          for (const auto& item : arr) {
+            ShortTermTurn t;
+            t.role = item.value("role", "user");
+            t.content = item.value("content", "");
+            t.timestampMs = item.value("ts", int64_t{0});
+            if (!t.content.empty()) loaded_turns.push_back(std::move(t));
+          }
+        }
+      }
+      std::lock_guard<std::mutex> lock(state().mu);
+      auto& sess = state().sessions[key_c];
+      sess.loadedFromDisk = true;
+      if (sess.turns.empty() && sess.rollingSummary.empty()) {
+        if (sum_c) sess.rollingSummary = sum_c;
+        sess.turns = std::move(loaded_turns);
+        sess.lastTouchedMs = updated_at;
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
 }
 
 void ShortTermMemoryBuffer::clear_session(const std::string& session_key) {
@@ -5285,17 +5788,23 @@ size_t ShortTermMemoryBuffer::prune_idle_sessions(int64_t max_idle_ms) {
   const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
+  std::vector<std::string> stale_keys;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    for (const auto& [k, sess] : state().sessions) {
+      const int64_t last_ts = !sess.turns.empty() ? sess.turns.back().timestampMs : sess.lastTouchedMs;
+      if (sess.turns.empty() || (now_ms - last_ts > max_idle_ms)) {
+        stale_keys.push_back(k);
+      }
+    }
+  }
+  for (const auto& k : stale_keys) {
+    save_session_to_sqlite(k);
+  }
   std::lock_guard<std::mutex> lock(state().mu);
   size_t erased = 0;
-  for (auto it = state().sessions.begin(); it != state().sessions.end();) {
-    const auto& dq = it->second;
-    const bool stale = dq.empty() || (now_ms - dq.back().timestampMs > max_idle_ms);
-    if (stale) {
-      it = state().sessions.erase(it);
-      ++erased;
-    } else {
-      ++it;
-    }
+  for (const auto& k : stale_keys) {
+    erased += state().sessions.erase(k);
   }
   return erased;
 }
@@ -5600,10 +6109,11 @@ void MemoryRouter::persist_route(
   const std::string effective_bot = is_global_fact ? "global" : (bot_name.empty() ? route.botName : bot_name);
   const std::string effective_ws = is_global_fact ? "" : (workspace_id.empty() ? route.workspaceId : workspace_id);
 
-  // Store compact 1-line summary in FTS/fact column for Hippocampus while retaining full raw text inside zstd_blob
+  // Store compact summary in FTS/fact column for Hippocampus while retaining full raw text inside zstd_blob
   std::string indexed_fact = route.extractedFact;
-  if (route.tier == MemoryTier::HippocampusZstd && indexed_fact.size() > 220) {
-    indexed_fact = indexed_fact.substr(0, 217) + "...";
+  const size_t max_hippo_chars = (route.category == "Session Compaction") ? 720 : 220;
+  if (route.tier == MemoryTier::HippocampusZstd && indexed_fact.size() > max_hippo_chars) {
+    indexed_fact = indexed_fact.substr(0, max_hippo_chars - 3) + "...";
   }
 
   const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
@@ -5727,6 +6237,140 @@ void MemoryRouter::persist_route(
       sqlite3_finalize(upd);
     }
   }
+}
+
+std::vector<std::string> MemoryRouter::extract_durable_facts_from_turns(
+    const std::vector<ShortTermTurn>& turns,
+    const std::string& digest) const {
+  static const RE2 kDecisionCue(
+      "(?i)\\b(decided|we will use|switched to|using |architecture|endpoint|socket|fixed |root cause|constraint|always |never )\\b");
+  std::vector<std::string> out;
+  auto push_unique = [&](std::string candidate) {
+    while (!candidate.empty() && std::isspace(static_cast<unsigned char>(candidate.front()))) candidate.erase(candidate.begin());
+    while (!candidate.empty() && std::isspace(static_cast<unsigned char>(candidate.back()))) candidate.pop_back();
+    if (candidate.size() < 12) return;
+    if (candidate.size() > 220) candidate = candidate.substr(0, 217) + "...";
+    const std::string norm = normalize_ascii_lower(candidate);
+    for (const auto& existing : out) {
+      if (normalize_ascii_lower(existing) == norm) return;
+    }
+    if (out.size() < 6) out.push_back(std::move(candidate));
+  };
+
+  for (const auto& t : turns) {
+    if (t.role == "user") {
+      auto routed = route_user_utterance(t.content);
+      if (routed.tier == MemoryTier::LongTermSqlite) {
+        push_unique(routed.extractedFact);
+        continue;
+      }
+    }
+    std::istringstream iss(t.content);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (RE2::PartialMatch(line, kDecisionCue)) {
+        push_unique(line);
+      }
+    }
+  }
+
+  std::istringstream diss(digest);
+  std::string dline;
+  while (std::getline(diss, dline)) {
+    if (RE2::PartialMatch(dline, kDecisionCue)) {
+      push_unique(dline);
+    }
+  }
+  return out;
+}
+
+size_t MemoryRouter::persist_compaction_digest(
+    const std::string& session_key,
+    const std::string& digest,
+    const std::vector<ShortTermTurn>& archived_turns,
+    const std::string& sqlite_path,
+    const std::string& bot_name,
+    const std::string& workspace_id) const {
+  if (digest.empty()) return 0;
+
+  std::time_t now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm local_tm{};
+  ::localtime_r(&now_t, &local_tm);
+  char date_buf[32]{};
+  std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d %H:%M", &local_tm);
+
+  std::string raw_transcript = std::string("[Session ") + session_key + " @ " + date_buf + "]\\nDigest: " + digest + "\\n";
+  for (const auto& t : archived_turns) {
+    raw_transcript += (t.role == "assistant" ? "Assistant: " : "User: ") + t.content.substr(0, 400) + "\\n";
+  }
+
+  std::string hippo_fact = std::string("[") + date_buf + "] " + digest;
+  if (hippo_fact.size() > 720) hippo_fact = hippo_fact.substr(0, 717) + "...";
+
+  const std::string resolved_db = sqlite_path.empty() ? core::get_memory_db_path() : sqlite_path;
+  const std::string effective_bot = bot_name.empty() ? "global" : bot_name;
+  {
+    std::unique_lock<std::mutex> lock;
+    sqlite3* db = SqliteWalPool::instance().acquire_locked(resolved_db, lock);
+    if (db) {
+      HippocampusCompressor comp;
+      const auto blob = comp.compress_episode(raw_transcript);
+      const Eigen::VectorXf vec = compute_384d_embedding(hippo_fact);
+      int64_t inserted_id = 0;
+      sqlite3_stmt* stmt = nullptr;
+      if (sqlite3_prepare_v2(
+              db,
+              "INSERT INTO memories (tier, category, slot_key, salience, fact, zstd_blob, embedding_blob, bot_name, workspace_id) "
+              "VALUES ('Hippocampus (zstd)', 'Session Compaction', ?, 0.78, ?, ?, ?, ?, ?);",
+              -1,
+              &stmt,
+              nullptr) == SQLITE_OK) {
+        const std::string slot = "session_digest:" + session_key;
+        sqlite3_bind_text(stmt, 1, slot.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, hippo_fact.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(stmt, 3, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(stmt, 4, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, effective_bot.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 6, workspace_id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_DONE) {
+          inserted_id = sqlite3_last_insert_rowid(db);
+        }
+        sqlite3_finalize(stmt);
+      }
+#if defined(LILITH_HAS_SQLITE_VEC_HEADER)
+      if (inserted_id > 0) {
+        sqlite3_stmt* vec_ins = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "INSERT OR REPLACE INTO memories_vec(memory_id, embedding) VALUES (?, ?);",
+                -1,
+                &vec_ins,
+                nullptr) == SQLITE_OK) {
+          sqlite3_bind_int64(vec_ins, 1, inserted_id);
+          sqlite3_bind_blob(vec_ins, 2, vec.data(), kEmbedDims * static_cast<int>(sizeof(float)), SQLITE_TRANSIENT);
+          sqlite3_step(vec_ins);
+          sqlite3_finalize(vec_ins);
+        }
+      }
+#endif
+    }
+  }
+
+  const auto facts = extract_durable_facts_from_turns(archived_turns, digest);
+  for (const auto& f : facts) {
+    MemoryRouteResult lt{
+        MemoryTier::LongTermSqlite,
+        "Long-Term (SQLite + RAG)",
+        "Compacted Decision/Fact",
+        SpokenAckPolicy::SilentCapture,
+        infer_slot_key(f),
+        false,
+        0.90f,
+        f,
+        ""};
+    persist_route(lt, resolved_db, effective_bot, workspace_id);
+  }
+  return facts.size();
 }
 
 std::vector<std::string> MemoryRouter::recall_relevant(

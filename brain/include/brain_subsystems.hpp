@@ -72,6 +72,18 @@ class ShortTermMemoryBuffer {
       const std::string& session_key,
       size_t max_turns = 8,
       size_t max_chars = 3600) const;
+  std::string session_summary(const std::string& session_key) const;
+  size_t session_chars(const std::string& session_key) const;
+  size_t session_turn_count(const std::string& session_key) const;
+  std::vector<ShortTermTurn> pop_oldest_for_compaction(
+      const std::string& session_key,
+      size_t keep_recent_turns,
+      size_t max_pop_turns = 8);
+  void apply_compacted_summary(const std::string& session_key, const std::string& digest);
+  void save_session_to_sqlite(const std::string& session_key, const std::string& sqlite_path = "") const;
+  void save_all_to_sqlite(const std::string& sqlite_path = "") const;
+  void load_session_from_sqlite(const std::string& session_key, const std::string& sqlite_path = "");
+  void warmup_all_from_sqlite(const std::string& sqlite_path = "");
   void clear_session(const std::string& session_key);
   size_t prune_idle_sessions(int64_t max_idle_ms = 7200000);
 
@@ -109,6 +121,16 @@ class MemoryRouter {
       const std::string& prompt,
       const std::string& sqlite_path = "",
       size_t limit = 4,
+      const std::string& bot_name = "global",
+      const std::string& workspace_id = "") const;
+  std::vector<std::string> extract_durable_facts_from_turns(
+      const std::vector<ShortTermTurn>& turns,
+      const std::string& digest) const;
+  size_t persist_compaction_digest(
+      const std::string& session_key,
+      const std::string& digest,
+      const std::vector<ShortTermTurn>& archived_turns,
+      const std::string& sqlite_path = "",
       const std::string& bot_name = "global",
       const std::string& workspace_id = "") const;
 };

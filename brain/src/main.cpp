@@ -52,6 +52,8 @@ int main(int argc, char** argv) {
 
   server.run_accept_loop();
   server.request_stop();
-  spdlog::info("Clean shutdown complete (exit 0)");
+  lilith::memory::ShortTermMemoryBuffer::instance().save_all_to_sqlite(lilith::core::get_memory_db_path());
+  lilith::memory::checkpoint_sqlite_wal(lilith::core::get_memory_db_path());
+  spdlog::info("Clean shutdown complete (saved short-term sessions & WAL checkpoint, exit 0)");
   return 0;
 }
