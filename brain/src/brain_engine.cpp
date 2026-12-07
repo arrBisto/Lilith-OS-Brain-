@@ -48,6 +48,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -153,27 +154,52 @@ std::string resolve_staged_asset_path(const std::string& data_rel, const std::st
 
 std::string resolve_android_ca_bundle(bool& out_is_dir) {
   namespace fs = std::filesystem;
-  out_is_dir = false;
-  const std::string staged_ca = resolve_staged_asset_path("ssl/cacert.pem", "/opt/lilith/wizard_sdk/cacert.pem");
-  if (!staged_ca.empty()) return staged_ca;
-  static constexpr const char* kCaFiles[] = {
-      "/data/local/tmp/cacert.pem",
-      "/etc/ssl/certs/ca-certificates.crt",
-  };
-  for (const char* p : kCaFiles) {
-    if (fs::exists(p)) return p;
-  }
-  static constexpr const char* kCaDirs[] = {
-      "/apex/com.android.conscrypt/cacerts",
-      "/system/etc/security/cacerts",
-  };
-  for (const char* d : kCaDirs) {
-    if (fs::exists(d)) {
-      out_is_dir = true;
-      return d;
+  static std::mutex ca_mu;
+  static std::string cached_ca;
+  static bool cached_is_dir = false;
+  {
+    std::lock_guard<std::mutex> lock(ca_mu);
+    if (!cached_ca.empty()) {
+      out_is_dir = cached_is_dir;
+      return cached_ca;
     }
   }
-  return {};
+
+  bool found_dir = false;
+  std::string resolved = resolve_staged_asset_path("ssl/cacert.pem", "/opt/lilith/wizard_sdk/cacert.pem");
+  if (resolved.empty()) {
+    static constexpr const char* kCaFiles[] = {
+        "/data/local/tmp/cacert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    };
+    for (const char* p : kCaFiles) {
+      if (fs::exists(p)) {
+        resolved = p;
+        break;
+      }
+    }
+  }
+  if (resolved.empty()) {
+    static constexpr const char* kCaDirs[] = {
+        "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+    };
+    for (const char* d : kCaDirs) {
+      if (fs::exists(d)) {
+        resolved = d;
+        found_dir = true;
+        break;
+      }
+    }
+  }
+
+  if (!resolved.empty()) {
+    std::lock_guard<std::mutex> lock(ca_mu);
+    cached_ca = resolved;
+    cached_is_dir = found_dir;
+  }
+  out_is_dir = found_dir;
+  return resolved;
 }
 
 cpr::SslOptions build_android_ssl_options() {
@@ -341,6 +367,11 @@ class ResidentRuntime {
   }
 
   ~ResidentRuntime() {
+    {
+      std::lock_guard<std::mutex> tlock(tts_mu_);
+      kokoro_tts_.reset();
+      loaded_kokoro_dir_.clear();
+    }
     std::lock_guard<std::mutex> lock(llama_mu_);
     if (draft_ctx_) {
       llama_free(draft_ctx_);
@@ -386,11 +417,38 @@ class ResidentRuntime {
     return hit;
   }
 
+  audio::KokoroTtsStreamer* acquire_kokoro(
+      const std::string& kokoro_dir,
+      std::unique_lock<std::mutex>& out_lock) {
+    out_lock = std::unique_lock<std::mutex>(tts_mu_);
+    if (kokoro_dir.empty() || !std::filesystem::exists(kokoro_dir + "/model.onnx")) {
+      return nullptr;
+    }
+    if (!kokoro_tts_ || loaded_kokoro_dir_ != kokoro_dir || !kokoro_tts_->is_ready()) {
+      auto next_tts = std::make_unique<audio::KokoroTtsStreamer>();
+      if (next_tts->init(kokoro_dir)) {
+        kokoro_tts_ = std::move(next_tts);
+        loaded_kokoro_dir_ = kokoro_dir;
+      } else {
+        kokoro_tts_.reset();
+        loaded_kokoro_dir_.clear();
+      }
+    }
+    return kokoro_tts_.get();
+  }
+
   void warm_voice_path(const std::string& bot_name, const std::string& model_id, bool thermal_throttled) {
     (void)get_or_load_soul(bot_name);
     {
       std::lock_guard<std::mutex> lock(mu_);
       warm_model_id_ = model_id;
+    }
+    const std::string kokoro_dir = resolve_staged_asset_path("tts/kokoro-en-v0_19", "/opt/lilith/models/kokoro-en-v0_19");
+    if (!kokoro_dir.empty()) {
+      std::thread([this, kokoro_dir]() {
+        std::unique_lock<std::mutex> tlock;
+        (void)acquire_kokoro(kokoro_dir, tlock);
+      }).detach();
     }
     if (!model_id.empty() && classify_online_provider(model_id) == OnlineProvider::None) {
       std::thread([this, model_id, thermal_throttled]() {
@@ -517,9 +575,19 @@ class ResidentRuntime {
       std::string& out_mmproj_path,
       std::unique_lock<std::mutex>& out_lock) {
     out_lock = std::unique_lock<std::mutex>(llama_mu_);
-    out_mmproj_path = resolve_mmproj_path(model_id);
+    if (llama_model_ && llama_ctx_ && loaded_model_id_ == model_id && !loaded_model_path_.empty()) {
+      out_model = llama_model_;
+      out_ctx = llama_ctx_;
+      out_mmproj_path = loaded_mmproj_path_;
+      return true;
+    }
+
     const std::string path = resolve_gguf_path(model_id);
-    if (path.empty()) return false;
+    if (path.empty()) {
+      out_mmproj_path = resolve_mmproj_path(model_id);
+      return false;
+    }
+    out_mmproj_path = resolve_mmproj_path(model_id);
 
     if (!llama_model_ || !llama_ctx_ || loaded_model_path_ != path) {
       if (llama_ctx_) {
@@ -539,12 +607,13 @@ class ResidentRuntime {
         return false;
       }
       loaded_model_path_ = path;
-      loaded_mmproj_path_ = out_mmproj_path;
       last_prompt_tokens_.clear();
       spdlog::info("Resident llama.cpp weights mmap'd: {} (mmproj={})",
-                   loaded_model_path_, loaded_mmproj_path_.empty() ? "none" : loaded_mmproj_path_);
+                   loaded_model_path_, out_mmproj_path.empty() ? "none" : out_mmproj_path);
     }
 
+    loaded_model_id_ = model_id;
+    loaded_mmproj_path_ = out_mmproj_path;
     out_model = llama_model_;
     out_ctx = llama_ctx_;
     return true;
@@ -692,8 +761,13 @@ class ResidentRuntime {
   const std::vector<llama_token>& cached_draft_tokens() const { return last_draft_tokens_; }
   void set_cached_draft_tokens(std::vector<llama_token> toks) { last_draft_tokens_ = std::move(toks); }
 
-  // Unload LLM + draft weights before allocating ~1.5 GB Stable Diffusion or Blender on Android LMK targets
+  // Unload LLM + draft weights + TTS runtime before allocating ~1.5 GB Stable Diffusion or Blender on Android LMK targets
   void unload_llm_for_heavy_task() {
+    {
+      std::lock_guard<std::mutex> tlock(tts_mu_);
+      kokoro_tts_.reset();
+      loaded_kokoro_dir_.clear();
+    }
     std::lock_guard<std::mutex> lock(llama_mu_);
     if (draft_ctx_) {
       llama_free(draft_ctx_);
@@ -713,6 +787,7 @@ class ResidentRuntime {
       llama_model_free(llama_model_);
       llama_model_ = nullptr;
     }
+    loaded_model_id_.clear();
     loaded_model_path_.clear();
     loaded_mmproj_path_.clear();
     last_prompt_tokens_.clear();
@@ -792,11 +867,16 @@ class ResidentRuntime {
   std::mutex lua_mu_;
   std::unique_ptr<plugins::CordisLuaVm> lua_vm_;
 
+  std::mutex tts_mu_;
+  std::unique_ptr<audio::KokoroTtsStreamer> kokoro_tts_;
+  std::string loaded_kokoro_dir_;
+
   std::mutex llama_mu_;
   llama_model* llama_model_ = nullptr;
   llama_context* llama_ctx_ = nullptr;
   llama_model* draft_model_ = nullptr;
   llama_context* draft_ctx_ = nullptr;
+  std::string loaded_model_id_;
   std::string loaded_model_path_;
   std::string loaded_draft_path_;
   std::string loaded_mmproj_path_;
@@ -907,7 +987,9 @@ void hydrate_blender_skills_lazy(uds::InferRequest& req, const NdjsonEmitter& em
   if (slugs.empty()) return;
 
   namespace fs = std::filesystem;
-  const std::string skills_root = "/opt/lilith/skills/blender-skills/skills";
+  const std::string skills_root =
+      resolve_staged_asset_path("skills/blender-skills/skills", "/opt/lilith/skills/blender-skills/skills");
+  if (skills_root.empty()) return;
   bool loaded_any = false;
   for (const auto& slug : slugs) {
     const fs::path md_path = fs::path(skills_root) / slug / "SKILL.md";
@@ -996,7 +1078,7 @@ void wake_warmup_after_sleep() {
   // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
   const std::string grimoire_path = resolve_staged_asset_path("grimoire/grimoire.bin", "/opt/lilith/grimoire/grimoire.bin");
   if (!grimoire_path.empty()) {
-    maths::MathsEngine::instance().load_grimoire(grimoire_path);
+    maths::MathsEngine::instance().load_grimoire(grimoire_path.c_str());
   }
   (void)ResidentRuntime::instance().get_or_load_soul("Lilith");
 }
@@ -1145,11 +1227,7 @@ class VoiceClauseStreamer {
 
  private:
   void run_worker() {
-    audio::KokoroTtsStreamer kokoro;
     const std::string kokoro_dir = resolve_staged_asset_path("tts/kokoro-en-v0_19", "/opt/lilith/models/kokoro-en-v0_19");
-    if (!kokoro_dir.empty() && std::filesystem::exists(kokoro_dir + "/model.onnx")) {
-      (void)kokoro.init(kokoro_dir);
-    }
     const std::string tts_dir = get_app_data_root() + "/tts_cache";
     std::string safe_id;
     for (unsigned char c : request_id_) {
@@ -1175,8 +1253,15 @@ class VoiceClauseStreamer {
 
         std::string wav_path;
         int sample_rate = 24000;
-        if (kokoro.is_ready()) {
-          auto pcm = kokoro.synthesize_clause_with_prosody(chunk, 0, &sample_rate);
+        if (!kokoro_dir.empty()) {
+          std::vector<float> pcm;
+          {
+            std::unique_lock<std::mutex> tts_lock;
+            audio::KokoroTtsStreamer* kokoro = ResidentRuntime::instance().acquire_kokoro(kokoro_dir, tts_lock);
+            if (kokoro && kokoro->is_ready()) {
+              pcm = kokoro->synthesize_clause_with_prosody(chunk, 0, &sample_rate);
+            }
+          }
           if (!pcm.empty()) {
             const std::string out_wav = tts_dir + "/" + safe_id + "_" + std::to_string(++clause_seq_) + ".wav";
             if (write_pcm16_wav_file(out_wav, pcm, sample_rate)) {
@@ -1221,7 +1306,7 @@ class VoiceClauseStreamer {
   std::thread worker_;
 };
 
-// Persistent TLS keep-alive session pool per provider so online turns reuse open HTTPS sockets
+// Persistent TLS keep-alive session pool per provider so concurrent online turns reuse open HTTPS sockets without head-of-line blocking
 class OnlineSessionPool {
  public:
   static OnlineSessionPool& instance() {
@@ -1235,24 +1320,43 @@ class OnlineSessionPool {
       const cpr::Header& headers,
       const std::string& body_json,
       const std::function<bool(const std::string_view&, intptr_t)>& on_chunk) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto& sess = sessions_[provider_key];
+    std::unique_ptr<cpr::Session> sess;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto& vec = pool_[provider_key];
+      if (!vec.empty()) {
+        sess = std::move(vec.back());
+        vec.pop_back();
+      }
+    }
     if (!sess) sess = std::make_unique<cpr::Session>();
+
+    struct ReturnGuard {
+      OnlineSessionPool* owner;
+      const std::string& key;
+      std::unique_ptr<cpr::Session>& s;
+      ~ReturnGuard() {
+        if (!s) return;
+        s->SetWriteCallback(cpr::WriteCallback{[](const std::string_view&, intptr_t) -> bool { return true; }});
+        std::lock_guard<std::mutex> lock(owner->mu_);
+        auto& vec = owner->pool_[key];
+        if (vec.size() < 4) vec.push_back(std::move(s));
+      }
+    } return_guard{this, provider_key, sess};
+
     sess->SetUrl(cpr::Url{url});
     sess->SetOption(build_android_ssl_options());
     sess->SetHeader(headers);
     sess->SetBody(cpr::Body{body_json});
     sess->SetTimeout(cpr::Timeout{30000});
     sess->SetWriteCallback(cpr::WriteCallback{on_chunk});
-    cpr::Response resp = sess->Post();
-    sess->SetWriteCallback(cpr::WriteCallback{[](const std::string_view&, intptr_t) -> bool { return true; }});
-    return resp;
+    return sess->Post();
   }
 
  private:
   OnlineSessionPool() = default;
   std::mutex mu_;
-  std::unordered_map<std::string, std::unique_ptr<cpr::Session>> sessions_;
+  std::unordered_map<std::string, std::vector<std::unique_ptr<cpr::Session>>> pool_;
 };
 
 // Saves/restores evaluated KV prefix for static bot prompt + inja directives across Relay Swarm switches
@@ -1417,7 +1521,8 @@ llama_sampler* make_tool_json_grammar_sampler(const llama_vocab* vocab, const st
 bool stream_online_llm_sse(
     OnlineProvider provider,
     const uds::InferRequest& req,
-    const std::string& system_prompt,
+    const std::string& static_system_prompt,
+    const std::string& dynamic_context,
     const std::vector<memory::ShortTermTurn>& history,
     const std::string& prompt_override,
     const std::string& api_key,
@@ -1427,9 +1532,15 @@ bool stream_online_llm_sse(
     TokenCoalescer& coalescer,
     VoiceClauseStreamer& clause_tts,
     std::string& out_reply,
-    std::string& out_error) {
+    std::string& out_error,
+    int* out_cached_tokens = nullptr) {
+  if (out_cached_tokens) *out_cached_tokens = 0;
   const std::string clean_model = strip_provider_prefix(req.modelId);
-  const std::string& user_text = prompt_override.empty() ? req.prompt : prompt_override;
+  const std::string& raw_user_text = prompt_override.empty() ? req.prompt : prompt_override;
+  const std::string final_user_text =
+      dynamic_context.empty()
+          ? raw_user_text
+          : ("<turn_context>\n" + dynamic_context + "</turn_context>\n\n" + raw_user_text);
   std::string url;
   cpr::Header headers{{"Content-Type", "application/json"}, {"Accept", "text/event-stream"}};
   nlohmann::json body;
@@ -1455,13 +1566,13 @@ bool stream_online_llm_sse(
       contents.push_back({{"role", turn.role == "assistant" ? "model" : "user"}, {"parts", {{{"text", turn.content}}}}});
     }
     nlohmann::json user_parts = nlohmann::json::array();
-    user_parts.push_back({{"text", user_text}});
+    user_parts.push_back({{"text", final_user_text}});
     for (const auto& img : images) {
       user_parts.push_back({{"inlineData", {{"mimeType", img.mime}, {"data", img.b64}}}});
     }
     contents.push_back({{"role", "user"}, {"parts", std::move(user_parts)}});
     body = {
-        {"systemInstruction", {{"parts", {{{"text", system_prompt}}}}}},
+        {"systemInstruction", {{"parts", {{{"text", static_system_prompt}}}}}},
         {"contents", contents},
         {"generationConfig", {{"temperature", voice_avatar_mode ? 0.78 : 0.45}, {"maxOutputTokens", voice_avatar_mode ? 256 : 1536}}},
     };
@@ -1470,24 +1581,40 @@ bool stream_online_llm_sse(
     headers["x-api-key"] = api_key;
     headers["anthropic-version"] = "2023-06-01";
     nlohmann::json msgs = nlohmann::json::array();
-    for (const auto& turn : history) {
-      msgs.push_back({{"role", turn.role == "assistant" ? "assistant" : "user"}, {"content", turn.content}});
+    for (size_t i = 0; i < history.size(); ++i) {
+      const auto& turn = history[i];
+      const std::string role = turn.role == "assistant" ? "assistant" : "user";
+      // Cache multi-turn conversation prefix at the final historical turn
+      if (history.size() >= 2 && i + 1 == history.size()) {
+        msgs.push_back({
+            {"role", role},
+            {"content",
+             nlohmann::json::array({
+                 {{"type", "text"}, {"text", turn.content}, {"cache_control", {{"type", "ephemeral"}}}},
+             })},
+        });
+      } else {
+        msgs.push_back({{"role", role}, {"content", turn.content}});
+      }
     }
     if (images.empty()) {
-      msgs.push_back({{"role", "user"}, {"content", user_text}});
+      msgs.push_back({{"role", "user"}, {"content", final_user_text}});
     } else {
       nlohmann::json parts = nlohmann::json::array();
       for (const auto& img : images) {
         parts.push_back({{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", img.mime}, {"data", img.b64}}}});
       }
-      parts.push_back({{"type", "text"}, {"text", user_text}});
+      parts.push_back({{"type", "text"}, {"text", final_user_text}});
       msgs.push_back({{"role", "user"}, {"content", std::move(parts)}});
     }
+    nlohmann::json sys_blocks = nlohmann::json::array({
+        {{"type", "text"}, {"text", static_system_prompt}, {"cache_control", {{"type", "ephemeral"}}}},
+    });
     body = {
         {"model", clean_model},
         {"max_tokens", voice_avatar_mode ? 256 : 1536},
         {"stream", true},
-        {"system", system_prompt},
+        {"system", std::move(sys_blocks)},
         {"messages", msgs},
     };
   } else {
@@ -1503,15 +1630,15 @@ bool stream_online_llm_sse(
       url = "https://api.openai.com/v1/chat/completions";
     }
     headers["Authorization"] = "Bearer " + api_key;
-    nlohmann::json msgs = {{{"role", "system"}, {"content", system_prompt}}};
+    nlohmann::json msgs = {{{"role", "system"}, {"content", static_system_prompt}}};
     for (const auto& turn : history) {
       msgs.push_back({{"role", turn.role == "assistant" ? "assistant" : "user"}, {"content", turn.content}});
     }
     if (images.empty()) {
-      msgs.push_back({{"role", "user"}, {"content", user_text}});
+      msgs.push_back({{"role", "user"}, {"content", final_user_text}});
     } else {
       nlohmann::json parts = nlohmann::json::array();
-      parts.push_back({{"type", "text"}, {"text", user_text}});
+      parts.push_back({{"type", "text"}, {"text", final_user_text}});
       for (const auto& img : images) {
         parts.push_back({{"type", "image_url"}, {"image_url", {{"url", "data:" + img.mime + ";base64," + img.b64}}}});
       }
@@ -1561,9 +1688,22 @@ bool stream_online_llm_sse(
             }
           }
         }
+        if (out_cached_tokens && j.contains("usageMetadata") && j["usageMetadata"].is_object()) {
+          const int c_tok = j["usageMetadata"].value("cachedContentTokenCount", 0);
+          if (c_tok > *out_cached_tokens) *out_cached_tokens = c_tok;
+        }
       } else if (provider == OnlineProvider::Anthropic) {
         if (j.value("type", "") == "content_block_delta" && j.contains("delta") && j["delta"].contains("text")) {
           emit_delta(j["delta"]["text"].get<std::string>());
+        }
+        if (out_cached_tokens) {
+          if (j.contains("message") && j["message"].contains("usage") && j["message"]["usage"].is_object()) {
+            const int c_tok = j["message"]["usage"].value("cache_read_input_tokens", 0);
+            if (c_tok > *out_cached_tokens) *out_cached_tokens = c_tok;
+          } else if (j.contains("usage") && j["usage"].is_object()) {
+            const int c_tok = j["usage"].value("cache_read_input_tokens", 0);
+            if (c_tok > *out_cached_tokens) *out_cached_tokens = c_tok;
+          }
         }
       } else {
         if (j.contains("choices") && !j["choices"].empty() && j["choices"][0].contains("delta")) {
@@ -1571,6 +1711,15 @@ bool stream_online_llm_sse(
           if (delta.contains("content") && delta["content"].is_string()) {
             emit_delta(delta["content"].get<std::string>());
           }
+        }
+        if (out_cached_tokens && j.contains("usage") && j["usage"].is_object()) {
+          const int ds_hit = j["usage"].value("prompt_cache_hit_tokens", 0);
+          int oai_hit = 0;
+          if (j["usage"].contains("prompt_tokens_details") && j["usage"]["prompt_tokens_details"].is_object()) {
+            oai_hit = j["usage"]["prompt_tokens_details"].value("cached_tokens", 0);
+          }
+          const int best = std::max(ds_hit, oai_hit);
+          if (best > *out_cached_tokens) *out_cached_tokens = best;
         }
       }
     }
@@ -1593,7 +1742,12 @@ bool stream_online_llm_sse(
 
 class DirectiveEngine {
  public:
-  std::string render_system_prompt(
+  struct SplitPrompt {
+    std::string staticSystem;
+    std::string dynamicContext;
+  };
+
+  SplitPrompt render_split_prompt(
       const uds::InferRequest& req,
       const std::string& soul_blend,
       const std::string& wit_style,
@@ -1648,14 +1802,13 @@ class DirectiveEngine {
       data["attachments"].push_back({{"name", a.displayName}, {"snippet", a.textSnippet}});
     }
 
-    static constexpr const char* kTemplate =
+    // Static cache-friendly prefix: invariant across turns so Gemini/Anthropic/DeepSeek/OpenAI prefix caches hit 100%
+    static constexpr const char* kStaticTemplate =
         "Identity: {{ bot_name }}\n"
         "{{ bot_prompt }}\n"
         "Mode={{ mode }} | Reasoning={{ reasoning_mode }} | Swarm={{ swarm_mode }}{% if harness_tab != \"\" %} | Tab={{ harness_tab }}{% endif %}\n"
         "{% if active_project_name != \"\" or workspace_root != \"\" %}Active-Project: {{ active_project_name }} | WorkspaceRoot: {{ workspace_root }}\n{% endif %}"
-        "Soul={{ soul_blend }}\n"
         "Wit-Style={{ wit_style }}\n"
-        "{% if user_mood != \"Neutral\" %}User-Mood-Read={{ user_mood }} ({{ user_mood_cue }})\n{% endif %}"
         "{% if task_locked_in %}Task-Lock-In: STRICT_ENGINEERING (Locked in on coding/build/project execution—zero small talk, zero NSFW/dirty banter, maximum technical precision).\n{% endif %}"
         "{% if agentic_tools %}Agentic-Tools (max 4 steps): To run a local tool and inspect output before answering, emit ONE tag: "
         "[TOOL:maths]{\"expr\":\"...\"}[/TOOL], [TOOL:convert]{\"src\":\"...\",\"dst\":\"...\"}[/TOOL], "
@@ -1665,25 +1818,64 @@ class DirectiveEngine {
         "{% else if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\n"
         "{% else if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & unfiltered offline wit allowed)\n{% endif %}"
         "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [laugh], [sigh], [scoff], [groan], [gasp].\n"
-        "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\n"
-        "{% if spoken_ack_mode == \"EXPLICIT_CASUAL\" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\n"
+        "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\n{% endif %}"
+        "{% for d in directives %}- Directive: {{ d }}\n{% endfor %}"
+        "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\n{% endfor %}";
+
+    // Volatile per-turn state moved out of system prompt into <turn_context> at the top of the current user message
+    static constexpr const char* kDynamicTemplate =
+        "Soul={{ soul_blend }}\n"
+        "{% if user_mood != \"Neutral\" %}User-Mood-Read={{ user_mood }} ({{ user_mood_cue }})\n{% endif %}"
+        "{% if voice_avatar_mode %}{% if spoken_ack_mode == \"EXPLICIT_CASUAL\" %}Memory-Ack: User explicitly asked you to remember—weave a brief casual confirmation (e.g. 'Got it, locked in').\n"
         "{% else %}Memory-Ack: Capture implicit details silently—never say 'I saved that to memory'.\n{% endif %}{% endif %}"
         "{% if barge_in_interrupted %}Notice: User just cut off your previous TTS turn—react briefly and naturally.\n{% endif %}"
         "{% if inside_joke != \"\" %}Callback-Hook: {{ inside_joke }}\n{% endif %}"
-        "{% for d in directives %}- Directive: {{ d }}\n{% endfor %}"
         "{% for s in skills %}- Skill [{{ s.cat }}] {{ s.name }}: {{ s.cmd }}\n{% endfor %}"
-        "{% for g in gotchas %}- Gotcha Guard [{{ g.title }}]: {{ g.rule }}\n{% endfor %}"
         "{% for r in rag_snippets %}- RAG: {{ r }}\n{% endfor %}"
         "{% for a in attachments %}- Attachment ({{ a.name }}): {{ a.snippet }}\n{% endfor %}"
         "{% if conversation_summary != \"\" %}[Conversation Summary So Far]\n{{ conversation_summary }}\n{% endif %}"
-        "Scratchpad:\n{{ scratchpad }}\n";
+        "{% if scratchpad != \"\" %}Scratchpad:\n{{ scratchpad }}\n{% endif %}";
 
     static std::mutex tmpl_mu;
     static inja::Environment env;
-    static inja::Template cached_tmpl = env.parse(kTemplate);
+    static inja::Template static_tmpl = env.parse(kStaticTemplate);
+    static inja::Template dynamic_tmpl = env.parse(kDynamicTemplate);
 
     std::lock_guard<std::mutex> lock(tmpl_mu);
-    return env.render(cached_tmpl, data);
+    return {env.render(static_tmpl, data), env.render(dynamic_tmpl, data)};
+  }
+
+  std::string render_system_prompt(
+      const uds::InferRequest& req,
+      const std::string& soul_blend,
+      const std::string& wit_style,
+      const std::string& user_mood,
+      const std::string& user_mood_cue,
+      const std::string& inside_joke,
+      const std::string& spoken_ack_mode,
+      bool barge_in_interrupted,
+      bool voice_avatar_mode,
+      bool avatar_unrestricted,
+      bool task_locked_in,
+      bool banter_suppressed,
+      bool agentic_tools_enabled = false,
+      const std::string& conversation_summary = "") const {
+    auto sp = render_split_prompt(
+        req,
+        soul_blend,
+        wit_style,
+        user_mood,
+        user_mood_cue,
+        inside_joke,
+        spoken_ack_mode,
+        barge_in_interrupted,
+        voice_avatar_mode,
+        avatar_unrestricted,
+        task_locked_in,
+        banter_suppressed,
+        agentic_tools_enabled,
+        conversation_summary);
+    return sp.dynamicContext.empty() ? sp.staticSystem : (sp.staticSystem + "\n" + sp.dynamicContext);
   }
 };
 
@@ -2011,8 +2203,12 @@ void execute_infer_task(
     for (const auto& sheet : maths::MathsEngine::instance().search_grimoire_domain(req.prompt, 2)) {
       enriched_req.ragSnippets.push_back("Grimoire Cheat Sheet: " + sheet);
     }
-    for (const auto& tool_doc : memory::query_tool_rag(req.prompt)) {
-      enriched_req.ragSnippets.push_back(tool_doc);
+    const std::string tool_rag_path =
+        resolve_staged_asset_path("rag/godot_blender_rag.jsonl", "/opt/lilith/rag/godot_blender_rag.jsonl");
+    if (!tool_rag_path.empty()) {
+      for (const auto& tool_doc : memory::query_tool_rag(req.prompt, tool_rag_path)) {
+        enriched_req.ragSnippets.push_back(tool_doc);
+      }
     }
     hydrate_blender_skills_lazy(enriched_req, emit_ndjson);
     if (!req.workspaceRoot.empty()) {
@@ -2084,8 +2280,8 @@ void execute_infer_task(
   const std::string active_wit_cue = task_locked_in
       ? "locked in on engineering execution — crisp, zero small talk, zero fluff"
       : soul->wit_prompt_cue();
-  auto render_sys_prompt = [&](const uds::InferRequest& target_req) {
-    return directives.render_system_prompt(
+  auto render_split_prompt = [&](const uds::InferRequest& target_req) {
+    return directives.render_split_prompt(
         target_req,
         soul_blend,
         active_wit_cue,
@@ -2101,7 +2297,9 @@ void execute_infer_task(
         agentic_tools_enabled,
         conversation_summary);
   };
-  const std::string system_prompt = render_sys_prompt(enriched_req);
+  const auto initial_split_prompt = render_split_prompt(enriched_req);
+  const std::string& system_prompt = initial_split_prompt.staticSystem;
+  const std::string& dynamic_context = initial_split_prompt.dynamicContext;
   soul->clear_barge_in();
 
   LoopBreaker breaker(req.loopBreakerMaxAttempts);
@@ -2491,7 +2689,7 @@ void execute_infer_task(
 
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
-    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed ImageGen " + req.requestId));
+    emit_ndjson(uds::encode_scratchpad_update(enriched_req.scratchpad + "\n- Completed ImageGen " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
@@ -2524,7 +2722,7 @@ void execute_infer_task(
 
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
-    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Blender Auto-Rig " + req.requestId));
+    emit_ndjson(uds::encode_scratchpad_update(enriched_req.scratchpad + "\n- Completed Blender Auto-Rig " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
@@ -2547,7 +2745,7 @@ void execute_infer_task(
 
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
-    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Executed Blender skill " + skill_slug));
+    emit_ndjson(uds::encode_scratchpad_update(enriched_req.scratchpad + "\n- Executed Blender skill " + skill_slug));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
@@ -2568,7 +2766,7 @@ void execute_infer_task(
 
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
-    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Godot CLI " + req.requestId));
+    emit_ndjson(uds::encode_scratchpad_update(enriched_req.scratchpad + "\n- Completed Godot CLI " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
@@ -2604,7 +2802,7 @@ void execute_infer_task(
 
     soul->save_rapport_lmdb(req.activeBotName);
     coalescer.flush();
-    emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed Offline APK Compile " + req.requestId));
+    emit_ndjson(uds::encode_scratchpad_update(enriched_req.scratchpad + "\n- Completed Offline APK Compile " + req.requestId));
     emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
     return;
   }
@@ -2636,11 +2834,13 @@ void execute_infer_task(
       if (!req.workspaceRoot.empty()) emit_ndjson(uds::encode_workspace_refresh());
       soul->save_rapport_lmdb(req.activeBotName);
       coalescer.flush();
-      emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Converted " + conv_src + " -> " + conv_dst));
+      emit_ndjson(uds::encode_scratchpad_update(enriched_req.scratchpad + "\n- Converted " + conv_src + " -> " + conv_dst));
       emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
       return;
     }
   }
+
+  std::string final_scratchpad = enriched_req.scratchpad;
 
   // Reuse resident CordisLuaVm across REA / Craft turns; Standard chat/voice skips LuaJIT completely.
   if (req.mode == "REA" || req.mode == "Craft") {
@@ -2747,8 +2947,13 @@ void execute_infer_task(
       std::vector<memory::ShortTermTurn> compacted_history = turn_history;
       std::vector<memory::ShortTermTurn> dropped_turns;
       std::string budgeted_user_prompt = turn_prompt;
-      std::string active_sys_prompt = render_sys_prompt(budgeted_req);
-      std::string formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+      auto split_ctx = render_split_prompt(budgeted_req);
+      std::string active_sys_prompt = split_ctx.staticSystem;
+      auto compose_local_user_turn = [&](const std::string& dyn_ctx, const std::string& raw_turn) {
+        return dyn_ctx.empty() ? raw_turn : ("<turn_context>\n" + dyn_ctx + "</turn_context>\n\n" + raw_turn);
+      };
+      std::string formatted_prompt = format_chat_prompt_with_template(
+          model, active_sys_prompt, compacted_history, compose_local_user_turn(split_ctx.dynamicContext, budgeted_user_prompt));
 
       auto tokenize_prompt = [&](const std::string& txt, std::vector<llama_token>& toks) {
         toks.resize(txt.size() + 16);
@@ -2765,7 +2970,8 @@ void execute_infer_task(
              (prompt_tokens.size() > threshold_70pct && compacted_history.size() > 6)) {
         dropped_turns.push_back(std::move(compacted_history.front()));
         compacted_history.erase(compacted_history.begin());
-        formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+        formatted_prompt = format_chat_prompt_with_template(
+            model, active_sys_prompt, compacted_history, compose_local_user_turn(split_ctx.dynamicContext, budgeted_user_prompt));
         tokenize_prompt(formatted_prompt, prompt_tokens);
         compacted = true;
       }
@@ -2774,8 +2980,10 @@ void execute_infer_task(
         if (!folded_digest.empty()) {
           conversation_summary = folded_digest;
           memory::ShortTermMemoryBuffer::instance().apply_compacted_summary(short_session_key, folded_digest);
-          active_sys_prompt = render_sys_prompt(budgeted_req);
-          formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+          split_ctx = render_split_prompt(budgeted_req);
+          active_sys_prompt = split_ctx.staticSystem;
+          formatted_prompt = format_chat_prompt_with_template(
+              model, active_sys_prompt, compacted_history, compose_local_user_turn(split_ctx.dynamicContext, budgeted_user_prompt));
           tokenize_prompt(formatted_prompt, prompt_tokens);
           std::thread([short_session_key, folded_digest, dropped_turns, mem_db_path, bot = req.activeBotName, ws = req.workspaceRoot]() {
             memory::MemoryRouter async_router;
@@ -2786,15 +2994,18 @@ void execute_infer_task(
       }
       while (prompt_tokens.size() > safe_prompt_budget && budgeted_req.ragSnippets.size() > 1) {
         budgeted_req.ragSnippets.pop_back();
-        active_sys_prompt = render_sys_prompt(budgeted_req);
-        formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+        split_ctx = render_split_prompt(budgeted_req);
+        active_sys_prompt = split_ctx.staticSystem;
+        formatted_prompt = format_chat_prompt_with_template(
+            model, active_sys_prompt, compacted_history, compose_local_user_turn(split_ctx.dynamicContext, budgeted_user_prompt));
         tokenize_prompt(formatted_prompt, prompt_tokens);
         compacted = true;
       }
       if (prompt_tokens.size() > safe_prompt_budget && budgeted_user_prompt.size() > 1024) {
         budgeted_user_prompt = budgeted_user_prompt.substr(0, 512) + "\n...[trimmed for n_ctx]...\n" +
                                budgeted_user_prompt.substr(budgeted_user_prompt.size() - 512);
-        formatted_prompt = format_chat_prompt_with_template(model, active_sys_prompt, compacted_history, budgeted_user_prompt);
+        formatted_prompt = format_chat_prompt_with_template(
+            model, active_sys_prompt, compacted_history, compose_local_user_turn(split_ctx.dynamicContext, budgeted_user_prompt));
         tokenize_prompt(formatted_prompt, prompt_tokens);
         compacted = true;
       }
@@ -2811,7 +3022,7 @@ void execute_infer_task(
       llama_pos ctx_pos = static_cast<llama_pos>(prompt_tokens.size());
 #if defined(LILITH_HAS_MTMD_HEADER) && defined(LILITH_HAS_STB_IMAGE) && defined(LILITH_HAS_MTMD_HELPER)
       if (!mmproj_path.empty()) {
-        std::vector<mtmd_bitmap*> bitmaps;
+        std::vector<const mtmd_bitmap*> bitmaps;
         std::vector<unsigned char*> pixel_ptrs;
         for (const auto& att : budgeted_req.attachments) {
           if (!att.isImage || bitmaps.size() >= 2) continue;
@@ -2861,7 +3072,7 @@ void execute_infer_task(
             if (chunks) mtmd_input_chunks_free(chunks);
             mtmd_free(mctx);
           }
-          for (mtmd_bitmap* bmp : bitmaps) mtmd_bitmap_free(bmp);
+          for (const mtmd_bitmap* bmp : bitmaps) mtmd_bitmap_free(const_cast<mtmd_bitmap*>(bmp));
           for (unsigned char* px : pixel_ptrs) stbi_image_free(px);
         }
       }
@@ -3091,11 +3302,13 @@ void execute_infer_task(
           std::string online_err;
           uds::InferRequest step_req = enriched_req;
           step_req.scratchpad = active_scratchpad;
-          const std::string step_sys = render_sys_prompt(step_req);
+          const auto step_split = render_split_prompt(step_req);
+          int cached_tokens = 0;
           if (stream_online_llm_sse(
                   online_provider,
                   step_req,
-                  step_sys,
+                  step_split.staticSystem,
+                  step_split.dynamicContext,
                   turn_history,
                   turn_prompt,
                   secret.secret,
@@ -3105,7 +3318,14 @@ void execute_infer_task(
                   coalescer,
                   clause_tts,
                   out_reply,
-                  online_err)) {
+                  online_err,
+                  &cached_tokens)) {
+            if (cached_tokens > 0) {
+              emit_ndjson(uds::encode_task_event(
+                  "TASK_HEARTBEAT",
+                  std::string("Prompt Cache HIT (") + provider_label(online_provider) + "): " +
+                      std::to_string(cached_tokens) + " cached input tokens"));
+            }
             if (stream_to_client) coalescer.push("\n");
             return true;
           }
@@ -3182,6 +3402,7 @@ void execute_infer_task(
                   op,
                   enriched_req,
                   system_prompt,
+                  dynamic_context,
                   short_history,
                   "Parallel Branch B (Gotcha & Edge-Case Audit): List potential pitfalls, security flaws, or edge cases in <=4 bullets for: " +
                       req.prompt,
@@ -3192,7 +3413,8 @@ void execute_infer_task(
                   null_coal,
                   null_tts,
                   critic_out,
-                  err);
+                  err,
+                  nullptr);
               return critic_out;
             });
             std::string audit = fut_critic.get();
@@ -3320,6 +3542,7 @@ void execute_infer_task(
       memory::ShortTermMemoryBuffer::instance().push_turn(short_session_key, "assistant", model_reply);
       memory::ShortTermMemoryBuffer::instance().save_session_to_sqlite(short_session_key, mem_db_path);
     }
+    final_scratchpad = active_scratchpad;
   }
 
   if (cancel_flag->load(std::memory_order_relaxed)) {
@@ -3328,7 +3551,7 @@ void execute_infer_task(
   soul->save_rapport_lmdb(req.activeBotName);
 
   coalescer.flush();
-  emit_ndjson(uds::encode_scratchpad_update(req.scratchpad + "\n- Completed " + req.requestId));
+  emit_ndjson(uds::encode_scratchpad_update(final_scratchpad + "\n- Completed " + req.requestId));
   emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId));
 }
 

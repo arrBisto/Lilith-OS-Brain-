@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LILITH_DATA_DIR="${LILITH_DATA_DIR:-$BRAIN_ROOT}"
 mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys" "$LILITH_OPT/skills"
-mkdir -p "$LILITH_DATA_DIR/bin" "$LILITH_DATA_DIR/ssl" "$LILITH_DATA_DIR/models" "$LILITH_DATA_DIR/tts" "$LILITH_DATA_DIR/vad" "$LILITH_DATA_DIR/lib" "$LILITH_DATA_DIR/grimoire" "$LILITH_DATA_DIR/skills"
+mkdir -p "$LILITH_DATA_DIR/bin" "$LILITH_DATA_DIR/ssl" "$LILITH_DATA_DIR/models" "$LILITH_DATA_DIR/tts" "$LILITH_DATA_DIR/vad" "$LILITH_DATA_DIR/lib" "$LILITH_DATA_DIR/grimoire" "$LILITH_DATA_DIR/rag" "$LILITH_DATA_DIR/skills"
 mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
 cp -f "$SCRIPT_DIR/setup_wizard_proot.sh" "$LILITH_DATA_DIR/setup_wizard_proot.sh" 2>/dev/null || true
 
@@ -108,5 +108,6 @@ echo "[6/7] Building mmap Grimoire + local Godot/Blender 28-Skill RAG corpus..."
 python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
 cp -f "$LILITH_OPT/grimoire/grimoire.bin" "$LILITH_DATA_DIR/grimoire/grimoire.bin" 2>/dev/null || true
 python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
+cp -f "$LILITH_OPT/rag/godot_blender_rag.jsonl" "$LILITH_DATA_DIR/rag/godot_blender_rag.jsonl" 2>/dev/null || true
 
 echo "[7/7] Setup Wizard C++ SDK sync & Harness LILITH_DATA_DIR staging complete."

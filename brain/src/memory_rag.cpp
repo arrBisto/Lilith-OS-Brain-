@@ -669,11 +669,11 @@ class GotchaInterceptor {
          "Android LMK / JVM Heap Exhaustion",
          "Unload resident LLM, pass --max-workers=1 / -Xmx512m, or switch Offline APK Compiler to aapt2-direct.",
          "CRITICAL"},
-        {"(?i)(aapt2: not found|d8: not found|android\.jar.*missing|Could not resolve.*offline mode)",
+        {"(?i)(aapt2: not found|d8: not found|android\\.jar.*missing|Could not resolve.*offline mode)",
          "Missing Offline Android SDK Artifact",
          "Run setup_wizard_proot.sh while online once to cache aapt2/d8/android.jar, or retry with aapt2-direct mode.",
          "HIGH"},
-        {"(?i)(No export template|export_presets\.cfg.*not found)",
+        {"(?i)(No export template|export_presets\\.cfg.*not found)",
          "Godot Export Preset / Template Missing",
          "Verify export_presets.cfg or downgrade verification to --check-only headless syntax pass.",
          "MEDIUM"},
@@ -757,6 +757,8 @@ MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utteranc
         0.98f,
         stripped.empty() ? utterance : stripped,
         utterance,
+        "global",
+        "",
     };
   }
 
@@ -771,6 +773,8 @@ MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utteranc
         explicit_cue ? 0.96f : 0.88f,
         stripped.empty() ? utterance : stripped,
         utterance,
+        "global",
+        "",
     };
   }
   if (RE2::PartialMatch(utterance, kEpisodic)) {
@@ -784,6 +788,8 @@ MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utteranc
         0.72f,
         stripped.empty() ? utterance : stripped,
         utterance,
+        "global",
+        "",
     };
   }
   return {
@@ -796,6 +802,8 @@ MemoryRouteResult MemoryRouter::route_user_utterance(const std::string& utteranc
       0.34f,
       stripped.empty() ? utterance : stripped,
       utterance,
+      "global",
+      "",
   };
 }
 
@@ -818,7 +826,7 @@ std::vector<MemoryRouteResult> MemoryRouter::extract_and_strip_model_tags(std::s
       label = "Hippocampus (zstd)";
       sal = 0.74f;
     }
-    extracted.push_back({tier, label, "Model Extracted", SpokenAckPolicy::SilentCapture, infer_slot_key(fact), false, sal, fact, ""});
+    extracted.push_back({tier, label, "Model Extracted", SpokenAckPolicy::SilentCapture, infer_slot_key(fact), false, sal, fact, "", "global", ""});
   }
   RE2::GlobalReplace(&raw_reply, "\\[MEM:(SHORT|HIPPOCAMPUS|LONG)\\].*?\\[/MEM\\]", "");
   return extracted;
@@ -972,7 +980,7 @@ std::vector<std::string> MemoryRouter::extract_durable_facts_from_turns(
     const std::vector<ShortTermTurn>& turns,
     const std::string& digest) const {
   static const RE2 kDecisionCue(
-      "(?i)\b(decided|we will use|switched to|using |architecture|endpoint|socket|fixed |root cause|constraint|always |never )\b");
+      "(?i)\\b(decided|we will use|switched to|using |architecture|endpoint|socket|fixed |root cause|constraint|always |never )\\b");
   std::vector<std::string> out;
   auto push_unique = [&](std::string candidate) {
     while (!candidate.empty() && std::isspace(static_cast<unsigned char>(candidate.front()))) candidate.erase(candidate.begin());
@@ -1066,6 +1074,7 @@ size_t MemoryRouter::persist_compaction_digest(
         }
         sqlite3_finalize(stmt);
       }
+      (void)inserted_id;
 #if defined(LILITH_HAS_SQLITE_VEC_HEADER)
       if (inserted_id > 0) {
         sqlite3_stmt* vec_ins = nullptr;
@@ -1096,7 +1105,9 @@ size_t MemoryRouter::persist_compaction_digest(
         false,
         0.90f,
         f,
-        ""};
+        "",
+        effective_bot,
+        workspace_id};
     persist_route(lt, resolved_db, effective_bot, workspace_id);
   }
   return facts.size();

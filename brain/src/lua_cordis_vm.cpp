@@ -83,7 +83,7 @@ struct CordisLuaVm::Impl {
     const char* sig = luaL_checkstring(L, 2);
     const char* pub = luaL_checkstring(L, 3);
     const auto res = maths::MathsEngine::instance().verify_signature(msg, sig, pub);
-    lua_pushboolean(L, res.ok && res.numericValue > 0.5);
+    lua_pushboolean(L, res.ok && res.value > 0.5);
     lua_pushstring(L, res.latexOrSummary.c_str());
     return 2;
   }

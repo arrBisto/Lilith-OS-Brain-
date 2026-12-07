@@ -2570,7 +2570,7 @@ EvalResult MathsEngine::convert_file(const std::string& src_path, const std::str
         nlohmann::json arr = nlohmann::json::parse(ifs);
         if (arr.is_array() && !arr.empty() && arr[0].is_object()) {
           std::vector<std::string> keys;
-          for (auto& [k, _] : arr[0].items()) keys.push_back(k);
+          for (const auto& [k, _] : arr[0].items()) keys.push_back(k);
           std::ofstream ofs(dst_str);
           for (size_t i = 0; i < keys.size(); ++i) ofs << (i ? "," : "") << keys[i];
           ofs << "\n";

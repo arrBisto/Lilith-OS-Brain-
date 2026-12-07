@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
   backward::SignalHandling sh;
+  (void)sh;
 
   std::string app_files_dir;
   if (argc > 1 && argv[1] && argv[1][0] != '\0') {
