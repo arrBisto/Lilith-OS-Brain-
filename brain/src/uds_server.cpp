@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -48,15 +49,28 @@ bool UdsServer::bind_and_listen() {
     }
   }
 
-  // 2. Simultaneously bind <app_files_dir>/lilith_brain.sock fallback for SELinux resilience
+  // 2. Simultaneously bind <app_files_dir>/<udsSocketName>.sock (default lilith_brain_uds.sock)
+  std::string sock_name = kFallbackSocketName;
+  if (const char* env_sock = std::getenv("LILITH_UDS_SOCKET_NAME"); env_sock && env_sock[0] != '\0') {
+    std::string custom = env_sock;
+    const size_t slash = custom.find_last_of('/');
+    if (slash != std::string::npos) custom = custom.substr(slash + 1);
+    if (!custom.empty()) {
+      if (custom.size() < 5 || custom.compare(custom.size() - 5, 5, ".sock") != 0) {
+        custom += ".sock";
+      }
+      sock_name = std::move(custom);
+    }
+  }
   fs_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fs_fd_ >= 0) {
-    std::string fs_path = fallback_dir_ + "/" + kFallbackSocketName;
+    std::string fs_path = fallback_dir_ + "/" + sock_name;
     ::unlink(fs_path.c_str());
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", fs_path.c_str());
     if (::bind(fs_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(fs_fd_, 8) == 0) {
+      bound_fs_path_ = fs_path;
       spdlog::info("UDS listening on filesystem fallback {}", fs_path);
     } else {
       ::close(fs_fd_);
@@ -73,9 +87,10 @@ void UdsServer::run_accept_loop() {
   if (abstract_fd_ >= 0) fds.push_back({abstract_fd_, POLLIN, 0});
   if (fs_fd_ >= 0) fds.push_back({fs_fd_, POLLIN, 0});
 
-  while (running_.load(std::memory_order_relaxed) && !fds.empty()) {
+  while (running_.load(std::memory_order_relaxed) && !signal_stop_requested() && !fds.empty()) {
     for (auto& pfd : fds) pfd.revents = 0;
-    int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 500);
+    int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 150);
+    if (signal_stop_requested()) break;
     if (ready <= 0) continue;
 
     for (const auto& pfd : fds) {
@@ -103,6 +118,10 @@ void UdsServer::request_stop() {
   sleep_cv_.notify_all();
   if (abstract_fd_ >= 0) ::shutdown(abstract_fd_, SHUT_RDWR);
   if (fs_fd_ >= 0) ::shutdown(fs_fd_, SHUT_RDWR);
+  if (!bound_fs_path_.empty()) {
+    ::unlink(bound_fs_path_.c_str());
+    bound_fs_path_.clear();
+  }
 }
 
 uint64_t UdsServer::read_mem_available_mb() {
@@ -372,7 +391,8 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
       return static_cast<char>(std::tolower(c));
     });
     namespace fs = std::filesystem;
-    const std::string repo_dir = "/opt/lilith/skills/blender-skills";
+    const std::string data_repo = core::get_app_data_root() + "/skills/blender-skills";
+    const std::string repo_dir = fs::exists(data_repo + "/skills") ? data_repo : "/opt/lilith/skills/blender-skills";
     const std::string skills_root = repo_dir + "/skills";
     std::vector<SkillCatalogEntry> entries;
 

@@ -1,8 +1,13 @@
 #include "brain_subsystems.hpp"
 #include "soul_matrix.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
+#include <seccomp.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -38,6 +43,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -128,11 +134,29 @@ std::string strip_html_compact(const std::string& html, size_t max_chars = 1800)
   return out;
 }
 
+std::string resolve_staged_asset_path(const std::string& data_rel, const std::string& opt_fallback) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const char* env_data = std::getenv("LILITH_DATA_DIR");
+  if (env_data && env_data[0] != '\0') {
+    const std::string env_candidate = std::string(env_data) + "/" + data_rel;
+    if (fs::exists(env_candidate, ec)) return env_candidate;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_shared_root_mu);
+    const std::string app_candidate = g_app_files_dir + "/" + data_rel;
+    if (fs::exists(app_candidate, ec)) return app_candidate;
+  }
+  if (!opt_fallback.empty() && fs::exists(opt_fallback, ec)) return opt_fallback;
+  return {};
+}
+
 std::string resolve_android_ca_bundle(bool& out_is_dir) {
   namespace fs = std::filesystem;
   out_is_dir = false;
+  const std::string staged_ca = resolve_staged_asset_path("ssl/cacert.pem", "/opt/lilith/wizard_sdk/cacert.pem");
+  if (!staged_ca.empty()) return staged_ca;
   static constexpr const char* kCaFiles[] = {
-      "/opt/lilith/wizard_sdk/cacert.pem",
       "/data/local/tmp/cacert.pem",
       "/etc/ssl/certs/ca-certificates.crt",
   };
@@ -875,8 +899,8 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
 void wake_warmup_after_sleep() {
   memory::warmup_sqlite_wal(get_memory_db_path());
   // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
-  const char* grimoire_path = "/opt/lilith/grimoire/grimoire.bin";
-  if (std::filesystem::exists(grimoire_path)) {
+  const std::string grimoire_path = resolve_staged_asset_path("grimoire/grimoire.bin", "/opt/lilith/grimoire/grimoire.bin");
+  if (!grimoire_path.empty()) {
     maths::MathsEngine::instance().load_grimoire(grimoire_path);
   }
   (void)ResidentRuntime::instance().get_or_load_soul("Lilith");
@@ -1027,8 +1051,8 @@ class VoiceClauseStreamer {
  private:
   void run_worker() {
     audio::KokoroTtsStreamer kokoro;
-    const std::string kokoro_dir = "/opt/lilith/models/kokoro-en-v0_19";
-    if (std::filesystem::exists(kokoro_dir + "/model.onnx")) {
+    const std::string kokoro_dir = resolve_staged_asset_path("tts/kokoro-en-v0_19", "/opt/lilith/models/kokoro-en-v0_19");
+    if (!kokoro_dir.empty() && std::filesystem::exists(kokoro_dir + "/model.onnx")) {
       (void)kokoro.init(kokoro_dir);
     }
     const std::string tts_dir = get_app_data_root() + "/tts_cache";
@@ -1497,8 +1521,9 @@ class DirectiveEngine {
         {"harness_tab", req.harnessTab},
         {"active_project_name", req.activeProjectName},
         {"workspace_root", req.workspaceRoot},
-        {"banter", (req.soulBanterEnabled || avatar_unrestricted) && !banter_suppressed && !task_locked_in},
+        {"banter", (req.soulBanterEnabled || avatar_unrestricted || req.lilithNsfw || req.unrestrictedMode) && !banter_suppressed && !task_locked_in},
         {"avatar_unrestricted", avatar_unrestricted && !task_locked_in},
+        {"lilith_nsfw", (req.lilithNsfw || req.unrestrictedMode) && !task_locked_in},
         {"task_locked_in", task_locked_in},
         {"agentic_tools", agentic_tools_enabled},
         {"soul_blend", soul_blend},
@@ -1539,7 +1564,8 @@ class DirectiveEngine {
         "[TOOL:maths]{\"expr\":\"...\"}[/TOOL], [TOOL:convert]{\"src\":\"...\",\"dst\":\"...\"}[/TOOL], "
         "[TOOL:workspace_read]{\"path\":\"...\"}[/TOOL], [TOOL:blender_skill]{\"slug\":\"...\",\"target\":\"...\"}[/TOOL], or "
         "[TOOL:apk_build]{\"mode\":\"auto\"}[/TOOL]. Wait for [TOOL_RESULT] before concluding.\n{% endif %}"
-        "{% if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\n"
+        "{% if lilith_nsfw %}Lilith-NSFW-Unrestricted: ENABLED (Private local unrestricted session—all 40 Soul Matrix emotions, playful/spicy/sassy banter, adult humor, dark jokes & unfiltered roleplay unlocked with zero corporate refusal boilerplate).\n"
+        "{% else if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\n"
         "{% else if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & unfiltered offline wit allowed)\n{% endif %}"
         "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [laugh], [sigh], [scoff], [groan], [gasp].\n"
         "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\n"
@@ -1747,11 +1773,13 @@ void execute_infer_task(
     }).detach();
   }
 
-  // Avatar TTS tab unlocks all 40 emotions & personalities; coding/build tabs lock in strictly on execution
+  // Avatar TTS / lilithNsfw / unrestrictedMode unlocks all 40 emotions & personalities; coding/build tabs lock in strictly
+  const bool force_unrestricted = req.lilithNsfw || req.unrestrictedMode;
   const bool task_locked_in = is_coding_or_build_task;
-  const bool avatar_unrestricted = is_avatar_tab && !task_locked_in;
-  const bool banter_suppressed = task_locked_in || (!avatar_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
-  const bool effective_banter = avatar_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
+  const bool avatar_unrestricted = (force_unrestricted || is_avatar_tab) && !task_locked_in;
+  const bool banter_suppressed =
+      task_locked_in || (!avatar_unrestricted && !force_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
+  const bool effective_banter = avatar_unrestricted || force_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
   const bool voice_avatar_mode = avatar_unrestricted || (req.mode == "Standard" && req.reasoningMode == "Fast" && !task_locked_in);
   const bool agentic_tools_enabled =
       !voice_avatar_mode && (req.reasoningMode == "Agentic" || req.reasoningMode == "Deep Think" || task_locked_in);
@@ -1892,11 +1920,34 @@ void execute_infer_task(
         "SwarmCheckpointer restored prior zlib snapshot step=" + std::to_string(recovered_ckpt.stepIndex)));
   }
 
+  // RAII periodic keepalive emitting TASK_HEARTBEAT every 15s during long APK/Blender/GGUF operations
+  struct HeartbeatKeepalive {
+    std::atomic_bool done{false};
+    std::thread th;
+    HeartbeatKeepalive(const NdjsonEmitter& emit, std::string label) {
+      th = std::thread([this, emit, label = std::move(label)]() {
+        int ticks = 0;
+        while (!done.load(std::memory_order_relaxed)) {
+          for (int i = 0; i < 30 && !done.load(std::memory_order_relaxed); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          }
+          if (done.load(std::memory_order_relaxed)) break;
+          emit(uds::encode_task_event("TASK_HEARTBEAT", label + " (keepalive " + std::to_string(++ticks * 15) + "s)"));
+        }
+      });
+    }
+    ~HeartbeatKeepalive() {
+      done.store(true, std::memory_order_relaxed);
+      if (th.joinable()) th.join();
+    }
+  };
+
   // Executes a Cordis Lua Proot tool with automatic GotchaInterceptor inspection + LoopBreaker mitigation retry
   auto run_lua_with_gotcha_retry = [&](const std::string& plugin_path,
                                        const std::string& cmd,
                                        const std::string& arg1,
                                        std::string arg2) -> std::string {
+    HeartbeatKeepalive keepalive(emit_ndjson, "Running " + cmd);
     std::unique_lock<std::mutex> lua_lock;
     auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
         [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
@@ -1939,6 +1990,160 @@ void execute_infer_task(
     soul->register_barge_in();
     soul->save_rapport_lmdb(req.activeBotName);
     emit_ndjson(uds::encode_task_failed("Cancelled before execution (barge-in recorded)"));
+    return;
+  }
+
+  // Fast-Path Proot Terminal Execution (modelId == "proot-shell"): zero LLM RAM load, 20s timeout, seccomp net block
+  if (req.modelId == "proot-shell") {
+    std::string raw_cmd = req.prompt;
+    if (raw_cmd.rfind("/proot", 0) == 0) {
+      raw_cmd.erase(0, 6);
+    }
+    while (!raw_cmd.empty() && std::isspace(static_cast<unsigned char>(raw_cmd.front()))) raw_cmd.erase(raw_cmd.begin());
+
+    bool net_blocked = false;
+    static const RE2 kNetFlagRe(R"(^\[netBlocked=(true|false)\]\s*(.*)$)");
+    std::string flag_val, stripped_cmd;
+    if (RE2::FullMatch(raw_cmd, kNetFlagRe, &flag_val, &stripped_cmd)) {
+      net_blocked = (flag_val == "true");
+      raw_cmd = stripped_cmd;
+    }
+
+    if (raw_cmd.empty()) {
+      emit_ndjson(uds::encode_task_failed("proot-shell received empty command"));
+      return;
+    }
+
+    const std::string work_dir = !req.workspaceRoot.empty() ? req.workspaceRoot : get_app_data_root();
+    std::string proot_bin = resolve_staged_asset_path("bin/proot", "/opt/lilith/bin/proot");
+    if (proot_bin.empty()) {
+      proot_bin = resolve_staged_asset_path("proot", "");
+    }
+    const std::string proot_rootfs = resolve_staged_asset_path("kali-arm64", "/opt/lilith/kali-arm64");
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "proot-shell executing in " + work_dir + (net_blocked ? " [seccomp AF_INET/AF_INET6 blocked]" : "")));
+
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) != 0) {
+      emit_ndjson(uds::encode_task_failed("proot-shell pipe allocation failed"));
+      return;
+    }
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      ::setpgid(0, 0);
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::dup2(pipefd[1], STDERR_FILENO);
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      if (!work_dir.empty()) (void)::chdir(work_dir.c_str());
+
+      if (net_blocked) {
+        scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+        if (ctx) {
+          seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EACCES), SCMP_SYS(socket), 1, SCMP_CMP(0, SCMP_CMP_EQ, AF_INET));
+          seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EACCES), SCMP_SYS(socket), 1, SCMP_CMP(0, SCMP_CMP_EQ, AF_INET6));
+          (void)seccomp_load(ctx);
+          seccomp_release(ctx);
+        }
+      }
+
+      if (!proot_bin.empty() && !proot_rootfs.empty()) {
+        ::execl(
+            proot_bin.c_str(),
+            proot_bin.c_str(),
+            "-0",
+            "-r",
+            proot_rootfs.c_str(),
+            "-b",
+            "/dev",
+            "-b",
+            "/proc",
+            "-b",
+            work_dir.c_str(),
+            "-w",
+            work_dir.c_str(),
+            "/bin/sh",
+            "-c",
+            raw_cmd.c_str(),
+            static_cast<char*>(nullptr));
+      } else {
+        ::execl("/bin/sh", "sh", "-c", raw_cmd.c_str(), static_cast<char*>(nullptr));
+        ::execl("/system/bin/sh", "sh", "-c", raw_cmd.c_str(), static_cast<char*>(nullptr));
+      }
+      ::_exit(127);
+    }
+
+    ::close(pipefd[1]);
+    if (pid < 0) {
+      ::close(pipefd[0]);
+      emit_ndjson(uds::encode_task_failed("proot-shell fork failed"));
+      return;
+    }
+
+    const int flags = ::fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) ::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    const auto start_tp = std::chrono::steady_clock::now();
+    bool timed_out = false;
+    bool cancelled = false;
+    bool child_exited = false;
+    int exit_status = 0;
+    std::array<char, 2048> buf{};
+
+    while (true) {
+      if (cancel_flag->load(std::memory_order_relaxed)) {
+        cancelled = true;
+        ::kill(-pid, SIGKILL);
+        break;
+      }
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count();
+      if (elapsed_ms >= 20000) {
+        timed_out = true;
+        ::kill(-pid, SIGKILL);
+        break;
+      }
+
+      pollfd pfd{pipefd[0], POLLIN, 0};
+      const int pr = ::poll(&pfd, 1, 100);
+      if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+        const ssize_t nread = ::read(pipefd[0], buf.data(), buf.size());
+        if (nread > 0) {
+          emit_ndjson(uds::encode_token_delta(std::string(buf.data(), static_cast<size_t>(nread))));
+        } else if (nread == 0) {
+          break;
+        }
+      }
+      if (!child_exited && ::waitpid(pid, &exit_status, WNOHANG) > 0) {
+        child_exited = true;
+        while (true) {
+          const ssize_t tail = ::read(pipefd[0], buf.data(), buf.size());
+          if (tail <= 0) break;
+          emit_ndjson(uds::encode_token_delta(std::string(buf.data(), static_cast<size_t>(tail))));
+        }
+        break;
+      }
+    }
+    ::close(pipefd[0]);
+    if (!child_exited) (void)::waitpid(pid, &exit_status, 0);
+
+    if (cancelled) {
+      emit_ndjson(uds::encode_task_failed("proot-shell cancelled"));
+      return;
+    }
+    if (timed_out) {
+      emit_ndjson(uds::encode_token_delta("\n[proot-shell timeout after 20s]\n"));
+      emit_ndjson(uds::encode_task_failed("proot-shell exceeded 20s timeout"));
+      return;
+    }
+    const int code = WIFEXITED(exit_status) ? WEXITSTATUS(exit_status) : 1;
+    if (code != 0) {
+      emit_ndjson(uds::encode_token_delta("\n[exit " + std::to_string(code) + "]\n"));
+    }
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId + " (proot-shell exit=" + std::to_string(code) + ")"));
     return;
   }
 

@@ -49,6 +49,8 @@ export interface InferRequestPayload {
   activeProjectName?: string;
   workspaceRoot?: string;
   soulBanterEnabled: boolean;
+  lilithNsfw?: boolean;
+  unrestrictedMode?: boolean;
   thermalThrottled: boolean;
   allowDeviceActions: boolean;
   loopBreakerMaxAttempts: number;

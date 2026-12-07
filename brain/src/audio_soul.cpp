@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
@@ -68,7 +69,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
     float mirrorGain;
     WitMode defaultWit;
   };
-  static constexpr std::array<PresetEntry, 10> kPresets = {{
+  static constexpr std::array<PresetEntry, 11> kPresets = {{
       {"balanced-companion", "Balanced Companion", {0.45f, 0.42f, 0.52f, 0.45f, 0.55f, 0.72f}, 25.0f, 0.65f, WitMode::DryDeadpan},
       {"playful-muse", "Playful Muse", {0.72f, 0.64f, 0.58f, 0.85f, 0.82f, 0.45f}, 35.0f, 0.82f, WitMode::FlirtyTease},
       {"shy-devotee", "Bashful Devotee", {0.52f, 0.38f, 0.22f, 0.42f, 0.84f, 0.58f}, 40.0f, 0.75f, WitMode::Puns},
@@ -79,6 +80,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
       {"velvet-vixen", "Velvet Vixen", {0.66f, 0.66f, 0.70f, 0.90f, 0.94f, 0.32f}, 38.0f, 0.84f, WitMode::DirtyInnuendo},
       {"unfiltered-bestie", "Unfiltered Bestie", {0.48f, 0.74f, 0.80f, 0.88f, 0.78f, 0.48f}, 30.0f, 0.82f, WitMode::BluntProfanity},
       {"chaotic-gremlin", "Chaotic Gremlin", {0.54f, 0.88f, 0.76f, 0.96f, 0.60f, 0.30f}, 28.0f, 0.78f, WitMode::ChaoticTease},
+      {"sassy-diva", "Sassy", {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 30.0f, 0.78f, WitMode::Sassy},
   }};
   const std::string lower_id = to_lower_copy(preset_id);
   for (const auto& p : kPresets) {
@@ -94,7 +96,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
 }
 
 namespace {
-constexpr std::array<WitBias, 12> kWitBiases = {{
+constexpr std::array<WitBias, 13> kWitBiases = {{
     {WitMode::None, "None", 1.00f, 1.00f, "direct, natural tone"},
     {WitMode::Sarcastic, "Sarcastic", 0.94f, 0.97f, "dry sarcasm with deadpan understatement"},
     {WitMode::Puns, "Puns", 1.05f, 1.03f, "clever wordplay and quick puns"},
@@ -106,6 +108,7 @@ constexpr std::array<WitBias, 12> kWitBiases = {{
     {WitMode::DirtyInnuendo, "Dirty Innuendo", 0.98f, 0.95f, "adult flirting, double entendres, filthy puns & NSFW teasing"},
     {WitMode::BluntProfanity, "Blunt Profanity", 1.01f, 1.04f, "casual swearing/cussing like a real foul-mouthed friend"},
     {WitMode::ChaoticTease, "Chaotic Tease", 1.06f, 1.08f, "feral teasing, snappy roasts & unhinged puns"},
+    {WitMode::Sassy, "Sassy", 1.03f, 1.06f, "sharp, confident attitude, snappy comebacks & playful eye-rolls"},
     {WitMode::LockedIn, "Locked In", 0.99f, 1.02f, "locked in strictly on code, bugs, build & execution"},
 }};
 
@@ -338,6 +341,22 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
   float tempo = 1.0f;
   std::string primary_id = "neutral";
   std::string tag = "Neutral";
+  auto map_filament_keyword = [](const std::string& eid) -> const char* {
+    if (eid == "happy" || eid == "euphoric" || eid == "proud") return "happy";
+    if (eid == "affectionate" || eid == "tender" || eid == "serene" || eid == "nostalgic") return "warm";
+    if (eid == "playful" || eid == "amused") return "playful";
+    if (eid == "flirty" || eid == "sultry" || eid == "dirty_minded" || eid == "naughty") return "flirty";
+    if (eid == "sassy" || eid == "teasing" || eid == "mischievous" || eid == "smug" || eid == "coy") return "tease";
+    if (eid == "curious" || eid == "intrigued" || eid == "startled") return "curious";
+    if (eid == "sad" || eid == "lonely" || eid == "apologetic") return "sad";
+    if (eid == "melancholic" || eid == "pensive") return "melancholy";
+    if (eid == "fierce" || eid == "defiant" || eid == "protective" || eid == "annoyed" || eid == "frustrated") return "fierce";
+    if (eid == "focused" || eid == "determined" || eid == "stoic" || eid == "wry" || eid == "skeptical") return "strict";
+    if (eid == "unhinged" || eid == "gallows") return "tease";
+    if (eid == "bashful") return "warm";
+    return "warm";
+  };
+
   if (!top.empty()) {
     pitch = 0.0f;
     tempo = 0.0f;
@@ -346,7 +365,8 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
       tempo += b.emotion->timeRatio * b.weight;
     }
     primary_id = top[0].emotion->id;
-    tag = std::string(top[0].emotion->label) + " · " + wit.label;
+    const char* filament_kw = map_filament_keyword(primary_id);
+    tag = std::string(filament_kw) + " (" + top[0].emotion->label + " · " + wit.label + ")";
   }
   pitch *= wit.pitchBias;
   tempo *= wit.tempoBias;
@@ -696,8 +716,13 @@ AudioPipelineStatus probe_native_audio_pipeline() {
   st.whisperReady = true;
 #endif
 #if defined(LILITH_HAS_SHERPA_HEADER)
-  st.kokoroReady = std::filesystem::exists("/opt/lilith/models/kokoro-en-v0_19/model.onnx");
-  st.sileroVadReady = std::filesystem::exists("/opt/lilith/models/silero_vad.onnx");
+  const char* data_dir = std::getenv("LILITH_DATA_DIR");
+  const std::string kokoro_staged = data_dir ? (std::string(data_dir) + "/tts/kokoro-en-v0_19/model.onnx") : "";
+  const std::string vad_staged = data_dir ? (std::string(data_dir) + "/vad/silero_vad.onnx") : "";
+  st.kokoroReady = (!kokoro_staged.empty() && std::filesystem::exists(kokoro_staged)) ||
+                   std::filesystem::exists("/opt/lilith/models/kokoro-en-v0_19/model.onnx");
+  st.sileroVadReady = (!vad_staged.empty() && std::filesystem::exists(vad_staged)) ||
+                      std::filesystem::exists("/opt/lilith/models/silero_vad.onnx");
 #endif
   return st;
 }

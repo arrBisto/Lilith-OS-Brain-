@@ -8,7 +8,7 @@
 namespace lilith::uds {
 
 inline constexpr const char* kAbstractNamespace = "@lilith_brain_uds";
-inline constexpr const char* kFallbackSocketName = "lilith_brain.sock";
+inline constexpr const char* kFallbackSocketName = "lilith_brain_uds.sock";
 inline constexpr const char* kEngineName = "lilith-cpp-brain";
 inline constexpr const char* kEngineVersion = "1.0";
 
@@ -45,6 +45,8 @@ struct InferRequest {
   std::string activeProjectName;
   std::string workspaceRoot;
   bool soulBanterEnabled = false;
+  bool lilithNsfw = false;
+  bool unrestrictedMode = false;
   bool thermalThrottled = false;
   bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
   int loopBreakerMaxAttempts = 3;
@@ -116,6 +118,9 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.activeProjectName = safe_val<std::string>(j, "activeProjectName", "");
   req.workspaceRoot = safe_val<std::string>(j, "workspaceRoot", "");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
+  req.lilithNsfw = safe_val<bool>(j, "lilithNsfw", false);
+  req.unrestrictedMode = safe_val<bool>(j, "unrestrictedMode", false);
+  if (req.lilithNsfw) req.soulBanterEnabled = true;
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
   req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
   req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);

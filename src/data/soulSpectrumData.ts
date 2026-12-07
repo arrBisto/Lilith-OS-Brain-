@@ -19,6 +19,7 @@ export type WitMode =
   | 'Dirty Innuendo'
   | 'Blunt Profanity'
   | 'Chaotic Tease'
+  | 'Sassy'
   | 'Locked In';
 
 export type UserMood = 'Neutral' | 'Happy' | 'Sad' | 'Joking' | 'Angry' | 'Flirty';
@@ -57,6 +58,7 @@ export const WIT_MODES: Array<{ id: WitMode; pitchBias: number; tempoBias: numbe
   { id: 'Dirty Innuendo', pitchBias: 0.98, tempoBias: 0.95, promptCue: 'adult flirting, double entendres, filthy puns & NSFW teasing' },
   { id: 'Blunt Profanity', pitchBias: 1.01, tempoBias: 1.04, promptCue: 'casual swearing/cussing like a real foul-mouthed friend' },
   { id: 'Chaotic Tease', pitchBias: 1.06, tempoBias: 1.08, promptCue: 'feral teasing, snappy roasts & unhinged puns' },
+  { id: 'Sassy', pitchBias: 1.03, tempoBias: 1.06, promptCue: 'sharp, confident attitude, snappy comebacks & playful eye-rolls' },
   { id: 'Locked In', pitchBias: 0.99, tempoBias: 1.02, promptCue: 'locked in strictly on code, bugs, build & execution' },
 ];
 
@@ -161,6 +163,16 @@ export const PERSONALITY_PRESETS: PersonalityPreset[] = [
     defaultBanter: true,
     defaultWit: 'Chaotic Tease',
   },
+  {
+    id: 'sassy-diva',
+    name: 'Sassy',
+    summary: 'Quick-witted, confident snap, playful eye-rolls, and sharp teasing comebacks.',
+    baseline: { valence: 0.42, arousal: 0.72, dominance: 0.85, playfulness: 0.84, affection: 0.44, focus: 0.58 },
+    halfLifeMin: 30,
+    mirrorGain: 0.78,
+    defaultBanter: true,
+    defaultWit: 'Sassy',
+  },
 ];
 
 export const EMOTION_SPECTRUM: EmotionCentroid[] = [
@@ -177,7 +189,7 @@ export const EMOTION_SPECTRUM: EmotionCentroid[] = [
   { id: 'mischievous', label: 'Mischievous', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.60, arousal: 0.70, dominance: 0.70, playfulness: 0.94, affection: 0.52, focus: 0.52 }, pitchScale: 1.04, timeRatio: 1.06, cue: 'quick, conspiratorial' },
   { id: 'bashful', label: 'Bashful', family: 'Playful & Spicy', requiresBanter: false, vector: { valence: 0.44, arousal: 0.52, dominance: 0.12, playfulness: 0.42, affection: 0.82, focus: 0.40 }, pitchScale: 1.06, timeRatio: 0.94, cue: 'soft hesitation, shy pause' },
   { id: 'coy', label: 'Coy', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.56, arousal: 0.48, dominance: 0.32, playfulness: 0.74, affection: 0.85, focus: 0.38 }, pitchScale: 1.04, timeRatio: 0.95, cue: 'playful understatement' },
-  { id: 'sassy', label: 'Sassy', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.42, arousal: 0.72, dominance: 0.85, playfulness: 0.84, affection: 0.44, focus: 0.58 }, pitchScale: 1.03, timeRatio: 1.07, cue: 'sharp, confident snap' },
+  { id: 'sassy', label: 'Sassy', family: 'Playful & Spicy', requiresBanter: false, vector: { valence: 0.42, arousal: 0.72, dominance: 0.85, playfulness: 0.84, affection: 0.44, focus: 0.58 }, pitchScale: 1.03, timeRatio: 1.07, cue: 'sharp, confident snap' },
   { id: 'teasing', label: 'Teasing', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.64, arousal: 0.62, dominance: 0.68, playfulness: 0.88, affection: 0.72, focus: 0.48 }, pitchScale: 1.03, timeRatio: 1.02, cue: 'knowing amusement' },
   { id: 'amused', label: 'Amused', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.72, arousal: 0.56, dominance: 0.58, playfulness: 0.86, affection: 0.54, focus: 0.42 }, pitchScale: 1.04, timeRatio: 1.03, cue: 'warm, genuinely amused grin' },
   { id: 'smug', label: 'Smug', family: 'Playful & Spicy', requiresBanter: true, vector: { valence: 0.50, arousal: 0.58, dominance: 0.88, playfulness: 0.78, affection: 0.40, focus: 0.62 }, pitchScale: 0.98, timeRatio: 0.98, cue: 'knowing, slightly cocky smirk' },

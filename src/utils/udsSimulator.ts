@@ -66,6 +66,12 @@ export function validateNdjsonPacket(
       if (!['Relay', 'Parallel', 'Hybrid', 'Failover'].includes(parsed.swarmMode as string)) {
         return { valid: false, note: 'swarmMode must be Relay | Parallel | Hybrid | Failover' };
       }
+      if (parsed.lilithNsfw !== undefined && typeof parsed.lilithNsfw !== 'boolean') {
+        return { valid: false, note: 'lilithNsfw must be boolean when provided' };
+      }
+      if (parsed.unrestrictedMode !== undefined && typeof parsed.unrestrictedMode !== 'boolean') {
+        return { valid: false, note: 'unrestrictedMode must be boolean when provided' };
+      }
     }
 
     if (parsed.type === 'VAULT_SECRET_RESPONSE') {

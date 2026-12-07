@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -29,6 +30,9 @@ class UdsServer {
   bool bind_and_listen();
   void run_accept_loop();
   void request_stop();
+
+  static void mark_signal_stop() noexcept { s_signal_stop_ = 1; }
+  static bool signal_stop_requested() noexcept { return s_signal_stop_ != 0; }
 
   void send_line(const std::shared_ptr<ClientSession>& session, const std::string& ndjson_line);
   VaultSecretResponse request_vault_secret(
@@ -69,6 +73,8 @@ class UdsServer {
   std::unordered_map<std::string, std::promise<DeviceActionResponse>> pending_actions_;
   std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>> cancel_flags_;
   std::thread sleep_thread_;
+  std::string bound_fs_path_;
+  inline static volatile std::sig_atomic_t s_signal_stop_{0};
 };
 
 }  // namespace lilith::uds

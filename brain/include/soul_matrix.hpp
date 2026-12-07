@@ -57,6 +57,7 @@ enum class WitMode {
   DirtyInnuendo,
   BluntProfanity,
   ChaoticTease,
+  Sassy,
   LockedIn,
 };
 
@@ -164,7 +165,7 @@ inline constexpr std::array<EmotionCentroid, 40> kEmotionSpectrum = {{
     {"mischievous", "Mischievous", true, {0.60f, 0.70f, 0.70f, 0.94f, 0.52f, 0.52f}, 1.04f, 1.06f, "quick, conspiratorial"},
     {"bashful", "Bashful", false, {0.44f, 0.52f, 0.12f, 0.42f, 0.82f, 0.40f}, 1.06f, 0.94f, "soft hesitation, shy pause"},
     {"coy", "Coy", true, {0.56f, 0.48f, 0.32f, 0.74f, 0.85f, 0.38f}, 1.04f, 0.95f, "playful understatement"},
-    {"sassy", "Sassy", true, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
+    {"sassy", "Sassy", false, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
     {"teasing", "Teasing", true, {0.64f, 0.62f, 0.68f, 0.88f, 0.72f, 0.48f}, 1.03f, 1.02f, "knowing amusement"},
     {"amused", "Amused", true, {0.72f, 0.56f, 0.58f, 0.86f, 0.54f, 0.42f}, 1.04f, 1.03f, "warm, genuinely amused grin"},
     {"smug", "Smug", true, {0.50f, 0.58f, 0.88f, 0.78f, 0.40f, 0.62f}, 0.98f, 0.98f, "knowing, slightly cocky smirk"},

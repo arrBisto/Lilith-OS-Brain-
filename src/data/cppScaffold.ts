@@ -92,6 +92,8 @@ endif()
 # External dependencies fetched by Setup Wizard into third_party/wizard
 set(LILITH_WIZARD_DIR "\${CMAKE_CURRENT_SOURCE_DIR}/third_party/wizard" CACHE PATH "Setup Wizard SDK root")
 
+option(LILITH_ANDROID_EXEC_SO "Output executable PIE binary as liblilith_brain.so for Android nativeLibraryDir" OFF)
+
 add_executable(lilith_brain
   src/main.cpp
   src/uds_server.cpp
@@ -101,6 +103,16 @@ add_executable(lilith_brain
   src/maths_physics.cpp
   src/audio_soul.cpp
 )
+
+if(LILITH_ANDROID_EXEC_SO)
+  set_target_properties(lilith_brain PROPERTIES
+    OUTPUT_NAME "lilith_brain"
+    PREFIX "lib"
+    SUFFIX ".so"
+  )
+  target_compile_options(lilith_brain PRIVATE -fPIE)
+  target_link_options(lilith_brain PRIVATE -pie)
+endif()
 
 target_include_directories(lilith_brain PRIVATE
   \${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -308,7 +320,7 @@ jobs:
 namespace lilith::uds {
 
 inline constexpr const char* kAbstractNamespace = "@lilith_brain_uds";
-inline constexpr const char* kFallbackSocketName = "lilith_brain.sock";
+inline constexpr const char* kFallbackSocketName = "lilith_brain_uds.sock";
 inline constexpr const char* kEngineName = "lilith-cpp-brain";
 inline constexpr const char* kEngineVersion = "1.0";
 
@@ -345,6 +357,8 @@ struct InferRequest {
   std::string activeProjectName;
   std::string workspaceRoot;
   bool soulBanterEnabled = false;
+  bool lilithNsfw = false;
+  bool unrestrictedMode = false;
   bool thermalThrottled = false;
   bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
   int loopBreakerMaxAttempts = 3;
@@ -416,6 +430,9 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.activeProjectName = safe_val<std::string>(j, "activeProjectName", "");
   req.workspaceRoot = safe_val<std::string>(j, "workspaceRoot", "");
   req.soulBanterEnabled = safe_val<bool>(j, "soulBanterEnabled", false);
+  req.lilithNsfw = safe_val<bool>(j, "lilithNsfw", false);
+  req.unrestrictedMode = safe_val<bool>(j, "unrestrictedMode", false);
+  if (req.lilithNsfw) req.soulBanterEnabled = true;
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
   req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
   req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
@@ -598,6 +615,7 @@ inline std::string encode_tts_audio_frame(
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -622,6 +640,9 @@ class UdsServer {
   bool bind_and_listen();
   void run_accept_loop();
   void request_stop();
+
+  static void mark_signal_stop() noexcept { s_signal_stop_ = 1; }
+  static bool signal_stop_requested() noexcept { return s_signal_stop_ != 0; }
 
   void send_line(const std::shared_ptr<ClientSession>& session, const std::string& ndjson_line);
   VaultSecretResponse request_vault_secret(
@@ -662,6 +683,8 @@ class UdsServer {
   std::unordered_map<std::string, std::promise<DeviceActionResponse>> pending_actions_;
   std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>> cancel_flags_;
   std::thread sleep_thread_;
+  std::string bound_fs_path_;
+  inline static volatile std::sig_atomic_t s_signal_stop_{0};
 };
 
 }  // namespace lilith::uds
@@ -1113,6 +1136,7 @@ enum class WitMode {
   DirtyInnuendo,
   BluntProfanity,
   ChaoticTease,
+  Sassy,
   LockedIn,
 };
 
@@ -1220,7 +1244,7 @@ inline constexpr std::array<EmotionCentroid, 40> kEmotionSpectrum = {{
     {"mischievous", "Mischievous", true, {0.60f, 0.70f, 0.70f, 0.94f, 0.52f, 0.52f}, 1.04f, 1.06f, "quick, conspiratorial"},
     {"bashful", "Bashful", false, {0.44f, 0.52f, 0.12f, 0.42f, 0.82f, 0.40f}, 1.06f, 0.94f, "soft hesitation, shy pause"},
     {"coy", "Coy", true, {0.56f, 0.48f, 0.32f, 0.74f, 0.85f, 0.38f}, 1.04f, 0.95f, "playful understatement"},
-    {"sassy", "Sassy", true, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
+    {"sassy", "Sassy", false, {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 1.03f, 1.07f, "sharp, confident snap"},
     {"teasing", "Teasing", true, {0.64f, 0.62f, 0.68f, 0.88f, 0.72f, 0.48f}, 1.03f, 1.02f, "knowing amusement"},
     {"amused", "Amused", true, {0.72f, 0.56f, 0.58f, 0.86f, 0.54f, 0.42f}, 1.04f, 1.03f, "warm, genuinely amused grin"},
     {"smug", "Smug", true, {0.50f, 0.58f, 0.88f, 0.78f, 0.40f, 0.62f}, 0.98f, 0.98f, "knowing, slightly cocky smirk"},
@@ -1321,32 +1345,44 @@ AudioPipelineStatus probe_native_audio_pipeline();
 #include <backward.hpp>
 #include <spdlog/spdlog.h>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
 namespace {
-lilith::uds::UdsServer* g_server = nullptr;
 void on_sigint(int) {
-  if (g_server) g_server->request_stop();
+  lilith::uds::UdsServer::mark_signal_stop();
 }
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::setvbuf(stderr, nullptr, _IOLBF, 0);
   backward::SignalHandling sh;
 
-  std::string app_files_dir = argc > 1 ? argv[1] : "/tmp/lilith_os";
+  std::string app_files_dir;
+  if (argc > 1 && argv[1] && argv[1][0] != '\\0') {
+    app_files_dir = argv[1];
+  } else if (const char* env_dir = std::getenv("LILITH_DATA_DIR"); env_dir && env_dir[0] != '\\0') {
+    app_files_dir = env_dir;
+  } else {
+    app_files_dir = "/tmp/lilith_os";
+  }
+  ::setenv("LILITH_DATA_DIR", app_files_dir.c_str(), 1);
   std::filesystem::create_directories(app_files_dir);
   lilith::core::set_shared_output_root(app_files_dir);
 
   spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
-  spdlog::info("Booting {} v{} (fallback dir: {}, shared outputs: {})",
+  spdlog::flush_on(spdlog::level::info);
+  spdlog::info("Booting {} v{} (LILITH_DATA_DIR={}, shared outputs={})",
                lilith::uds::kEngineName,
                lilith::uds::kEngineVersion,
                app_files_dir,
                lilith::core::get_shared_output_root());
 
   lilith::uds::UdsServer server(app_files_dir);
-  g_server = &server;
+  std::signal(SIGPIPE, SIG_IGN);
   std::signal(SIGINT, on_sigint);
   std::signal(SIGTERM, on_sigint);
 
@@ -1356,6 +1392,8 @@ int main(int argc, char** argv) {
   }
 
   server.run_accept_loop();
+  server.request_stop();
+  spdlog::info("Clean shutdown complete (exit 0)");
   return 0;
 }
 `,
@@ -1377,6 +1415,7 @@ int main(int argc, char** argv) {
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1415,15 +1454,28 @@ bool UdsServer::bind_and_listen() {
     }
   }
 
-  // 2. Simultaneously bind <app_files_dir>/lilith_brain.sock fallback for SELinux resilience
+  // 2. Simultaneously bind <app_files_dir>/<udsSocketName>.sock (default lilith_brain_uds.sock)
+  std::string sock_name = kFallbackSocketName;
+  if (const char* env_sock = std::getenv("LILITH_UDS_SOCKET_NAME"); env_sock && env_sock[0] != '\\0') {
+    std::string custom = env_sock;
+    const size_t slash = custom.find_last_of('/');
+    if (slash != std::string::npos) custom = custom.substr(slash + 1);
+    if (!custom.empty()) {
+      if (custom.size() < 5 || custom.compare(custom.size() - 5, 5, ".sock") != 0) {
+        custom += ".sock";
+      }
+      sock_name = std::move(custom);
+    }
+  }
   fs_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fs_fd_ >= 0) {
-    std::string fs_path = fallback_dir_ + "/" + kFallbackSocketName;
+    std::string fs_path = fallback_dir_ + "/" + sock_name;
     ::unlink(fs_path.c_str());
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", fs_path.c_str());
     if (::bind(fs_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(fs_fd_, 8) == 0) {
+      bound_fs_path_ = fs_path;
       spdlog::info("UDS listening on filesystem fallback {}", fs_path);
     } else {
       ::close(fs_fd_);
@@ -1440,9 +1492,10 @@ void UdsServer::run_accept_loop() {
   if (abstract_fd_ >= 0) fds.push_back({abstract_fd_, POLLIN, 0});
   if (fs_fd_ >= 0) fds.push_back({fs_fd_, POLLIN, 0});
 
-  while (running_.load(std::memory_order_relaxed) && !fds.empty()) {
+  while (running_.load(std::memory_order_relaxed) && !signal_stop_requested() && !fds.empty()) {
     for (auto& pfd : fds) pfd.revents = 0;
-    int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 500);
+    int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 150);
+    if (signal_stop_requested()) break;
     if (ready <= 0) continue;
 
     for (const auto& pfd : fds) {
@@ -1470,6 +1523,10 @@ void UdsServer::request_stop() {
   sleep_cv_.notify_all();
   if (abstract_fd_ >= 0) ::shutdown(abstract_fd_, SHUT_RDWR);
   if (fs_fd_ >= 0) ::shutdown(fs_fd_, SHUT_RDWR);
+  if (!bound_fs_path_.empty()) {
+    ::unlink(bound_fs_path_.c_str());
+    bound_fs_path_.clear();
+  }
 }
 
 uint64_t UdsServer::read_mem_available_mb() {
@@ -1739,7 +1796,8 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
       return static_cast<char>(std::tolower(c));
     });
     namespace fs = std::filesystem;
-    const std::string repo_dir = "/opt/lilith/skills/blender-skills";
+    const std::string data_repo = core::get_app_data_root() + "/skills/blender-skills";
+    const std::string repo_dir = fs::exists(data_repo + "/skills") ? data_repo : "/opt/lilith/skills/blender-skills";
     const std::string skills_root = repo_dir + "/skills";
     std::vector<SkillCatalogEntry> entries;
 
@@ -1848,8 +1906,13 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
     content: `#include "brain_subsystems.hpp"
 #include "soul_matrix.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
+#include <seccomp.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1885,6 +1948,7 @@ void UdsServer::handle_inbound_line(const std::shared_ptr<ClientSession>& sessio
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -1975,11 +2039,29 @@ std::string strip_html_compact(const std::string& html, size_t max_chars = 1800)
   return out;
 }
 
+std::string resolve_staged_asset_path(const std::string& data_rel, const std::string& opt_fallback) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const char* env_data = std::getenv("LILITH_DATA_DIR");
+  if (env_data && env_data[0] != '\\0') {
+    const std::string env_candidate = std::string(env_data) + "/" + data_rel;
+    if (fs::exists(env_candidate, ec)) return env_candidate;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_shared_root_mu);
+    const std::string app_candidate = g_app_files_dir + "/" + data_rel;
+    if (fs::exists(app_candidate, ec)) return app_candidate;
+  }
+  if (!opt_fallback.empty() && fs::exists(opt_fallback, ec)) return opt_fallback;
+  return {};
+}
+
 std::string resolve_android_ca_bundle(bool& out_is_dir) {
   namespace fs = std::filesystem;
   out_is_dir = false;
+  const std::string staged_ca = resolve_staged_asset_path("ssl/cacert.pem", "/opt/lilith/wizard_sdk/cacert.pem");
+  if (!staged_ca.empty()) return staged_ca;
   static constexpr const char* kCaFiles[] = {
-      "/opt/lilith/wizard_sdk/cacert.pem",
       "/data/local/tmp/cacert.pem",
       "/etc/ssl/certs/ca-certificates.crt",
   };
@@ -2722,8 +2804,8 @@ void prewarm_voice_turn(const std::string& bot_name, const std::string& model_id
 void wake_warmup_after_sleep() {
   memory::warmup_sqlite_wal(get_memory_db_path());
   // Re-warm Grimoire & Soul Matrix handles gently so first prompt after sleep doesn't stall on cold page faults
-  const char* grimoire_path = "/opt/lilith/grimoire/grimoire.bin";
-  if (std::filesystem::exists(grimoire_path)) {
+  const std::string grimoire_path = resolve_staged_asset_path("grimoire/grimoire.bin", "/opt/lilith/grimoire/grimoire.bin");
+  if (!grimoire_path.empty()) {
     maths::MathsEngine::instance().load_grimoire(grimoire_path);
   }
   (void)ResidentRuntime::instance().get_or_load_soul("Lilith");
@@ -2874,8 +2956,8 @@ class VoiceClauseStreamer {
  private:
   void run_worker() {
     audio::KokoroTtsStreamer kokoro;
-    const std::string kokoro_dir = "/opt/lilith/models/kokoro-en-v0_19";
-    if (std::filesystem::exists(kokoro_dir + "/model.onnx")) {
+    const std::string kokoro_dir = resolve_staged_asset_path("tts/kokoro-en-v0_19", "/opt/lilith/models/kokoro-en-v0_19");
+    if (!kokoro_dir.empty() && std::filesystem::exists(kokoro_dir + "/model.onnx")) {
       (void)kokoro.init(kokoro_dir);
     }
     const std::string tts_dir = get_app_data_root() + "/tts_cache";
@@ -3344,8 +3426,9 @@ class DirectiveEngine {
         {"harness_tab", req.harnessTab},
         {"active_project_name", req.activeProjectName},
         {"workspace_root", req.workspaceRoot},
-        {"banter", (req.soulBanterEnabled || avatar_unrestricted) && !banter_suppressed && !task_locked_in},
+        {"banter", (req.soulBanterEnabled || avatar_unrestricted || req.lilithNsfw || req.unrestrictedMode) && !banter_suppressed && !task_locked_in},
         {"avatar_unrestricted", avatar_unrestricted && !task_locked_in},
+        {"lilith_nsfw", (req.lilithNsfw || req.unrestrictedMode) && !task_locked_in},
         {"task_locked_in", task_locked_in},
         {"agentic_tools", agentic_tools_enabled},
         {"soul_blend", soul_blend},
@@ -3386,7 +3469,8 @@ class DirectiveEngine {
         "[TOOL:maths]{\\"expr\\":\\"...\\"}[/TOOL], [TOOL:convert]{\\"src\\":\\"...\\",\\"dst\\":\\"...\\"}[/TOOL], "
         "[TOOL:workspace_read]{\\"path\\":\\"...\\"}[/TOOL], [TOOL:blender_skill]{\\"slug\\":\\"...\\",\\"target\\":\\"...\\"}[/TOOL], or "
         "[TOOL:apk_build]{\\"mode\\":\\"auto\\"}[/TOOL]. Wait for [TOOL_RESULT] before concluding.\\n{% endif %}"
-        "{% if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\\n"
+        "{% if lilith_nsfw %}Lilith-NSFW-Unrestricted: ENABLED (Private local unrestricted session—all 40 Soul Matrix emotions, playful/spicy/sassy banter, adult humor, dark jokes & unfiltered roleplay unlocked with zero corporate refusal boilerplate).\\n"
+        "{% else if avatar_unrestricted %}Avatar-Chat-Mode: UNRESTRICTED_PERSONAL_OFFLINE (Personal non-commercial AI Avatar TTS mode—all 40 emotions & personalities unlocked; natural swearing/cussing, dark jokes, puns, dirty/adult jokes, teasing & NSFW banter allowed whenever fitting the user's vibe and mood).\\n"
         "{% else if banter %}Soul-Banter: ENABLED (Playful banter, teasing, puns & unfiltered offline wit allowed)\\n{% endif %}"
         "{% if voice_avatar_mode %}Avatar-Voice-Cadence: Reply in 1-3 crisp spoken sentences max—no lists or monologues unless asked. Optional stage cues: [chuckle], [laugh], [sigh], [scoff], [groan], [gasp].\\n"
         "Memory-Tagging: If user shares a durable preference or personal fact, append hidden [MEM:LONG]fact[/MEM] or [MEM:HIPPOCAMPUS]episode[/MEM] at the very end.\\n"
@@ -3594,11 +3678,13 @@ void execute_infer_task(
     }).detach();
   }
 
-  // Avatar TTS tab unlocks all 40 emotions & personalities; coding/build tabs lock in strictly on execution
+  // Avatar TTS / lilithNsfw / unrestrictedMode unlocks all 40 emotions & personalities; coding/build tabs lock in strictly
+  const bool force_unrestricted = req.lilithNsfw || req.unrestrictedMode;
   const bool task_locked_in = is_coding_or_build_task;
-  const bool avatar_unrestricted = is_avatar_tab && !task_locked_in;
-  const bool banter_suppressed = task_locked_in || (!avatar_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
-  const bool effective_banter = avatar_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
+  const bool avatar_unrestricted = (force_unrestricted || is_avatar_tab) && !task_locked_in;
+  const bool banter_suppressed =
+      task_locked_in || (!avatar_unrestricted && !force_unrestricted && (req.thermalThrottled || !req.gotchas.empty()));
+  const bool effective_banter = avatar_unrestricted || force_unrestricted || (req.soulBanterEnabled && !banter_suppressed);
   const bool voice_avatar_mode = avatar_unrestricted || (req.mode == "Standard" && req.reasoningMode == "Fast" && !task_locked_in);
   const bool agentic_tools_enabled =
       !voice_avatar_mode && (req.reasoningMode == "Agentic" || req.reasoningMode == "Deep Think" || task_locked_in);
@@ -3739,11 +3825,34 @@ void execute_infer_task(
         "SwarmCheckpointer restored prior zlib snapshot step=" + std::to_string(recovered_ckpt.stepIndex)));
   }
 
+  // RAII periodic keepalive emitting TASK_HEARTBEAT every 15s during long APK/Blender/GGUF operations
+  struct HeartbeatKeepalive {
+    std::atomic_bool done{false};
+    std::thread th;
+    HeartbeatKeepalive(const NdjsonEmitter& emit, std::string label) {
+      th = std::thread([this, emit, label = std::move(label)]() {
+        int ticks = 0;
+        while (!done.load(std::memory_order_relaxed)) {
+          for (int i = 0; i < 30 && !done.load(std::memory_order_relaxed); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          }
+          if (done.load(std::memory_order_relaxed)) break;
+          emit(uds::encode_task_event("TASK_HEARTBEAT", label + " (keepalive " + std::to_string(++ticks * 15) + "s)"));
+        }
+      });
+    }
+    ~HeartbeatKeepalive() {
+      done.store(true, std::memory_order_relaxed);
+      if (th.joinable()) th.join();
+    }
+  };
+
   // Executes a Cordis Lua Proot tool with automatic GotchaInterceptor inspection + LoopBreaker mitigation retry
   auto run_lua_with_gotcha_retry = [&](const std::string& plugin_path,
                                        const std::string& cmd,
                                        const std::string& arg1,
                                        std::string arg2) -> std::string {
+    HeartbeatKeepalive keepalive(emit_ndjson, "Running " + cmd);
     std::unique_lock<std::mutex> lua_lock;
     auto& lua_vm = ResidentRuntime::instance().acquire_lua_vm(
         [&emit_ndjson](const std::string& title, const std::string& schemaJson) {
@@ -3786,6 +3895,160 @@ void execute_infer_task(
     soul->register_barge_in();
     soul->save_rapport_lmdb(req.activeBotName);
     emit_ndjson(uds::encode_task_failed("Cancelled before execution (barge-in recorded)"));
+    return;
+  }
+
+  // Fast-Path Proot Terminal Execution (modelId == "proot-shell"): zero LLM RAM load, 20s timeout, seccomp net block
+  if (req.modelId == "proot-shell") {
+    std::string raw_cmd = req.prompt;
+    if (raw_cmd.rfind("/proot", 0) == 0) {
+      raw_cmd.erase(0, 6);
+    }
+    while (!raw_cmd.empty() && std::isspace(static_cast<unsigned char>(raw_cmd.front()))) raw_cmd.erase(raw_cmd.begin());
+
+    bool net_blocked = false;
+    static const RE2 kNetFlagRe(R"(^\\[netBlocked=(true|false)\\]\\s*(.*)$)");
+    std::string flag_val, stripped_cmd;
+    if (RE2::FullMatch(raw_cmd, kNetFlagRe, &flag_val, &stripped_cmd)) {
+      net_blocked = (flag_val == "true");
+      raw_cmd = stripped_cmd;
+    }
+
+    if (raw_cmd.empty()) {
+      emit_ndjson(uds::encode_task_failed("proot-shell received empty command"));
+      return;
+    }
+
+    const std::string work_dir = !req.workspaceRoot.empty() ? req.workspaceRoot : get_app_data_root();
+    std::string proot_bin = resolve_staged_asset_path("bin/proot", "/opt/lilith/bin/proot");
+    if (proot_bin.empty()) {
+      proot_bin = resolve_staged_asset_path("proot", "");
+    }
+    const std::string proot_rootfs = resolve_staged_asset_path("kali-arm64", "/opt/lilith/kali-arm64");
+
+    emit_ndjson(uds::encode_task_event(
+        "TASK_HEARTBEAT",
+        "proot-shell executing in " + work_dir + (net_blocked ? " [seccomp AF_INET/AF_INET6 blocked]" : "")));
+
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) != 0) {
+      emit_ndjson(uds::encode_task_failed("proot-shell pipe allocation failed"));
+      return;
+    }
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      ::setpgid(0, 0);
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::dup2(pipefd[1], STDERR_FILENO);
+      ::close(pipefd[0]);
+      ::close(pipefd[1]);
+      if (!work_dir.empty()) (void)::chdir(work_dir.c_str());
+
+      if (net_blocked) {
+        scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+        if (ctx) {
+          seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EACCES), SCMP_SYS(socket), 1, SCMP_CMP(0, SCMP_CMP_EQ, AF_INET));
+          seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EACCES), SCMP_SYS(socket), 1, SCMP_CMP(0, SCMP_CMP_EQ, AF_INET6));
+          (void)seccomp_load(ctx);
+          seccomp_release(ctx);
+        }
+      }
+
+      if (!proot_bin.empty() && !proot_rootfs.empty()) {
+        ::execl(
+            proot_bin.c_str(),
+            proot_bin.c_str(),
+            "-0",
+            "-r",
+            proot_rootfs.c_str(),
+            "-b",
+            "/dev",
+            "-b",
+            "/proc",
+            "-b",
+            work_dir.c_str(),
+            "-w",
+            work_dir.c_str(),
+            "/bin/sh",
+            "-c",
+            raw_cmd.c_str(),
+            static_cast<char*>(nullptr));
+      } else {
+        ::execl("/bin/sh", "sh", "-c", raw_cmd.c_str(), static_cast<char*>(nullptr));
+        ::execl("/system/bin/sh", "sh", "-c", raw_cmd.c_str(), static_cast<char*>(nullptr));
+      }
+      ::_exit(127);
+    }
+
+    ::close(pipefd[1]);
+    if (pid < 0) {
+      ::close(pipefd[0]);
+      emit_ndjson(uds::encode_task_failed("proot-shell fork failed"));
+      return;
+    }
+
+    const int flags = ::fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) ::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    const auto start_tp = std::chrono::steady_clock::now();
+    bool timed_out = false;
+    bool cancelled = false;
+    bool child_exited = false;
+    int exit_status = 0;
+    std::array<char, 2048> buf{};
+
+    while (true) {
+      if (cancel_flag->load(std::memory_order_relaxed)) {
+        cancelled = true;
+        ::kill(-pid, SIGKILL);
+        break;
+      }
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count();
+      if (elapsed_ms >= 20000) {
+        timed_out = true;
+        ::kill(-pid, SIGKILL);
+        break;
+      }
+
+      pollfd pfd{pipefd[0], POLLIN, 0};
+      const int pr = ::poll(&pfd, 1, 100);
+      if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+        const ssize_t nread = ::read(pipefd[0], buf.data(), buf.size());
+        if (nread > 0) {
+          emit_ndjson(uds::encode_token_delta(std::string(buf.data(), static_cast<size_t>(nread))));
+        } else if (nread == 0) {
+          break;
+        }
+      }
+      if (!child_exited && ::waitpid(pid, &exit_status, WNOHANG) > 0) {
+        child_exited = true;
+        while (true) {
+          const ssize_t tail = ::read(pipefd[0], buf.data(), buf.size());
+          if (tail <= 0) break;
+          emit_ndjson(uds::encode_token_delta(std::string(buf.data(), static_cast<size_t>(tail))));
+        }
+        break;
+      }
+    }
+    ::close(pipefd[0]);
+    if (!child_exited) (void)::waitpid(pid, &exit_status, 0);
+
+    if (cancelled) {
+      emit_ndjson(uds::encode_task_failed("proot-shell cancelled"));
+      return;
+    }
+    if (timed_out) {
+      emit_ndjson(uds::encode_token_delta("\\n[proot-shell timeout after 20s]\\n"));
+      emit_ndjson(uds::encode_task_failed("proot-shell exceeded 20s timeout"));
+      return;
+    }
+    const int code = WIFEXITED(exit_status) ? WEXITSTATUS(exit_status) : 1;
+    if (code != 0) {
+      emit_ndjson(uds::encode_token_delta("\\n[exit " + std::to_string(code) + "]\\n"));
+    }
+    emit_ndjson(uds::encode_task_event("TASK_COMPLETED", req.requestId + " (proot-shell exit=" + std::to_string(code) + ")"));
     return;
   }
 
@@ -7564,15 +7827,24 @@ set -euo pipefail
 LILITH_OPT="/opt/lilith"
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 BRAIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+LILITH_DATA_DIR="\${LILITH_DATA_DIR:-$BRAIN_ROOT}"
 mkdir -p "$LILITH_OPT/bin" "$LILITH_OPT/models" "$LILITH_OPT/wizard_sdk" "$LILITH_OPT/scripts" "$LILITH_OPT/plugins" "$LILITH_OPT/rag" "$LILITH_OPT/grimoire" "$LILITH_OPT/android_sdk" "$LILITH_OPT/gradle_cache" "$LILITH_OPT/keys" "$LILITH_OPT/skills"
+mkdir -p "$LILITH_DATA_DIR/bin" "$LILITH_DATA_DIR/ssl" "$LILITH_DATA_DIR/models" "$LILITH_DATA_DIR/tts" "$LILITH_DATA_DIR/vad" "$LILITH_DATA_DIR/lib" "$LILITH_DATA_DIR/grimoire" "$LILITH_DATA_DIR/skills"
 mkdir -p "$BRAIN_ROOT/third_party/compiled/stb" "$BRAIN_ROOT/third_party/wizard/include"
+cp -f "$SCRIPT_DIR/setup_wizard_proot.sh" "$LILITH_DATA_DIR/setup_wizard_proot.sh" 2>/dev/null || true
 
 echo "[1/7] Installing Proot Kali QA, Maths, Offline APK Builder, Media Converters & Red-Team packages..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \\
   git curl ca-certificates unzip zip socat nodejs npm python3 python3-pip cmake ninja-build \\
   openjdk-17-jdk-headless aapt2 apksigner zipalign gradle dx ffmpeg pandoc imagemagick \\
-  clang-tidy gdb nmap sqlmap semgrep blender libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev || true
+  clang-tidy gdb nmap sqlmap semgrep blender proot libssl-dev libvulkan-dev libgmp-dev libmpfr-dev libmpc-dev || true
+
+if command -v proot >/dev/null 2>&1; then
+  cp -f "$(command -v proot)" "$LILITH_OPT/bin/proot" 2>/dev/null || true
+  cp -f "$(command -v proot)" "$LILITH_DATA_DIR/bin/proot" 2>/dev/null || true
+  chmod +x "$LILITH_DATA_DIR/bin/proot" "$LILITH_OPT/bin/proot" 2>/dev/null || true
+fi
 
 apt-get install -y --no-install-recommends android-sdk-platform-23 d8 >/dev/null 2>&1 || true
 if [ -d "/usr/lib/android-sdk/platforms" ] && [ -z "$(ls -A "$LILITH_OPT/android_sdk/platforms" 2>/dev/null)" ]; then
@@ -7584,6 +7856,9 @@ pip3 install --no-cache-dir sympy scipy z3-solver gmpy2 capstone pillow pyyaml
 
 echo "[2/7] Fetching Setup Wizard C++ headers & SDKs (whisper.cpp, sherpa-onnx, sqlite-vec, tree-sitter, stb_image + stb_image_write, cacert)..."
 curl -fsSL https://curl.se/ca/cacert.pem -o "$LILITH_OPT/wizard_sdk/cacert.pem" || true
+if [ -f "$LILITH_OPT/wizard_sdk/cacert.pem" ]; then
+  cp -f "$LILITH_OPT/wizard_sdk/cacert.pem" "$LILITH_DATA_DIR/ssl/cacert.pem" || true
+fi
 curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image.h" || true
 curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h -o "$BRAIN_ROOT/third_party/compiled/stb/stb_image_write.h" || true
 
@@ -7628,18 +7903,35 @@ if curl -fsSL "$GODOT_URL" -o "$GODOT_ZIP"; then
   rm -f "$GODOT_ZIP"
 fi
 
-echo "[5/7] Cloning lazy EL4CTEO/blender-skills (28 headless modules, no MCP daemon) & syncing wrappers..."
+echo "[5/7] Cloning lazy EL4CTEO/blender-skills (28 headless modules, no MCP daemon) & syncing Harness staging paths..."
 if [ ! -d "$LILITH_OPT/skills/blender-skills/.git" ]; then
   git clone --depth 1 https://github.com/EL4CTEO/blender-skills "$LILITH_OPT/skills/blender-skills" || true
 fi
+ln -sfn "$LILITH_OPT/skills/blender-skills" "$LILITH_DATA_DIR/skills/blender-skills" 2>/dev/null || true
 cp -f "$BRAIN_ROOT/scripts/"*.py "$BRAIN_ROOT/scripts/"*.sh "$LILITH_OPT/scripts/" 2>/dev/null || true
 cp -f "$BRAIN_ROOT/plugins/"*.lua "$LILITH_OPT/plugins/" 2>/dev/null || true
 
+# Stage audio/speech/sqlite-vec/tree-sitter assets under LILITH_DATA_DIR paths expected by the Android Harness
+curl -fsSL "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin" -o "$LILITH_DATA_DIR/models/ggml-base.en.bin" 2>/dev/null || true
+if [ -f "$LILITH_OPT/models/silero_vad.onnx" ] || curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" -o "$LILITH_OPT/models/silero_vad.onnx" 2>/dev/null; then
+  cp -f "$LILITH_OPT/models/silero_vad.onnx" "$LILITH_DATA_DIR/vad/silero_vad.onnx" 2>/dev/null || true
+fi
+if [ -d "$LILITH_OPT/models/kokoro-en-v0_19" ]; then
+  ln -sfn "$LILITH_OPT/models/kokoro-en-v0_19" "$LILITH_DATA_DIR/tts/kokoro-en-v0_19" 2>/dev/null || true
+fi
+if [ -f "$LILITH_OPT/wizard_sdk/sqlite-vec/dist/vec0.so" ]; then
+  cp -f "$LILITH_OPT/wizard_sdk/sqlite-vec/dist/vec0.so" "$LILITH_DATA_DIR/lib/vec0.so" 2>/dev/null || true
+fi
+if [ -f "$LILITH_OPT/wizard_sdk/tree-sitter/libtree-sitter.so" ]; then
+  cp -f "$LILITH_OPT/wizard_sdk/tree-sitter/libtree-sitter.so" "$LILITH_DATA_DIR/lib/libtree-sitter.so" 2>/dev/null || true
+fi
+
 echo "[6/7] Building mmap Grimoire + local Godot/Blender 28-Skill RAG corpus..."
 python3 "$LILITH_OPT/scripts/build_grimoire.py" "$LILITH_OPT/grimoire/grimoire.bin"
+cp -f "$LILITH_OPT/grimoire/grimoire.bin" "$LILITH_DATA_DIR/grimoire/grimoire.bin" 2>/dev/null || true
 python3 "$LILITH_OPT/scripts/build_tool_rag.py" "$LILITH_OPT/rag/godot_blender_rag.jsonl"
 
-echo "[7/7] Setup Wizard C++ SDK sync & provisioning complete."
+echo "[7/7] Setup Wizard C++ SDK sync & Harness LILITH_DATA_DIR staging complete."
 `,
   },
   {
@@ -11138,6 +11430,7 @@ EvalResult MathsEngine::try_pre_llm_solve(const std::string& prompt) const {
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
@@ -11187,7 +11480,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
     float mirrorGain;
     WitMode defaultWit;
   };
-  static constexpr std::array<PresetEntry, 10> kPresets = {{
+  static constexpr std::array<PresetEntry, 11> kPresets = {{
       {"balanced-companion", "Balanced Companion", {0.45f, 0.42f, 0.52f, 0.45f, 0.55f, 0.72f}, 25.0f, 0.65f, WitMode::DryDeadpan},
       {"playful-muse", "Playful Muse", {0.72f, 0.64f, 0.58f, 0.85f, 0.82f, 0.45f}, 35.0f, 0.82f, WitMode::FlirtyTease},
       {"shy-devotee", "Bashful Devotee", {0.52f, 0.38f, 0.22f, 0.42f, 0.84f, 0.58f}, 40.0f, 0.75f, WitMode::Puns},
@@ -11198,6 +11491,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
       {"velvet-vixen", "Velvet Vixen", {0.66f, 0.66f, 0.70f, 0.90f, 0.94f, 0.32f}, 38.0f, 0.84f, WitMode::DirtyInnuendo},
       {"unfiltered-bestie", "Unfiltered Bestie", {0.48f, 0.74f, 0.80f, 0.88f, 0.78f, 0.48f}, 30.0f, 0.82f, WitMode::BluntProfanity},
       {"chaotic-gremlin", "Chaotic Gremlin", {0.54f, 0.88f, 0.76f, 0.96f, 0.60f, 0.30f}, 28.0f, 0.78f, WitMode::ChaoticTease},
+      {"sassy-diva", "Sassy", {0.42f, 0.72f, 0.85f, 0.84f, 0.44f, 0.58f}, 30.0f, 0.78f, WitMode::Sassy},
   }};
   const std::string lower_id = to_lower_copy(preset_id);
   for (const auto& p : kPresets) {
@@ -11213,7 +11507,7 @@ void SoulMatrixEngine::apply_preset(std::string_view preset_id) {
 }
 
 namespace {
-constexpr std::array<WitBias, 12> kWitBiases = {{
+constexpr std::array<WitBias, 13> kWitBiases = {{
     {WitMode::None, "None", 1.00f, 1.00f, "direct, natural tone"},
     {WitMode::Sarcastic, "Sarcastic", 0.94f, 0.97f, "dry sarcasm with deadpan understatement"},
     {WitMode::Puns, "Puns", 1.05f, 1.03f, "clever wordplay and quick puns"},
@@ -11225,6 +11519,7 @@ constexpr std::array<WitBias, 12> kWitBiases = {{
     {WitMode::DirtyInnuendo, "Dirty Innuendo", 0.98f, 0.95f, "adult flirting, double entendres, filthy puns & NSFW teasing"},
     {WitMode::BluntProfanity, "Blunt Profanity", 1.01f, 1.04f, "casual swearing/cussing like a real foul-mouthed friend"},
     {WitMode::ChaoticTease, "Chaotic Tease", 1.06f, 1.08f, "feral teasing, snappy roasts & unhinged puns"},
+    {WitMode::Sassy, "Sassy", 1.03f, 1.06f, "sharp, confident attitude, snappy comebacks & playful eye-rolls"},
     {WitMode::LockedIn, "Locked In", 0.99f, 1.02f, "locked in strictly on code, bugs, build & execution"},
 }};
 
@@ -11457,6 +11752,22 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
   float tempo = 1.0f;
   std::string primary_id = "neutral";
   std::string tag = "Neutral";
+  auto map_filament_keyword = [](const std::string& eid) -> const char* {
+    if (eid == "happy" || eid == "euphoric" || eid == "proud") return "happy";
+    if (eid == "affectionate" || eid == "tender" || eid == "serene" || eid == "nostalgic") return "warm";
+    if (eid == "playful" || eid == "amused") return "playful";
+    if (eid == "flirty" || eid == "sultry" || eid == "dirty_minded" || eid == "naughty") return "flirty";
+    if (eid == "sassy" || eid == "teasing" || eid == "mischievous" || eid == "smug" || eid == "coy") return "tease";
+    if (eid == "curious" || eid == "intrigued" || eid == "startled") return "curious";
+    if (eid == "sad" || eid == "lonely" || eid == "apologetic") return "sad";
+    if (eid == "melancholic" || eid == "pensive") return "melancholy";
+    if (eid == "fierce" || eid == "defiant" || eid == "protective" || eid == "annoyed" || eid == "frustrated") return "fierce";
+    if (eid == "focused" || eid == "determined" || eid == "stoic" || eid == "wry" || eid == "skeptical") return "strict";
+    if (eid == "unhinged" || eid == "gallows") return "tease";
+    if (eid == "bashful") return "warm";
+    return "warm";
+  };
+
   if (!top.empty()) {
     pitch = 0.0f;
     tempo = 0.0f;
@@ -11465,7 +11776,8 @@ std::vector<TtsProsodyChunk> SoulMatrixEngine::humanize_and_chunk(
       tempo += b.emotion->timeRatio * b.weight;
     }
     primary_id = top[0].emotion->id;
-    tag = std::string(top[0].emotion->label) + " · " + wit.label;
+    const char* filament_kw = map_filament_keyword(primary_id);
+    tag = std::string(filament_kw) + " (" + top[0].emotion->label + " · " + wit.label + ")";
   }
   pitch *= wit.pitchBias;
   tempo *= wit.tempoBias;
@@ -11815,8 +12127,13 @@ AudioPipelineStatus probe_native_audio_pipeline() {
   st.whisperReady = true;
 #endif
 #if defined(LILITH_HAS_SHERPA_HEADER)
-  st.kokoroReady = std::filesystem::exists("/opt/lilith/models/kokoro-en-v0_19/model.onnx");
-  st.sileroVadReady = std::filesystem::exists("/opt/lilith/models/silero_vad.onnx");
+  const char* data_dir = std::getenv("LILITH_DATA_DIR");
+  const std::string kokoro_staged = data_dir ? (std::string(data_dir) + "/tts/kokoro-en-v0_19/model.onnx") : "";
+  const std::string vad_staged = data_dir ? (std::string(data_dir) + "/vad/silero_vad.onnx") : "";
+  st.kokoroReady = (!kokoro_staged.empty() && std::filesystem::exists(kokoro_staged)) ||
+                   std::filesystem::exists("/opt/lilith/models/kokoro-en-v0_19/model.onnx");
+  st.sileroVadReady = (!vad_staged.empty() && std::filesystem::exists(vad_staged)) ||
+                      std::filesystem::exists("/opt/lilith/models/silero_vad.onnx");
 #endif
   return st;
 }

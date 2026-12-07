@@ -18,6 +18,8 @@ endif()
 # External dependencies fetched by Setup Wizard into third_party/wizard
 set(LILITH_WIZARD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wizard" CACHE PATH "Setup Wizard SDK root")
 
+option(LILITH_ANDROID_EXEC_SO "Output executable PIE binary as liblilith_brain.so for Android nativeLibraryDir" OFF)
+
 add_executable(lilith_brain
   src/main.cpp
   src/uds_server.cpp
@@ -27,6 +29,16 @@ add_executable(lilith_brain
   src/maths_physics.cpp
   src/audio_soul.cpp
 )
+
+if(LILITH_ANDROID_EXEC_SO)
+  set_target_properties(lilith_brain PROPERTIES
+    OUTPUT_NAME "lilith_brain"
+    PREFIX "lib"
+    SUFFIX ".so"
+  )
+  target_compile_options(lilith_brain PRIVATE -fPIE)
+  target_link_options(lilith_brain PRIVATE -pie)
+endif()
 
 target_include_directories(lilith_brain PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include

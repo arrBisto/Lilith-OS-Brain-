@@ -41,6 +41,7 @@ type PresetId =
   | 'craft-vault'
   | 'loop-breaker'
   | 'screen-web'
+  | 'proot-shell'
   | 'active-project';
 
 const LOCAL_MODEL_OPTIONS = [
@@ -88,6 +89,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     'Inject inja rule presets\nHalt at 3 identical tool failures\nKeep REA & Craft Anything scoped to workspaceRoot'
   );
   const [soulBanterEnabled, setSoulBanterEnabled] = useState(false);
+  const [lilithNsfw, setLilithNsfw] = useState(false);
   const [thermalThrottled, setThermalThrottled] = useState(false);
   const [allowDeviceActions, setAllowDeviceActions] = useState(false);
   const [loopBreakerMaxAttempts, setLoopBreakerMaxAttempts] = useState(3);
@@ -282,6 +284,17 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
       setAllowDeviceActions(false);
       setActiveBotName('Lilith-CloudRouter');
       setPrompt('Compare ARM64 Vulkan ggml offload latencies and fall back to offline GGUF if cloud API key is unavailable.');
+    } else if (preset === 'proot-shell') {
+      setHarnessTab('coding');
+      setMode('Standard');
+      setReasoningMode('Fast');
+      setSwarmMode('Relay');
+      setModelId('proot-shell');
+      setThermalThrottled(false);
+      setSoulBanterEnabled(false);
+      setLilithNsfw(false);
+      setAllowDeviceActions(false);
+      setPrompt('/proot [netBlocked=true] uname -a && ls -la');
     } else if (preset === 'active-project') {
       setHarnessTab('projects');
       setMode('Craft');
@@ -304,11 +317,13 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     modelId,
     swarmMode,
     harnessTab,
-    soulPreset: harnessTab === 'avatar_chat' ? soulPreset : undefined,
-    witMode: harnessTab === 'avatar_chat' ? witMode : undefined,
+    soulPreset: harnessTab === 'avatar_chat' || lilithNsfw ? soulPreset : undefined,
+    witMode: harnessTab === 'avatar_chat' || lilithNsfw ? witMode : undefined,
     activeProjectName: activeProjectName.trim() || undefined,
     workspaceRoot: workspaceRoot.trim() || undefined,
-    soulBanterEnabled: harnessTab === 'avatar_chat' ? true : soulBanterEnabled,
+    soulBanterEnabled: harnessTab === 'avatar_chat' || lilithNsfw ? true : soulBanterEnabled,
+    lilithNsfw,
+    unrestrictedMode: lilithNsfw || harnessTab === 'avatar_chat',
     thermalThrottled,
     allowDeviceActions,
     loopBreakerMaxAttempts,
@@ -406,6 +421,26 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
         detail: `${reqId} · ${mode}/${reasoningMode}/${swarmMode} · ${coreInfo}`,
       });
     });
+
+    if (modelId === 'proot-shell') {
+      const netBlocked = prompt.includes('[netBlocked=true]');
+      schedule(180, () => {
+        emitInbound({
+          type: 'TASK_HEARTBEAT',
+          detail: `proot-shell executing in ${workspaceRoot || '$LILITH_DATA_DIR'}${netBlocked ? ' [seccomp AF_INET/AF_INET6 blocked]' : ''}`,
+        });
+      });
+      schedule(420, () => {
+        emitInbound({
+          type: 'TOKEN_DELTA',
+          delta: `Linux localhost 6.1.75-android14 aarch64 GNU/Linux\n[proot-shell] cwd=${workspaceRoot} netBlocked=${netBlocked}\n`,
+        });
+      });
+      schedule(720, () => {
+        emitInbound({ type: 'TASK_COMPLETED', detail: `${reqId} · proot-shell exited with status 0` });
+      });
+      return;
+    }
 
     if (prompt.toLowerCase().includes('loop breaker') || prompt.toLowerCase().includes('3-attempt')) {
       schedule(450, () => {
@@ -1071,7 +1106,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Endpoint order: <span className="font-mono">@lilith_brain_uds</span> then{' '}
-            <span className="font-mono">&lt;app_files_dir&gt;/lilith_brain.sock</span>
+            <span className="font-mono">&lt;app_files_dir&gt;/lilith_brain_uds.sock</span>
           </p>
         </div>
 
@@ -1097,7 +1132,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              lilith_brain.sock
+              lilith_brain_uds.sock
             </button>
           </div>
 
@@ -1149,6 +1184,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                   ['godot-cli', 'Godot CLI'],
                   ['active-project', 'Active Project'],
                   ['screen-web', 'Screen & Web Click'],
+                  ['proot-shell', 'Proot Terminal'],
                   ['rea', 'REA Proot'],
                   ['craft-vault', 'Craft + Vault'],
                   ['loop-breaker', 'Loop Breaker'],
@@ -1344,7 +1380,25 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
             />
           </label>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() =>
+                setLilithNsfw((v) => {
+                  const next = !v;
+                  if (next) setSoulBanterEnabled(true);
+                  return next;
+                })
+              }
+              className={`px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                lilithNsfw
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Lilith NSFW: {lilithNsfw ? 'On' : 'Off'}
+            </button>
+
             <button
               type="button"
               onClick={() => setSoulBanterEnabled((v) => !v)}
