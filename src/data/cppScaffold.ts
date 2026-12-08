@@ -231,7 +231,7 @@ endif()
     path: '.github/workflows/build-arm64.yml',
     language: 'bash',
     subsystem: '00 · GitHub Actions CI (ARM64 Android NDK)',
-    summary: 'Builds the standalone C++20 lilith_brain ARM64 binary using Android NDK r27c + Ninja (or auto-unzips lilith-os-brain-scaffold.zip if present) and uploads release artifacts.',
+    summary: 'Builds liblilith_brain.so (ARM64 ARMv8.2-A + Vulkan, ROG Phone 5s / Snapdragon 888+ safe) using Android NDK r27c + Ninja and publishes Release assets.',
     content: `name: Build Lilith-OS Brain (ARM64)
 
 on:
@@ -239,6 +239,9 @@ on:
     branches: [ main, master ]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android-arm64:
@@ -277,7 +280,7 @@ jobs:
           mkdir -p third_party/wizard/include third_party/compiled
           # Run scripts/setup_wizard_proot.sh --sdk-only in full CI when manifest mirrors are configured
 
-      - name: Configure CMake (aarch64-linux-android29 + i8mm + Vulkan)
+      - name: Configure CMake (aarch64-linux-android29 + ARMv8.2-A + Vulkan, ROG Phone 5s safe)
         working-directory: \${{ steps.locate.outputs.src_dir }}
         run: |
           cmake -B build -G Ninja \\
@@ -285,14 +288,15 @@ jobs:
             -DANDROID_ABI=arm64-v8a \\
             -DANDROID_PLATFORM=android-29 \\
             -DCMAKE_BUILD_TYPE=Release \\
-            -DLILITH_ARM_I8MM=ON \\
+            -DLILITH_ANDROID_EXEC_SO=ON \\
+            -DLILITH_ARM_I8MM=OFF \\
             -DLILITH_ENABLE_VULKAN=ON \\
             -DGGML_VULKAN=ON \\
             -DLILITH_ENABLE_SQLITE_VEC=ON \\
             -DLILITH_ENABLE_SHERPA_ONNX=ON \\
             -DLILITH_ENABLE_WHISPER=ON
 
-      - name: Compile lilith_brain
+      - name: Compile liblilith_brain.so
         working-directory: \${{ steps.locate.outputs.src_dir }}
         run: cmake --build build -j"$(nproc)" --target lilith_brain || echo "Note: link step requires Setup Wizard SDKs populated in third_party/wizard"
 
@@ -301,8 +305,22 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lilith-brain-arm64
-          path: \${{ steps.locate.outputs.src_dir }}/build/lilith_brain
+          path: |
+            \${{ steps.locate.outputs.src_dir }}/build/liblilith_brain.so
+            \${{ steps.locate.outputs.src_dir }}/scripts/setup_wizard_proot.sh
           if-no-files-found: warn
+
+      - name: Publish Brain GitHub Release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: brain-v1.0.\${{ github.run_number }}
+          name: Lilith-OS Brain v1.0.\${{ github.run_number }}
+          files: |
+            \${{ steps.locate.outputs.src_dir }}/build/liblilith_brain.so
+            \${{ steps.locate.outputs.src_dir }}/scripts/setup_wizard_proot.sh
+          fail_on_unmatched_files: false
+          generate_release_notes: true
 `,
   },
   {
