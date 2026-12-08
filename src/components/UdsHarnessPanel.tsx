@@ -79,6 +79,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
   const [harnessTab, setHarnessTab] = useState<HarnessTab>('agent_chat');
   const [soulPreset, setSoulPreset] = useState<string>('unfiltered-bestie');
   const [witMode, setWitMode] = useState<string>('Blunt Profanity');
+  const [voiceGender, setVoiceGender] = useState<string>('female');
   const [modelId, setModelId] = useState('Dolphin3.0-Qwen2.5-3b-Q4_K_M.gguf');
   const [activeProjectName, setActiveProjectName] = useState('lilith-avatar-stage');
   const [workspaceRoot, setWorkspaceRoot] = useState('/storage/emulated/0/LilithProjects/lilith-avatar-stage');
@@ -339,6 +340,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
     thermalThrottled,
     allowDeviceActions,
     loopBreakerMaxAttempts,
+    voiceGender,
     activeBotName,
     activeBotPrompt,
     activeDirectives: directivesText
@@ -1249,7 +1251,7 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
             />
           </label>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Harness Tab</span>
               <select
@@ -1297,6 +1299,27 @@ export const UdsHarnessPanel: React.FC<UdsHarnessPanelProps> = ({
                     {w.id}
                   </option>
                 ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Avatar Voice</span>
+              <select
+                value={voiceGender}
+                onChange={(e) => setVoiceGender(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                <option value="female">Female (Standard · af)</option>
+                <option value="af_bella">Female · Bella (af_bella)</option>
+                <option value="af_nicole">Female · Nicole (af_nicole)</option>
+                <option value="af_sarah">Female · Sarah (af_sarah)</option>
+                <option value="af_sky">Female · Sky (af_sky)</option>
+                <option value="bf_emma">Female · Emma UK (bf_emma)</option>
+                <option value="bf_isabella">Female · Isabella UK (bf_isabella)</option>
+                <option value="male">Male · Adam (am_adam)</option>
+                <option value="am_michael">Male · Michael (am_michael)</option>
+                <option value="bm_george">Male · George UK (bm_george)</option>
+                <option value="bm_lewis">Male · Lewis UK (bm_lewis)</option>
               </select>
             </label>
           </div>

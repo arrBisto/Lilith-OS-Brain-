@@ -72,6 +72,12 @@ export function validateNdjsonPacket(
       if (parsed.unrestrictedMode !== undefined && typeof parsed.unrestrictedMode !== 'boolean') {
         return { valid: false, note: 'unrestrictedMode must be boolean when provided' };
       }
+      if (parsed.voiceGender !== undefined && typeof parsed.voiceGender !== 'string') {
+        return { valid: false, note: 'voiceGender must be string when provided' };
+      }
+      if (parsed.ttsSpeakerId !== undefined && typeof parsed.ttsSpeakerId !== 'number') {
+        return { valid: false, note: 'ttsSpeakerId must be number when provided' };
+      }
     }
 
     if (parsed.type === 'VAULT_SECRET_RESPONSE') {

@@ -54,6 +54,8 @@ export interface InferRequestPayload {
   thermalThrottled: boolean;
   allowDeviceActions: boolean;
   loopBreakerMaxAttempts: number;
+  ttsSpeakerId?: number;
+  voiceGender?: string;
   activeBotName: string;
   activeBotPrompt: string;
   activeDirectives: string[];

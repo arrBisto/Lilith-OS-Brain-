@@ -50,6 +50,8 @@ struct InferRequest {
   bool thermalThrottled = false;
   bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
   int loopBreakerMaxAttempts = 3;
+  int ttsSpeakerId = -1;                  // -1 = auto from voiceGender (0..10 in kokoro-en-v0_19)
+  std::string voiceGender = "female";     // female (standard -> speaker 0) | male (-> speaker 7) | named kokoro voice
   std::string activeBotName;
   std::string activeBotPrompt;
   std::vector<std::string> activeDirectives;
@@ -124,6 +126,11 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
   req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
   req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
+  req.ttsSpeakerId = safe_val<int>(j, "ttsSpeakerId", -1);
+  req.voiceGender = safe_val<std::string>(j, "voiceGender", "");
+  if (req.voiceGender.empty()) {
+    req.voiceGender = safe_val<std::string>(j, "voiceId", "female");
+  }
   req.activeBotName = safe_val<std::string>(j, "activeBotName", "Lilith");
   req.activeBotPrompt = safe_val<std::string>(j, "activeBotPrompt", "");
   req.activeDirectives = safe_val<std::vector<std::string>>(j, "activeDirectives", {});

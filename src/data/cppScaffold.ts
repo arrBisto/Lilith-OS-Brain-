@@ -362,6 +362,8 @@ struct InferRequest {
   bool thermalThrottled = false;
   bool allowDeviceActions = false;        // Must be explicitly armed by Harness on user screen/web command
   int loopBreakerMaxAttempts = 3;
+  int ttsSpeakerId = -1;                  // -1 = auto from voiceGender (0..10 in kokoro-en-v0_19)
+  std::string voiceGender = "female";     // female (standard -> speaker 0) | male (-> speaker 7) | named kokoro voice
   std::string activeBotName;
   std::string activeBotPrompt;
   std::vector<std::string> activeDirectives;
@@ -436,6 +438,11 @@ inline InferRequest parse_infer_request(const nlohmann::json& j) {
   req.thermalThrottled = safe_val<bool>(j, "thermalThrottled", false);
   req.allowDeviceActions = safe_val<bool>(j, "allowDeviceActions", false);
   req.loopBreakerMaxAttempts = safe_val<int>(j, "loopBreakerMaxAttempts", 3);
+  req.ttsSpeakerId = safe_val<int>(j, "ttsSpeakerId", -1);
+  req.voiceGender = safe_val<std::string>(j, "voiceGender", "");
+  if (req.voiceGender.empty()) {
+    req.voiceGender = safe_val<std::string>(j, "voiceId", "female");
+  }
   req.activeBotName = safe_val<std::string>(j, "activeBotName", "Lilith");
   req.activeBotPrompt = safe_val<std::string>(j, "activeBotPrompt", "");
   req.activeDirectives = safe_val<std::vector<std::string>>(j, "activeDirectives", {});
@@ -3098,6 +3105,24 @@ bool write_pcm16_wav_file(const std::string& path, const std::vector<float>& pcm
   return ofs.good();
 }
 
+int resolve_kokoro_speaker_id(int requested_id, const std::string& gender_or_name) {
+  if (requested_id >= 0) {
+    return std::clamp(requested_id, 0, 10);
+  }
+  const std::string low = to_lower_copy(gender_or_name);
+  if (low == "male" || low == "m" || low == "am_adam" || low == "adam") return 7;
+  if (low == "am_michael" || low == "michael") return 8;
+  if (low == "bm_george" || low == "george") return 9;
+  if (low == "bm_lewis" || low == "lewis") return 10;
+  if (low == "af_bella" || low == "bella") return 1;
+  if (low == "af_nicole" || low == "nicole") return 2;
+  if (low == "af_sarah" || low == "sarah") return 3;
+  if (low == "af_sky" || low == "sky") return 4;
+  if (low == "bf_emma" || low == "emma") return 5;
+  if (low == "bf_isabella" || low == "isabella") return 6;
+  return 0;  // Default: female standard Kokoro voice (af)
+}
+
 // Async clause-by-clause overlap streamer: dispatches the first clause after ~4 words on a dedicated
 // audio worker thread so Kokoro TTS begins speaking while llama.cpp / Cloud SSE continues decoding.
 class VoiceClauseStreamer {
@@ -3108,13 +3133,15 @@ class VoiceClauseStreamer {
       bool banter_enabled,
       bool banter_suppressed,
       std::string request_id = "",
-      std::shared_ptr<std::atomic_bool> cancel_flag = nullptr)
+      std::shared_ptr<std::atomic_bool> cancel_flag = nullptr,
+      int speaker_id = 0)
       : emit_(std::move(emit)),
         soul_(soul),
         banter_enabled_(banter_enabled),
         banter_suppressed_(banter_suppressed),
         request_id_(std::move(request_id)),
-        cancel_flag_(std::move(cancel_flag)) {
+        cancel_flag_(std::move(cancel_flag)),
+        speaker_id_(std::clamp(speaker_id, 0, 10)) {
     worker_ = std::thread([this]() { run_worker(); });
   }
 
@@ -3189,7 +3216,7 @@ class VoiceClauseStreamer {
             std::unique_lock<std::mutex> tts_lock;
             audio::KokoroTtsStreamer* kokoro = ResidentRuntime::instance().acquire_kokoro(kokoro_dir, tts_lock);
             if (kokoro && kokoro->is_ready()) {
-              pcm = kokoro->synthesize_clause_with_prosody(chunk, 0, &sample_rate);
+              pcm = kokoro->synthesize_clause_with_prosody(chunk, speaker_id_, &sample_rate);
             }
           }
           if (!pcm.empty()) {
@@ -3224,6 +3251,7 @@ class VoiceClauseStreamer {
   bool banter_suppressed_ = false;
   std::string request_id_;
   std::shared_ptr<std::atomic_bool> cancel_flag_;
+  int speaker_id_ = 0;
   bool first_clause_ = true;
   std::string clause_buf_;
   int word_count_ = 0;
@@ -4812,7 +4840,8 @@ void execute_infer_task(
       }
     }
   } else {
-    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed, req.requestId, cancel_flag);
+    const int tts_speaker_id = resolve_kokoro_speaker_id(req.ttsSpeakerId, req.voiceGender);
+    VoiceClauseStreamer clause_tts(emit_ndjson, *soul, effective_banter, banter_suppressed, req.requestId, cancel_flag, tts_speaker_id);
     std::string model_reply;
     std::string active_scratchpad = enriched_req.scratchpad;
 
