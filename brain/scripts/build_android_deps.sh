@@ -355,15 +355,25 @@ if ! done_mark ai_ggml; then
   mark_done ai_ggml
 fi
 
-echo "=== [6/6] Building Offline Speech Stack (sherpa-onnx v1.11.5 + onnxruntime 1.17.1 static) ==="
+echo "=== [6/6] Building Offline Speech Stack (sherpa-onnx v1.12.23 + onnxruntime 1.17.1 static) ==="
 if [ "$LILITH_ENABLE_SHERPA_ONNX" = "ON" ] && ! done_mark sherpa; then
   fetch_zip onnxruntime "https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.17.1/onnxruntime-android-arm64-v8a-static_lib-1.17.1.zip" 1
   export SHERPA_ONNXRUNTIME_LIB_DIR="$SRC_CACHE/onnxruntime/lib"
   export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$SRC_CACHE/onnxruntime/include"
 
-  fetch_tgz sherpa "https://github.com/k2-fsa/sherpa-onnx/archive/refs/tags/v1.11.5.tar.gz"
-  cmake -S "$SRC_CACHE/sherpa" -B "$BUILD_CACHE/sherpa" "${CMAKE_COMMON[@]}"     "-DCMAKE_INSTALL_PREFIX=$WIZARD_DIR/sherpa_prefix"     -DBUILD_SHARED_LIBS=OFF     -DSHERPA_ONNX_ENABLE_TTS=ON     -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF     -DSHERPA_ONNX_ENABLE_BINARY=OFF     -DBUILD_PIPER_PHONMIZE_EXE=OFF -DBUILD_PIPER_PHONMIZE_TESTS=OFF     -DBUILD_ESPEAK_NG_EXE=OFF -DBUILD_ESPEAK_NG_TESTS=OFF     -DSHERPA_ONNX_ENABLE_PYTHON=OFF -DSHERPA_ONNX_ENABLE_TESTS=OFF -DSHERPA_ONNX_ENABLE_CHECK=OFF -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF     -DSHERPA_ONNX_ENABLE_JNI=OFF -DSHERPA_ONNX_ENABLE_C_API=ON -DSHERPA_ONNX_LINK_LIBSTDCPP_STATICALLY=OFF -DSHERPA_ONNX_ENABLE_RKNN=OFF
-  cmake --build "$BUILD_CACHE/sherpa" -j"$JOBS" --target sherpa-onnx-c-api
+  fetch_tgz sherpa "https://github.com/k2-fsa/sherpa-onnx/archive/refs/tags/v1.12.23.tar.gz"
+  SHERPA_LOG="$BUILD_CACHE/sherpa_build.log"
+  rm -rf "$BUILD_CACHE/sherpa"
+  if ! (
+    cmake -S "$SRC_CACHE/sherpa" -B "$BUILD_CACHE/sherpa"       -G "Unix Makefiles"       "-DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN"       "-DANDROID_ABI=$ANDROID_ABI"       "-DANDROID_PLATFORM=$ANDROID_PLATFORM"       -DANDROID_STL=c++_static       -DCMAKE_BUILD_TYPE=Release       -DCMAKE_POLICY_VERSION_MINIMUM=3.5       -DCMAKE_POSITION_INDEPENDENT_CODE=ON       "-DCMAKE_INSTALL_PREFIX=$WIZARD_DIR/sherpa_prefix"       -DBUILD_SHARED_LIBS=OFF       -DSHERPA_ONNX_ENABLE_TTS=ON       -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=ON       -DSHERPA_ONNX_ENABLE_BINARY=OFF       -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF       -DBUILD_PIPER_PHONMIZE_EXE=OFF -DBUILD_PIPER_PHONMIZE_TESTS=OFF       -DBUILD_ESPEAK_NG_EXE=OFF -DBUILD_ESPEAK_NG_TESTS=OFF       -DSHERPA_ONNX_ENABLE_PYTHON=OFF -DSHERPA_ONNX_ENABLE_TESTS=OFF -DSHERPA_ONNX_ENABLE_CHECK=OFF -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF       -DSHERPA_ONNX_ENABLE_JNI=OFF -DSHERPA_ONNX_ENABLE_C_API=ON -DSHERPA_ONNX_LINK_LIBSTDCPP_STATICALLY=OFF       -DSHERPA_ONNX_ENABLE_RKNN=OFF -DSHERPA_ONNX_ENABLE_QNN=OFF &&     cmake --build "$BUILD_CACHE/sherpa" -j"$JOBS" --target sherpa-onnx-c-api
+  ) >"$SHERPA_LOG" 2>&1; then
+    cat "$SHERPA_LOG"
+    ERR_SNIPPET="$(grep -iE 'error:|fatal error|CMake Error|undefined|FAILED' "$SHERPA_LOG" | tail -n 10 | tr -s '[:space:]' ' ')"
+    [ -z "$ERR_SNIPPET" ] && ERR_SNIPPET="$(tail -n 15 "$SHERPA_LOG" | tr -s '[:space:]' ' ')"
+    echo "::error::sherpa-onnx build failed: $ERR_SNIPPET"
+    exit 1
+  fi
+  tail -n 15 "$SHERPA_LOG"
   cmake --install "$BUILD_CACHE/sherpa" || true
 
   mkdir -p "$WIZARD_DIR/include/sherpa-onnx/c-api"

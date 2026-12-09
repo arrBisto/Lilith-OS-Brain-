@@ -257,7 +257,7 @@ if(LILITH_ENABLE_SD AND TARGET stable-diffusion)
 endif()
 
 if(ANDROID)
-  target_link_libraries(lilith_brain PRIVATE log OpenSLES aaudio z dl m Threads::Threads)
+  target_link_libraries(lilith_brain PRIVATE android log OpenSLES aaudio z dl m Threads::Threads)
   if(LILITH_ENABLE_VULKAN)
     target_link_libraries(lilith_brain PRIVATE vulkan)
   endif()
