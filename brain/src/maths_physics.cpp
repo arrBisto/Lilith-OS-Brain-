@@ -9,7 +9,9 @@
 
 #if defined(__has_include)
 #  if __has_include(<stb_image.h>)
-#    define STB_IMAGE_IMPLEMENTATION
+#    if !defined(LILITH_HAS_MTMD_LINKED)
+#      define STB_IMAGE_IMPLEMENTATION
+#    endif
 #    define LILITH_HAS_STB_IMAGE_DEC 1
 #    include <stb_image.h>
 #  endif

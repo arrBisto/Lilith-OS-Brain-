@@ -34,19 +34,42 @@ jobs:
             exit 1
           fi
 
-      - name: Install build tools & Android NDK r27c
+      - name: Install host build tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cmake ninja-build unzip curl
+          sudo apt-get install -y --no-install-recommends cmake ninja-build unzip curl bzip2 gperf pkg-config
+
+      - name: Restore Android NDK r27c cache
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk-r27c
+          key: android-ndk-r27c-linux
+
+      - name: Install Android NDK r27c
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
           NDK_URL="https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
           curl -fsSL "$NDK_URL" -o /tmp/ndk.zip
           unzip -q /tmp/ndk.zip -d "$RUNNER_TEMP"
-          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+          rm -f /tmp/ndk.zip
 
-      - name: Prepare third-party SDK directories
+      - name: Export ANDROID_NDK_HOME
+        run: echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - name: Restore Third-Party Android SDK cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.locate.outputs.src_dir }}/third_party/wizard/include
+            ${{ steps.locate.outputs.src_dir }}/third_party/wizard/lib
+            ${{ steps.locate.outputs.src_dir }}/third_party/compiled
+          key: lilith-android-deps-r27c-api29-v1-${{ hashFiles(format('{0}/scripts/build_android_deps.sh', steps.locate.outputs.src_dir)) }}
+
+      - name: Build Android NDK Third-Party SDKs (ROG Phone 5s / armv8.2-a+dotprod+fp16)
         working-directory: ${{ steps.locate.outputs.src_dir }}
         run: |
-          mkdir -p third_party/wizard/include third_party/compiled
+          bash scripts/build_android_deps.sh
 
       - name: Configure CMake (aarch64-linux-android29 + ARMv8.2-A + Vulkan, ROG Phone 5s safe)
         working-directory: ${{ steps.locate.outputs.src_dir }}
@@ -55,18 +78,21 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
             -DLILITH_ANDROID_EXEC_SO=ON \
             -DLILITH_ARM_I8MM=OFF \
             -DLILITH_ENABLE_VULKAN=ON \
-            -DGGML_VULKAN=ON \
             -DLILITH_ENABLE_SQLITE_VEC=ON \
             -DLILITH_ENABLE_SHERPA_ONNX=ON \
             -DLILITH_ENABLE_WHISPER=ON
 
       - name: Compile liblilith_brain.so
         working-directory: ${{ steps.locate.outputs.src_dir }}
-        run: cmake --build build -j"$(nproc)" --target lilith_brain || echo "Note: link step requires Setup Wizard SDKs populated in third_party/wizard"
+        run: |
+          cmake --build build -j"$(nproc)" --target lilith_brain
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded build/liblilith_brain.so
+          ls -lh build/liblilith_brain.so
 
       - name: Upload ARM64 Binary Artifact
         if: success()
@@ -76,7 +102,6 @@ jobs:
           path: |
             ${{ steps.locate.outputs.src_dir }}/build/liblilith_brain.so
             ${{ steps.locate.outputs.src_dir }}/scripts/setup_wizard_proot.sh
-          if-no-files-found: warn
 
       - name: Publish Brain GitHub Release
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')

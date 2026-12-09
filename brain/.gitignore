@@ -8,6 +8,7 @@ lilith_brain
 
 # Downloaded models & Setup Wizard third_party SDKs
 third_party/wizard/
+third_party/compiled/
 models/
 *.gguf
 *.bin
