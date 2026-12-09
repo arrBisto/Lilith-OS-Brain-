@@ -9039,9 +9039,9 @@ if [ -f "$WIZARD_DIR/lib/.deps_ready" ]; then
   exit 0
 fi
 
-# Ensure host tools needed for libseccomp & sherpa-onnx archives exist on Ubuntu CI runners
+# Ensure host tools needed for OpenSSL, libseccomp & sherpa-onnx archives exist on Ubuntu CI runners
 MISSING_PKGS=""
-for tool in gperf bzip2 make unzip curl; do
+for tool in gperf bzip2 make unzip curl perl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     MISSING_PKGS="$MISSING_PKGS $tool"
   fi
@@ -9050,6 +9050,9 @@ if [ -n "$MISSING_PKGS" ] && command -v sudo >/dev/null 2>&1; then
   sudo apt-get update -qq
   sudo apt-get install -y --no-install-recommends $MISSING_PKGS
 fi
+
+# GitHub ubuntu-latest ships CMake 4.0+, which drops compatibility with < 3.5 (e.g. oboe 1.9.3 uses 3.4.1)
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 TOOLCHAIN="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
 NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -9074,6 +9077,7 @@ CMAKE_COMMON=(
   -DANDROID_STL=c++_static
   -DCMAKE_BUILD_TYPE=Release
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
   "-DCMAKE_INSTALL_PREFIX=$WIZARD_DIR"
   "-DCMAKE_PREFIX_PATH=$WIZARD_DIR"
   -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON
