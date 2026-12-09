@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'echo "::error::build_android_deps.sh failed at line $LINENO: $BASH_COMMAND"' ERR
 
 # Cross-compiles all third-party C/C++ dependencies for Android NDK (arm64-v8a, API 29, ROG Phone 5s / Snapdragon 888+ safe).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +70,7 @@ CMAKE_COMMON=(
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
   "-DCMAKE_INSTALL_PREFIX=$WIZARD_DIR"
   "-DCMAKE_PREFIX_PATH=$WIZARD_DIR"
-  "-DCMAKE_FIND_ROOT_PATH=$WIZARD_DIR"
+  -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON
   -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH
   -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH
   -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH
@@ -263,6 +264,7 @@ if ! done_mark core_cmake; then
   cmake -S "$SRC_CACHE/oboe" -B "$BUILD_CACHE/oboe" "${CMAKE_COMMON[@]}" -DBUILD_SHARED_LIBS=OFF
   cmake --build "$BUILD_CACHE/oboe" -j"$JOBS"
   cmake --install "$BUILD_CACHE/oboe"
+  [ -f "$WIZARD_DIR/lib/$ANDROID_ABI/liboboe.a" ] && cp -f "$WIZARD_DIR/lib/$ANDROID_ABI/liboboe.a" "$WIZARD_DIR/lib/liboboe.a" || true
   mark_done core_cmake
 fi
 
@@ -284,7 +286,7 @@ if ! done_mark net_sec; then
   cmake --install "$BUILD_CACHE/curl"
 
   fetch_tgz cpr "https://github.com/libcpr/cpr/archive/refs/tags/1.11.1.tar.gz"
-  cmake -S "$SRC_CACHE/cpr" -B "$BUILD_CACHE/cpr" "${CMAKE_COMMON[@]}"     -DCPR_USE_SYSTEM_CURL=ON "-DOPENSSL_ROOT_DIR=$WIZARD_DIR" -DBUILD_SHARED_LIBS=OFF -DCPR_BUILD_TESTS=OFF -DCPR_ENABLE_SSL=ON
+  cmake -S "$SRC_CACHE/cpr" -B "$BUILD_CACHE/cpr" "${CMAKE_COMMON[@]}"     -DCPR_USE_SYSTEM_CURL=ON "-DCURL_DIR=$WIZARD_DIR/lib/cmake/CURL" "-DOPENSSL_ROOT_DIR=$WIZARD_DIR"     -DBUILD_SHARED_LIBS=OFF -DCPR_BUILD_TESTS=OFF -DCPR_ENABLE_SSL=ON
   cmake --build "$BUILD_CACHE/cpr" -j"$JOBS"
   cmake --install "$BUILD_CACHE/cpr"
 
@@ -302,15 +304,17 @@ if ! done_mark net_sec; then
   (
     cd "$BUILD_CACHE/libseccomp"
     CC="$CC_TARGET" AR="$AR_TOOL" RANLIB="$RANLIB_TOOL" STRIP="$STRIP_TOOL"       CFLAGS="$ARCH_FLAGS -fPIC -D__ANDROID_API__=$ANDROID_API -Wno-error"       "$SRC_CACHE/libseccomp/configure" --host=aarch64-linux-android "--prefix=$WIZARD_DIR" --enable-static --disable-shared --disable-python
+    make -C include -j"$JOBS"
     make -C include install
-    make -C src -j"$JOBS" install
+    make -C src -j"$JOBS"
+    make -C src install
   )
 
   fetch_tgz luajit "https://github.com/LuaJIT/LuaJIT/archive/refs/heads/v2.1.tar.gz"
   (
     cd "$SRC_CACHE/luajit"
     make -C src clean || true
-    make -C src -j"$JOBS" amalg       HOST_CC="gcc -m64"       CROSS="$NDK_BIN/aarch64-linux-android${ANDROID_API}-"       TARGET_SYS=Linux       STATIC_CC="$CC_TARGET -fPIC"       DYNAMIC_CC="$CC_TARGET -fPIC"       TARGET_LD="$CC_TARGET"       TARGET_AR="$AR_TOOL rcus"       TARGET_STRIP="$STRIP_TOOL"       TARGET_CFLAGS="$ARCH_FLAGS"       BUILDMODE=static libluajit.a
+    make -C src -j"$JOBS" amalg       HOST_CC="gcc -m64"       CROSS="$NDK_BIN/aarch64-linux-android${ANDROID_API}-"       TARGET_SYS=Linux       STATIC_CC="$CC_TARGET -fPIC"       DYNAMIC_CC="$CC_TARGET -fPIC"       TARGET_LD="$CC_TARGET"       TARGET_AR="$AR_TOOL rcus"       TARGET_STRIP="$STRIP_TOOL"       TARGET_CFLAGS="$ARCH_FLAGS"       BUILDMODE=static
     cp -f src/libluajit.a "$WIZARD_DIR/lib/libluajit-5.1.a"
     cp -f src/lua.h src/luaconf.h src/lualib.h src/lauxlib.h src/lua.hpp src/luajit.h "$WIZARD_DIR/include/"
   )
@@ -333,12 +337,13 @@ if ! done_mark ai_ggml; then
   cmake --build "$BUILD_CACHE/llama" -j"$JOBS" --target llama mtmd
   cmake --install "$BUILD_CACHE/llama/ggml"
   cp -af "$SRC_CACHE/llama/include/." "$WIZARD_DIR/include/"
+  cp -af "$SRC_CACHE/llama/ggml/include/." "$WIZARD_DIR/include/"
   cp -f "$SRC_CACHE/llama/tools/mtmd/mtmd.h" "$SRC_CACHE/llama/tools/mtmd/mtmd-helper.h" "$WIZARD_DIR/include/"
   find "$BUILD_CACHE/llama" -name "lib*.a" -exec cp -f {} "$WIZARD_DIR/lib/" \;
 
   if [ "$LILITH_ENABLE_WHISPER" = "ON" ]; then
     fetch_tgz whisper "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.7.6.tar.gz"
-    cmake -S "$SRC_CACHE/whisper" -B "$BUILD_CACHE/whisper" "${CMAKE_COMMON[@]}"       -DBUILD_SHARED_LIBS=OFF -DWHISPER_USE_SYSTEM_GGML=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_CURL=OFF -DGGML_OPENMP=OFF
+    cmake -S "$SRC_CACHE/whisper" -B "$BUILD_CACHE/whisper" "${CMAKE_COMMON[@]}"       -DBUILD_SHARED_LIBS=OFF -DWHISPER_USE_SYSTEM_GGML=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_CURL=OFF -DGGML_OPENMP=OFF       "${LLAMA_VULKAN_ARGS[@]}"
     cmake --build "$BUILD_CACHE/whisper" -j"$JOBS" --target whisper
     cp -f "$SRC_CACHE/whisper/include/whisper.h" "$WIZARD_DIR/include/"
     find "$BUILD_CACHE/whisper" -name "libwhisper.a" -exec cp -f {} "$WIZARD_DIR/lib/" \;

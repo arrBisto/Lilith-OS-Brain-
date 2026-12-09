@@ -61,10 +61,12 @@ endif()
 
 list(PREPEND CMAKE_PREFIX_PATH "${LILITH_WIZARD_DIR}")
 list(APPEND CMAKE_FIND_ROOT_PATH "${LILITH_WIZARD_DIR}")
+set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
 set(OPENSSL_ROOT_DIR "${LILITH_WIZARD_DIR}")
+set(CURL_DIR "${LILITH_WIZARD_DIR}/lib/cmake/CURL")
 
 add_executable(lilith_brain
   src/main.cpp
@@ -84,6 +86,13 @@ if(LILITH_ANDROID_EXEC_SO)
   )
   target_compile_options(lilith_brain PRIVATE -fPIE)
   target_link_options(lilith_brain PRIVATE -pie -Wl,--gc-sections)
+endif()
+
+if(ANDROID AND CMAKE_STRIP AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  add_custom_command(TARGET lilith_brain POST_BUILD
+    COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:lilith_brain>"
+    COMMENT "Stripping debug symbols from Android liblilith_brain.so"
+  )
 endif()
 
 target_include_directories(lilith_brain PRIVATE
