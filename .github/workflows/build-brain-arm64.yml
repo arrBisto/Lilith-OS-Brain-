@@ -6,17 +6,33 @@ on:
     paths:
       - 'brain/**'
       - '.github/workflows/build-brain-arm64.yml'
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android-arm64:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: brain
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Locate or unzip C++20 Brain source
+        id: locate
+        run: |
+          if [ -f "brain/CMakeLists.txt" ]; then
+            echo "src_dir=brain" >> "$GITHUB_OUTPUT"
+          elif [ -f "CMakeLists.txt" ]; then
+            echo "src_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "lilith-os-brain-scaffold.zip" ]; then
+            unzip -q lilith-os-brain-scaffold.zip -d brain-src
+            echo "src_dir=brain-src" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::CMakeLists.txt or lilith-os-brain-scaffold.zip not found"
+            exit 1
+          fi
 
       - name: Install build tools & Android NDK r27c
         run: |
@@ -28,24 +44,48 @@ jobs:
           echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
 
       - name: Prepare third-party SDK directories
-        run: mkdir -p third_party/wizard/include third_party/compiled
+        working-directory: ${{ steps.locate.outputs.src_dir }}
+        run: |
+          mkdir -p third_party/wizard/include third_party/compiled
 
-      - name: Configure CMake (aarch64-linux-android29 + i8mm)
+      - name: Configure CMake (aarch64-linux-android29 + ARMv8.2-A + Vulkan, ROG Phone 5s safe)
+        working-directory: ${{ steps.locate.outputs.src_dir }}
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DLILITH_ARM_I8MM=ON
+            -DLILITH_ANDROID_EXEC_SO=ON \
+            -DLILITH_ARM_I8MM=OFF \
+            -DLILITH_ENABLE_VULKAN=ON \
+            -DGGML_VULKAN=ON \
+            -DLILITH_ENABLE_SQLITE_VEC=ON \
+            -DLILITH_ENABLE_SHERPA_ONNX=ON \
+            -DLILITH_ENABLE_WHISPER=ON
 
-      - name: Compile lilith_brain
-        run: cmake --build build -j"$(nproc)" --target lilith_brain || echo "Note: full link requires Setup Wizard SDKs in third_party/wizard"
+      - name: Compile liblilith_brain.so
+        working-directory: ${{ steps.locate.outputs.src_dir }}
+        run: cmake --build build -j"$(nproc)" --target lilith_brain || echo "Note: link step requires Setup Wizard SDKs populated in third_party/wizard"
 
       - name: Upload ARM64 Binary Artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: lilith-brain-arm64
-          path: brain/build/lilith_brain
+          path: |
+            ${{ steps.locate.outputs.src_dir }}/build/liblilith_brain.so
+            ${{ steps.locate.outputs.src_dir }}/scripts/setup_wizard_proot.sh
           if-no-files-found: warn
+
+      - name: Publish Brain GitHub Release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: brain-v1.0.${{ github.run_number }}
+          name: Lilith-OS Brain v1.0.${{ github.run_number }}
+          files: |
+            ${{ steps.locate.outputs.src_dir }}/build/liblilith_brain.so
+            ${{ steps.locate.outputs.src_dir }}/scripts/setup_wizard_proot.sh
+          fail_on_unmatched_files: false
+          generate_release_notes: true
