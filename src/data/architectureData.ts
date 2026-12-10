@@ -247,6 +247,15 @@ export const INITIAL_GOTCHAS: GotchaEntry[] = [
     severity: 'MEDIUM',
     hits: 3,
   },
+  {
+    id: 11,
+    title: 'ld.lld Undefined vkResetQueryPool Linking ggml-vulkan Against Android API 29',
+    errorSignature: 'undefined symbol: vkResetQueryPool',
+    rootCause: 'Android NDK API 29 libvulkan.so exports Vulkan 1.1 only, while ggml-vulkan.cpp calls vk::Device::resetQueryPool (Vulkan 1.2) statically.',
+    mitigationRule: 'Provide a runtime extern "C" vkResetQueryPool shim via vkGetDeviceProcAddr / dlopen("libvulkan.so") so API 29 links and runs safely.',
+    severity: 'CRITICAL',
+    hits: 1,
+  },
 ];
 
 export const INITIAL_RAG_SNIPPETS: RagSnippet[] = [

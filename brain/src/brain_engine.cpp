@@ -62,6 +62,35 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__ANDROID__) && defined(LILITH_ENABLE_VULKAN)
+#  include <cstdint>
+#  include <dlfcn.h>
+// Android NDK API 29 libvulkan.so omits Vulkan 1.2 core vkResetQueryPool
+// referenced by ggml-vulkan.cpp (used only when GGML_VK_PERF_LOGGER=1).
+// Resolve dynamically via libvulkan.so / vkGetDeviceProcAddr so API 29 links & runs safely.
+extern "C" void vkResetQueryPool(void* device, uint64_t queryPool, uint32_t firstQuery, uint32_t queryCount) {
+  using PfnVkResetQueryPool = void (*)(void*, uint64_t, uint32_t, uint32_t);
+  using PfnVkGetDeviceProcAddr = void* (*)(void*, const char*);
+  static void* vk_lib = []() -> void* {
+    void* h = ::dlopen("libvulkan.so", RTLD_NOLOAD | RTLD_LAZY);
+    return h ? h : ::dlopen("libvulkan.so", RTLD_LAZY);
+  }();
+  PfnVkResetQueryPool fn = nullptr;
+  if (vk_lib) {
+    if (auto get_dev_proc = reinterpret_cast<PfnVkGetDeviceProcAddr>(::dlsym(vk_lib, "vkGetDeviceProcAddr"));
+        get_dev_proc && device) {
+      fn = reinterpret_cast<PfnVkResetQueryPool>(get_dev_proc(device, "vkResetQueryPool"));
+    }
+    if (!fn) {
+      fn = reinterpret_cast<PfnVkResetQueryPool>(::dlsym(vk_lib, "vkResetQueryPool"));
+    }
+  }
+  if (fn) {
+    fn(device, queryPool, firstQuery, queryCount);
+  }
+}
+#endif
+
 namespace lilith::core {
 
 void pin_thread_cluster(CoreCluster cluster, bool thermal_throttled);

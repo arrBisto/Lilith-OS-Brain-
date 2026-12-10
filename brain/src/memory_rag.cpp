@@ -697,6 +697,10 @@ class GotchaInterceptor {
          "ARMv8.6 i8mm SIGILL on Snapdragon 888+",
          "Disable i8mm (-DLILITH_ARM_I8MM=OFF) and keep baseline -march=armv8.2-a+dotprod+fp16.",
          "CRITICAL"},
+        {"(?i)(undefined symbol: vkResetQueryPool)",
+         "ld.lld Undefined vkResetQueryPool Linking ggml-vulkan Against Android API 29",
+         "Resolve vkResetQueryPool dynamically via vkGetDeviceProcAddr/dlopen(\"libvulkan.so\") in an Android shim.",
+         "CRITICAL"},
     };
     for (const auto& r : kBuiltins) {
       if (matches_known_signature(tool_output, r.rx)) {
