@@ -9410,7 +9410,7 @@ if [ "$LILITH_ENABLE_SHERPA_ONNX" = "ON" ] && ! done_mark sherpa; then
       -G "Unix Makefiles" \
       "-DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN" \
       "-DANDROID_ABI=$ANDROID_ABI" \
-      "-DANDROID_PLATFORM=$ANDROID_PLATFORM" \
+      -DANDROID_PLATFORM=android-21 \
       -DANDROID_STL=c++_static \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
