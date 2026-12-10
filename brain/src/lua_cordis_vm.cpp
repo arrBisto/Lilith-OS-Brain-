@@ -6,6 +6,7 @@
 #include <seccomp.h>
 #include <spdlog/spdlog.h>
 #include <unordered_map>
+#include <utility>
 
 namespace lilith::plugins {
 

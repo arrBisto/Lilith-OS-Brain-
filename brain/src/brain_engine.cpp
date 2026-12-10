@@ -3075,9 +3075,12 @@ void execute_infer_task(
             inp_txt.text = mtmd_prompt.c_str();
             inp_txt.add_special = true;
             inp_txt.parse_special = true;
-            if constexpr (requires(mtmd_input_text t) { t.text_len; }) {
-              inp_txt.text_len = mtmd_prompt.size();
-            }
+            auto set_text_len_if_present = [](auto& txt, size_t len) {
+              if constexpr (requires { txt.text_len; }) {
+                txt.text_len = len;
+              }
+            };
+            set_text_len_if_present(inp_txt, mtmd_prompt.size());
             mtmd_input_chunks* chunks = mtmd_input_chunks_init();
             if (chunks && mtmd_tokenize(mctx, chunks, &inp_txt, bitmaps.data(), bitmaps.size()) == 0) {
               llama_memory_clear(llama_get_memory(ctx), true);

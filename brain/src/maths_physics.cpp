@@ -39,6 +39,7 @@
 #include <sodium.h>
 #if defined(LILITH_HAS_OPENSSL)
 #  include <openssl/bio.h>
+#  include <openssl/buffer.h>
 #  include <openssl/crypto.h>
 #  include <openssl/err.h>
 #  include <openssl/evp.h>

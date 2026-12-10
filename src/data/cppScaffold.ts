@@ -243,11 +243,16 @@ endif()
 if(TARGET mimalloc)
   target_link_libraries(lilith_brain PRIVATE mimalloc)
 endif()
+if(TARGET spdlog::spdlog)
+  target_link_libraries(lilith_brain PRIVATE spdlog::spdlog)
+endif()
 if(TARGET fmt::fmt)
   target_link_libraries(lilith_brain PRIVATE fmt::fmt)
 endif()
-if(TARGET spdlog::spdlog)
-  target_link_libraries(lilith_brain PRIVATE spdlog::spdlog)
+
+if(LILITH_ENABLE_SQLITE_VEC AND TARGET sqlite_vec)
+  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_SQLITE_VEC=1 SQLITE_CORE=1 SQLITE_VEC_STATIC=1)
+  target_link_libraries(lilith_brain PRIVATE sqlite_vec)
 endif()
 
 target_link_libraries(lilith_brain PRIVATE
@@ -316,11 +321,6 @@ if(LILITH_ENABLE_SHERPA_ONNX)
   endif()
 endif()
 
-if(LILITH_ENABLE_SQLITE_VEC AND TARGET sqlite_vec)
-  target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_SQLITE_VEC=1 SQLITE_CORE=1 SQLITE_VEC_STATIC=1)
-  target_link_libraries(lilith_brain PRIVATE sqlite_vec)
-endif()
-
 if(LILITH_ENABLE_TREESITTER AND TARGET tree-sitter)
   target_compile_definitions(lilith_brain PRIVATE LILITH_ENABLE_TREESITTER=1)
   target_link_libraries(lilith_brain PRIVATE tree-sitter)
@@ -386,7 +386,7 @@ jobs:
 
       - name: Restore Android NDK r27c cache
         id: cache-ndk
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: \${{ runner.temp }}/android-ndk-r27c
           key: android-ndk-r27c-linux
@@ -399,11 +399,19 @@ jobs:
           unzip -q /tmp/ndk.zip -d "$RUNNER_TEMP"
           rm -f /tmp/ndk.zip
 
+      - name: Save Android NDK r27c cache
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: \${{ runner.temp }}/android-ndk-r27c
+          key: android-ndk-r27c-linux
+
       - name: Export ANDROID_NDK_HOME
         run: echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
 
       - name: Restore Third-Party Android SDK cache
-        uses: actions/cache@v4
+        id: cache-deps
+        uses: actions/cache/restore@v4
         with:
           path: |
             \${{ steps.locate.outputs.src_dir }}/third_party/wizard/include
@@ -416,10 +424,22 @@ jobs:
         run: |
           bash scripts/build_android_deps.sh
 
+      - name: Save Third-Party Android SDK cache
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            \${{ steps.locate.outputs.src_dir }}/third_party/wizard/include
+            \${{ steps.locate.outputs.src_dir }}/third_party/wizard/lib
+            \${{ steps.locate.outputs.src_dir }}/third_party/compiled
+          key: lilith-android-deps-r27c-api29-v1-\${{ hashFiles(format('{0}/scripts/build_android_deps.sh', steps.locate.outputs.src_dir)) }}
+
       - name: Configure CMake (aarch64-linux-android29 + ARMv8.2-A + Vulkan, ROG Phone 5s safe)
         working-directory: \${{ steps.locate.outputs.src_dir }}
         run: |
-          cmake -B build -G Ninja \\
+          set -o pipefail
+          CFG_LOG="/tmp/lilith_cmake_configure.log"
+          if ! cmake -B build -G Ninja \\
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \\
             -DANDROID_ABI=arm64-v8a \\
             -DANDROID_PLATFORM=android-29 \\
@@ -430,12 +450,24 @@ jobs:
             -DLILITH_ENABLE_VULKAN=ON \\
             -DLILITH_ENABLE_SQLITE_VEC=ON \\
             -DLILITH_ENABLE_SHERPA_ONNX=ON \\
-            -DLILITH_ENABLE_WHISPER=ON
+            -DLILITH_ENABLE_WHISPER=ON 2>&1 | tee "$CFG_LOG"; then
+            grep -iE 'CMake Error|fatal error|error:' "$CFG_LOG" | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Compile liblilith_brain.so
         working-directory: \${{ steps.locate.outputs.src_dir }}
         run: |
-          cmake --build build -j"$(nproc)" --target lilith_brain
+          set -o pipefail
+          BUILD_LOG="/tmp/lilith_brain_compile.log"
+          if ! cmake --build build -j"$(nproc)" --target lilith_brain 2>&1 | tee "$BUILD_LOG"; then
+            grep -iE 'error:|fatal error:|undefined symbol|ld\\.lld:|FAILED:' "$BUILD_LOG" | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded build/liblilith_brain.so
           ls -lh build/liblilith_brain.so
 
@@ -470,6 +502,7 @@ jobs:
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -866,6 +899,7 @@ class UdsServer {
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lilith::core {
@@ -1527,6 +1561,9 @@ AudioPipelineStatus probe_native_audio_pipeline();
     content: `#include "uds_server.hpp"
 #include "brain_subsystems.hpp"
 
+#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 33)
+#  define BACKWARD_SYSTEM_UNKNOWN
+#endif
 #include <backward.hpp>
 #include <spdlog/spdlog.h>
 #include <csignal>
@@ -5168,9 +5205,12 @@ void execute_infer_task(
             inp_txt.text = mtmd_prompt.c_str();
             inp_txt.add_special = true;
             inp_txt.parse_special = true;
-            if constexpr (requires(mtmd_input_text t) { t.text_len; }) {
-              inp_txt.text_len = mtmd_prompt.size();
-            }
+            auto set_text_len_if_present = [](auto& txt, size_t len) {
+              if constexpr (requires { txt.text_len; }) {
+                txt.text_len = len;
+              }
+            };
+            set_text_len_if_present(inp_txt, mtmd_prompt.size());
             mtmd_input_chunks* chunks = mtmd_input_chunks_init();
             if (chunks && mtmd_tokenize(mctx, chunks, &inp_txt, bitmaps.data(), bitmaps.size()) == 0) {
               llama_memory_clear(llama_get_memory(ctx), true);
@@ -6357,6 +6397,26 @@ class GotchaInterceptor {
          "Godot Export Preset / Template Missing",
          "Verify export_presets.cfg or downgrade verification to --check-only headless syntax pass.",
          "MEDIUM"},
+        {"(?i)(Compatibility with CMake < 3\\\\.5 has been removed)",
+         "CMake 4.0+ Rejects Legacy Subprojects (< 3.5 Policy)",
+         "Export CMAKE_POLICY_VERSION_MINIMUM=3.5 and pass -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to subproject CMake.",
+         "HIGH"},
+        {"(?i)(backtrace_symbols.*was not declared|backward\\\\.hpp.*execinfo\\\\.h)",
+         "backward-cpp v1.6 backtrace_symbols Undeclared on Android API 29",
+         "Define BACKWARD_SYSTEM_UNKNOWN before #include <backward.hpp> when __ANDROID__ and __ANDROID_API__ < 33.",
+         "CRITICAL"},
+        {"(?i)(mtmd_input_text.*has no member named 'text_len'|no member named 'text_len' in 'mtmd_input_text')",
+         "C++20 Non-Template if constexpr Fails on mtmd_input_text::text_len",
+         "Wrap requires/if constexpr checks in a generic (auto&) lambda so missing fields on pinned llama.cpp b6000 do not fail.",
+         "CRITICAL"},
+        {"(?i)(NeuralNetworks\\\\.h|nnapi_implementation\\\\.cc|sherpa-onnx build failed)",
+         "Sherpa-ONNX NNAPI Header / Build Mismatch on Android NDK",
+         "Build sherpa-onnx with -DANDROID_PLATFORM=android-21, -DSHERPA_ONNX_ENABLE_RKNN=OFF, and -DSHERPA_ONNX_ENABLE_QNN=OFF.",
+         "HIGH"},
+        {"(?i)(SIGILL|Illegal instruction.*(i8mm|smmla|usmmla))",
+         "ARMv8.6 i8mm SIGILL on Snapdragon 888+",
+         "Disable i8mm (-DLILITH_ARM_I8MM=OFF) and keep baseline -march=armv8.2-a+dotprod+fp16.",
+         "CRITICAL"},
     };
     for (const auto& r : kBuiltins) {
       if (matches_known_signature(tool_output, r.rx)) {
@@ -7638,6 +7698,7 @@ std::vector<std::string> query_workspace_rag(
 #include <seccomp.h>
 #include <spdlog/spdlog.h>
 #include <unordered_map>
+#include <utility>
 
 namespace lilith::plugins {
 
@@ -10058,6 +10119,7 @@ if __name__ == "__main__":
 #include <sodium.h>
 #if defined(LILITH_HAS_OPENSSL)
 #  include <openssl/bio.h>
+#  include <openssl/buffer.h>
 #  include <openssl/crypto.h>
 #  include <openssl/err.h>
 #  include <openssl/evp.h>

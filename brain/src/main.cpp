@@ -1,6 +1,9 @@
 #include "uds_server.hpp"
 #include "brain_subsystems.hpp"
 
+#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 33)
+#  define BACKWARD_SYSTEM_UNKNOWN
+#endif
 #include <backward.hpp>
 #include <spdlog/spdlog.h>
 #include <csignal>
